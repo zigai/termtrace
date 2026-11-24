@@ -289,8 +289,10 @@ fn install_method(executable: &Path) -> Option<String> {
         return env::var_os("HOME").map(|home| return Path::new(&home).join(".cargo"));
     })?;
 
-    return (executable.parent() == Some(cargo_home.join("bin").as_path()))
-        .then(|| return "cargo".to_owned());
+    let cargo_bin = fs::canonicalize(cargo_home.join("bin")).ok()?;
+    let executable_dir = fs::canonicalize(executable.parent()?).ok()?;
+
+    return (executable_dir == cargo_bin).then(|| return "cargo".to_owned());
 }
 
 fn install_check(home: Option<&Path>) -> DoctorCheck {
