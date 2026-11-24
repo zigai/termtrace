@@ -124,7 +124,18 @@ const MUTATIONS: [(&str, &[&str]); 5] = [
             "wait_for_completion",
         ],
     ),
-    ("Session", &["mark", "resize", "send", "signal"]),
+    (
+        "Session",
+        &[
+            "mark",
+            "pointer_click",
+            "pointer_focus",
+            "pointer_scroll",
+            "resize",
+            "send",
+            "signal",
+        ],
+    ),
 ];
 
 // Launches force-close a recording that starts after its await was cancelled.

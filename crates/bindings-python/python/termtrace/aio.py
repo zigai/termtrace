@@ -1820,8 +1820,8 @@ class AsyncSession(Wrapper):
         session cannot be attached or the recorder rejects the click (with `strict`, when the
         application does not report mouse input).
         """
-        return await asyncio.to_thread(
-            lambda: self._sync.pointer_click(column, row, button, strict)
+        return await offload_mutation(
+            self._pending, lambda: self._sync.pointer_click(column, row, button, strict)
         )
 
     async def pointer_scroll(
@@ -1838,8 +1838,8 @@ class AsyncSession(Wrapper):
         Raises `TermtraceError` or a subclass when the session cannot be attached or the recorder
         rejects the scroll (with `strict`, when the application does not report mouse input).
         """
-        return await asyncio.to_thread(
-            lambda: self._sync.pointer_scroll(column, row, lines, strict)
+        return await offload_mutation(
+            self._pending, lambda: self._sync.pointer_scroll(column, row, lines, strict)
         )
 
     async def pointer_focus(
@@ -1852,8 +1852,8 @@ class AsyncSession(Wrapper):
         Raises `TermtraceError` or a subclass when the session cannot be attached or the recorder
         rejects the focus report (with `strict`, when the application does not report focus).
         """
-        return await asyncio.to_thread(
-            lambda: self._sync.pointer_focus(focused, strict)
+        return await offload_mutation(
+            self._pending, lambda: self._sync.pointer_focus(focused, strict)
         )
 
     async def resize(

@@ -189,6 +189,39 @@ async def test_cancelled_mutations_remain_joinable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "args"),
+    [("pointer_click", (0, 0)), ("pointer_scroll", (0, 0)), ("pointer_focus", (True,))],
+)
+async def test_cancelled_session_pointer_input_remains_joinable(
+    operation: str, args: tuple[Any, ...]
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    returned = threading.Event()
+
+    def slow(*args: Any) -> None:
+        started.set()
+        release.wait(2)
+        returned.set()
+
+    sync = Mock()
+    getattr(sync, operation).side_effect = slow
+    session = aio.AsyncSession._wrap(sync)
+    task = asyncio.create_task(getattr(session, operation)(*args))
+    while not started.is_set():
+        await asyncio.sleep(0.001)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session._pending
+    release.set()
+    await asyncio.wait_for(session.wait_pending(), 1)
+    assert returned.is_set()
+    assert not session._pending
+
+
+@pytest.mark.asyncio
 async def test_cancelled_off_thread_work_can_continue() -> None:
     started = threading.Event()
     release = threading.Event()
