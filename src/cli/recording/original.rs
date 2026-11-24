@@ -623,9 +623,10 @@ pub(super) fn run(response: &mut ResponseWriter, mut arguments: RecordArgs) -> R
     write_json_line(
         response,
         &serde_json::json!({
-            "kind": "original_native_recording", "session": session,
-            "visual": captured.outcome.directory, "video": captured.outcome.video,
-            "screenshot": captured.outcome.screenshot, "artifact": captured.result,
+            "kind": "original_native_recording", "session": path_value(&session),
+            "visual": path_value(&captured.outcome.directory),
+            "video": captured.outcome.video.as_deref().map(path_value),
+            "screenshot": path_value(&captured.outcome.screenshot), "artifact": captured.result,
         }),
     )?;
 

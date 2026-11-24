@@ -5,7 +5,7 @@ use crate::cli::{
         PlaybackWorkerArgs, ReviewArgs,
     },
     analysis::reviewer::run as run_reviewer,
-    output::{row_text, write_json_line, write_json_pretty, write_stdout},
+    output::{path_value, row_text, write_json_line, write_json_pretty, write_stdout},
     session_helpers::{attach_session, resolve_cli_range, resolve_session, resolve_session_path},
 };
 use miette::{IntoDiagnostic as _, Result};
@@ -136,7 +136,7 @@ pub(in crate::cli) fn run_index(
     return write_json_line(
         response,
         &serde_json::json!({
-            "directory": outcome.directory,
+            "directory": path_value(&outcome.directory),
             "state_count": outcome.state_count,
             "final_state_id": outcome.final_state_id,
             "source_complete": outcome.source_complete,

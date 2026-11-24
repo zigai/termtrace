@@ -204,7 +204,7 @@ pub(super) fn run_import(response: &mut ResponseWriter, arguments: ImportArgs) -
         response,
         &serde_json::json!({
             "kind": "ansi_import",
-            "session": arguments.out,
+            "session": path_value(&arguments.out),
             "byte_count": bytes.len(),
             "blake3": hash,
         }),
@@ -313,9 +313,9 @@ pub(super) fn render_video(
             response,
             &serde_json::json!({
                 "kind": "presentation_preview",
-                "directory": preview.directory,
-                "contact_sheet": preview.contact_sheet,
-                "video": preview.video,
+                "directory": path_value(&preview.directory),
+                "contact_sheet": path_value(&preview.contact_sheet),
+                "video": path_value(&preview.video),
                 "edit_plan_hash": preview.plan.edit_plan_hash,
                 "source": source_name(&preview.plan.source),
             }),
@@ -355,8 +355,10 @@ fn write_render(
             &serde_json::json!({
                 "kind": "video",
                 "output": path_value(output),
-                "manifest": sidecar.as_ref().map(|sidecar| return sidecar.join("manifest.json")),
-                "artifact_directory": sidecar,
+                "manifest": sidecar
+                    .as_deref()
+                    .map(|sidecar| return path_value(&sidecar.join("manifest.json"))),
+                "artifact_directory": sidecar.as_deref().map(path_value),
                 "renderer": source_name(&plan.source),
                 "source_kind": match request.renderer {
                     VideoRenderer::Semantic => "semantic_rendering",
@@ -443,9 +445,9 @@ pub(super) fn run_capture(
     return write_json_line(
         response,
         &serde_json::json!({
-            "directory": outcome.directory,
-            "video": outcome.video,
-            "screenshot": outcome.screenshot,
+            "directory": path_value(&outcome.directory),
+            "video": outcome.video.as_deref().map(path_value),
+            "screenshot": path_value(&outcome.screenshot),
         }),
     );
 }
@@ -481,11 +483,11 @@ pub(super) fn run_save(response: &mut ResponseWriter, arguments: SaveArgs) -> Re
     return write_json_line(
         response,
         &serde_json::json!({
-            "directory": outcome.directory,
+            "directory": path_value(&outcome.directory),
             "state_id": outcome.manifest.state_id,
             "state_hash": outcome.manifest.state_hash,
             "files": outcome.manifest.files,
-            "manifest": outcome.directory.join("save-manifest.json"),
+            "manifest": path_value(&outcome.directory.join("save-manifest.json")),
         }),
     );
 }
@@ -680,7 +682,7 @@ pub(super) fn run_bundle(response: &mut ResponseWriter, arguments: BundleArgs) -
             &serde_json::json!({
                 "kind": "bundle_archive",
                 "profile": manifest.profile,
-                "archive": arguments.out,
+                "archive": path_value(&arguments.out),
                 "member_count": manifest.members.len(),
                 "includes_canonical_evidence": manifest.includes_canonical_evidence,
             }),
@@ -696,7 +698,7 @@ pub(super) fn run_bundle(response: &mut ResponseWriter, arguments: BundleArgs) -
             &serde_json::json!({
                 "kind": "bundle",
                 "profile": "debug",
-                "directory": arguments.out,
+                "directory": path_value(&arguments.out),
                 "manifest": manifest,
             }),
         );
@@ -708,7 +710,7 @@ pub(super) fn run_bundle(response: &mut ResponseWriter, arguments: BundleArgs) -
         response,
         &serde_json::json!({
             "kind": "bundle",
-            "directory": arguments.out,
+            "directory": path_value(&arguments.out),
             "manifest": manifest,
         }),
     );
@@ -731,7 +733,7 @@ pub(super) fn run_bundle_verify(
         &serde_json::json!({
             "kind": "bundle_verification",
             "valid": true,
-            "bundle": arguments.bundle,
+            "bundle": path_value(&arguments.bundle),
             "manifest": manifest,
         }),
     );

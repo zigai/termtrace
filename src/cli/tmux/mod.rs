@@ -2,7 +2,10 @@
 
 use crate::cli::{
     artifacts,
-    output::{optional_display, write_json_line, write_json_pretty, write_stdout, ResponseWriter},
+    output::{
+        optional_display, path_value, write_json_line, write_json_pretty, write_stdout,
+        ResponseWriter,
+    },
 };
 use miette::{IntoDiagnostic as _, Result};
 use std::{
@@ -117,7 +120,7 @@ pub(super) fn dispatch(response: &mut ResponseWriter, command: TmuxSubcommand) -
                 response,
                 &serde_json::json!({
                     "kind": "tmux_bundle",
-                    "directory": arguments.out,
+                    "directory": path_value(&arguments.out),
                     "recording_id": manifest.recording_id,
                     "recording_name": manifest.recording_name,
                     "track_count": manifest.track_count,
@@ -325,7 +328,7 @@ fn write_recording(
             "recording_id": manifest.recording_id,
             "name": manifest.name,
             "lifecycle": manifest.state.lifecycle,
-            "manifest": store.manifest_path(),
+            "manifest": path_value(&store.manifest_path()),
             "composite_track": manifest.state.composite_track,
             "pane_tracks": manifest.state.pane_tracks,
             "coverage": manifest.coverage,

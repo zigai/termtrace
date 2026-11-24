@@ -269,6 +269,59 @@ fn screenshots_serialize_non_utf8_output_paths_without_panicking() {
 }
 
 #[test]
+fn imports_and_bundles_report_non_utf8_destinations_exactly() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let input = temporary.path().join("input.ansi");
+    fs::write(&input, b"\x1b[31mIMPORTED").expect("ANSI input");
+    let session = temporary
+        .path()
+        .join(OsString::from_vec(b"import-\xff".to_vec()));
+    let bundle = temporary
+        .path()
+        .join(OsString::from_vec(b"bundle-\xff".to_vec()));
+
+    let exact_path = |output: &[u8], field: &str| {
+        let response: serde_json::Value =
+            serde_json::from_slice(output).expect("non-UTF-8 response JSON");
+        let bytes: ByteString = serde_json::from_value(response[field]["base64"].clone())
+            .expect("exact path bytes");
+        return bytes.as_bytes().to_vec();
+    };
+
+    let imported = Command::cargo_bin("termtrace")
+        .expect("binary should build")
+        .args(["artifact", "import", "--input"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&session)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        exact_path(&imported, "session"),
+        session.as_os_str().as_bytes()
+    );
+
+    let bundled = Command::cargo_bin("termtrace")
+        .expect("binary should build")
+        .arg("bundle")
+        .arg(&session)
+        .arg("--out")
+        .arg(&bundle)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        exact_path(&bundled, "directory"),
+        bundle.as_os_str().as_bytes()
+    );
+}
+
+#[test]
 fn state_hash_selectors_reach_every_exact_state_workflow() {
     let temporary = TempDir::new().expect("temporary directory");
     let session = temporary.path().join("hash-selector-session");
