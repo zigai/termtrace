@@ -196,7 +196,7 @@ async fn run(
 ) -> Result<Completed, ErrorData> {
     return match execute(arguments, context).await {
         Ok(completed) if completed.succeeded => Ok(completed),
-        Ok(completed) => Err(ErrorData::resource_not_found(completed.stderr, None)),
+        Ok(completed) => Err(ErrorData::internal_error(completed.stderr, None)),
         Err(Failure::Cancelled) => Err(ErrorData::internal_error("request cancelled", None)),
         Err(Failure::Unavailable(message)) => Err(ErrorData::internal_error(message, None)),
     };

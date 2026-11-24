@@ -4,9 +4,9 @@ use jsonschema::meta::is_valid;
 use rmcp::{
     model::{
         CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ContentBlock,
-        ProgressNotificationParam, ReadResourceRequestParams, ResourceContents,
+        ErrorCode, ProgressNotificationParam, ReadResourceRequestParams, ResourceContents,
     },
-    service::{NotificationContext, PeerRequestOptions, RunningService},
+    service::{NotificationContext, PeerRequestOptions, RunningService, ServiceError},
     transport::TokioChildProcess,
     ClientHandler, RoleClient, ServiceExt as _,
 };
@@ -842,8 +842,22 @@ async fn sessions_are_readable_as_resources() {
     let status: Value = serde_json::from_str(&text).expect("status JSON");
     assert_eq!(status["lifecycle"], "live");
 
+    let incomplete = client
+        .read_resource(ReadResourceRequestParams::new(
+            "termtrace://sessions/listed/output",
+        ))
+        .await;
     let stopped = call(&client, "stop", json!({"session": "listed", "wait": true})).await;
     assert!(!failed(&stopped), "{stopped:?}");
+
+    let Err(ServiceError::McpError(incomplete)) = incomplete else {
+        panic!("expected an MCP error for live output: {incomplete:?}");
+    };
+    assert_eq!(incomplete.code, ErrorCode::INTERNAL_ERROR);
+    assert!(
+        incomplete.message.contains("is incomplete"),
+        "{incomplete:?}"
+    );
 
     let ResourceContents::TextResourceContents { text, .. } =
         read(&client, "termtrace://sessions/listed/output").await
