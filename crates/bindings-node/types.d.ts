@@ -1744,7 +1744,7 @@ export interface GarbageCollectionReport {
   reclaimed_bytes: bigint
   /** Session directories removed when `changes_applied` is true. */
   removed_sessions: bigint
-  /** Stale alias registry bindings removed during collection. */
+  /** Stale alias registry bindings removed when `changes_applied` is true. */
   removed_stale_aliases?: bigint
   /** Detached supervisor log files removed with deleted sessions. */
   removed_supervisor_files: bigint

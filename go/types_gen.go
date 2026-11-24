@@ -2926,7 +2926,7 @@ type GarbageCollectionReport struct {
 	ReclaimedBytes uint64 `json:"reclaimed_bytes"`
 	// Session directories removed when `changes_applied` is true.
 	RemovedSessions uint64 `json:"removed_sessions"`
-	// Stale alias registry bindings removed during collection.
+	// Stale alias registry bindings removed when `changes_applied` is true.
 	RemovedStaleAliases uint64 `json:"removed_stale_aliases,omitzero"` //exhaustruct:optional
 	// Detached supervisor log files removed with deleted sessions.
 	RemovedSupervisorFiles uint64 `json:"removed_supervisor_files"`

@@ -149,7 +149,7 @@
     },
     "removed_stale_aliases": {
       "default": 0,
-      "description": "Stale alias registry bindings removed during collection.",
+      "description": "Stale alias registry bindings removed when `changes_applied` is true.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"

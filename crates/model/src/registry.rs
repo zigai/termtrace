@@ -227,7 +227,7 @@ pub struct GarbageCollectionReport {
     pub removed_sessions: u64,
     /// Detached supervisor log files removed with deleted sessions.
     pub removed_supervisor_files: u64,
-    /// Stale alias registry bindings removed during collection.
+    /// Stale alias registry bindings removed when `changes_applied` is true.
     #[serde(default)]
     pub removed_stale_aliases: u64,
     /// Bytes reclaimed from canonical managed session directories.

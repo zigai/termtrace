@@ -237,6 +237,31 @@ fn stale_registry_records_are_skipped_replaced_and_reaped() {
     assert!(!path.exists(), "garbage collection kept the stale record");
 }
 
+#[test]
+fn garbage_collection_counts_stale_alias_removals_only_when_applied() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let registry = SessionRegistry::open(temporary.path().join("state")).expect("registry");
+    let sessions = registry.state_root().join(SESSIONS_DIRECTORY);
+    fs_err::create_dir(&sessions).expect("sessions directory");
+    fs_err::set_permissions(&sessions, Permissions::from_mode(0o700)).expect("private sessions");
+    let alias = registry.entry_path("demo");
+    fs_err::write(
+        &alias,
+        br#"{"format":"termtrace-session-registry-entry","version":1}"#,
+    )
+    .expect("stale record");
+    fs_err::set_permissions(&alias, Permissions::from_mode(0o600)).expect("private stale record");
+
+    let planned = registry.garbage_collect(0, 0, false).expect("dry-run gc");
+    assert!(!planned.changes_applied);
+    assert_eq!(planned.removed_stale_aliases, 0);
+    assert!(alias.exists(), "dry run removed the stale record");
+
+    let applied = registry.garbage_collect(0, 0, true).expect("applied gc");
+    assert_eq!(applied.removed_stale_aliases, 1);
+    assert!(!alias.exists(), "applied gc kept the stale record");
+}
+
 fn record_fixture(output_directory: PathBuf) -> PathBuf {
     record(&RecordOptions {
         failure_policy: RecordingFailurePolicy::Stop,
