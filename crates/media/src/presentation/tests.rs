@@ -1,5 +1,7 @@
 use super::{
-    ffmpeg::{append_change_visualization, cursor_mask_ranges, probe_delivery_video},
+    ffmpeg::{
+        append_change_visualization, cursor_mask_ranges, generated_ass, probe_delivery_video,
+    },
     mapping::{semantic_change_states_at, write_presentation_map},
     pipeline::select_preview_frames,
     planning::{
@@ -1018,6 +1020,42 @@ fn preview_selection_is_bounded_deterministic_and_change_aware() {
         .expect("sample single encoded change"),
         vec![1]
     );
+}
+
+#[test]
+fn annotations_anchor_to_the_transformed_output_canvas() {
+    let annotation = |annotation_index, anchor| {
+        return NormalizedAnnotation {
+            annotation_index,
+            output_start_frame: 0,
+            output_end_frame: 1,
+            text: Some("label".to_owned()),
+            template: None,
+            position: AnnotationPosition { anchor, x: 0, y: 0 },
+            style: AnnotationStyle::default(),
+            z_order: 0,
+        };
+    };
+    let plan = PresentationPlan {
+        fps: 24,
+        source_width: 120,
+        source_height: 64,
+        output_width: 60,
+        output_height: 32,
+        annotations: vec![
+            annotation(0, AnnotationAnchor::BottomLeft),
+            annotation(1, AnnotationAnchor::BottomRight),
+            annotation(2, AnnotationAnchor::Center),
+        ],
+        ..PresentationPlan::default()
+    };
+
+    let ass = generated_ass(&plan).expect("generated ASS");
+
+    assert!(ass.contains("PlayResX: 60\nPlayResY: 32\n"), "{ass}");
+    assert!(ass.contains("{\\an1\\pos(0,32)}label"), "{ass}");
+    assert!(ass.contains("{\\an3\\pos(60,32)}label"), "{ass}");
+    assert!(ass.contains("{\\an5\\pos(30,16)}label"), "{ass}");
 }
 
 #[test]

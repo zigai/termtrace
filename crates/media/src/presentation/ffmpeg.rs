@@ -577,17 +577,11 @@ fn require_ass_filter() -> Result<()> {
     return Ok(());
 }
 
-fn generated_ass(plan: &PresentationPlan) -> Result<String> {
-    let canvas_height = if plan.output_height > 0 {
-        u64::from(plan.output_height)
-    } else {
-        u64::from(plan.source_height) + if presentation_has_footer(plan) { 48 } else { 0 }
-    };
-
+pub(super) fn generated_ass(plan: &PresentationPlan) -> Result<String> {
     let mut ass = format!(
         "[Script Info]\nScriptType: v4.00+\nWrapStyle: 2\nScaledBorderAndShadow: yes\nPlayResX: {}\nPlayResY: {}\nYCbCr Matrix: None\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
         presentation_canvas_width(plan),
-        canvas_height
+        presentation_canvas_height(plan)
     );
 
     for (index, annotation) in plan.annotations.iter().enumerate() {
@@ -669,7 +663,7 @@ fn write_ass_dialogue(
     let (alignment, x, y) = annotation_position(
         &annotation.position,
         i64::from(presentation_canvas_width(plan)),
-        i64::from(plan.source_height) + if presentation_has_footer(plan) { 48 } else { 0 },
+        i64::from(presentation_canvas_height(plan)),
     );
     writeln!(
         ass,
@@ -702,6 +696,13 @@ fn presentation_canvas_width(plan: &PresentationPlan) -> u16 {
         return plan.source_width.saturating_mul(2);
     }
     return plan.source_width;
+}
+
+fn presentation_canvas_height(plan: &PresentationPlan) -> u32 {
+    if plan.output_height > 0 {
+        return u32::from(plan.output_height);
+    }
+    return u32::from(plan.source_height) + if presentation_has_footer(plan) { 48 } else { 0 };
 }
 
 fn annotation_position(position: &AnnotationPosition, width: i64, height: i64) -> (u8, i64, i64) {
