@@ -1782,6 +1782,7 @@ mod tests {
             resource_limits: Default::default(),
         })
         .expect("record fixture");
+
         // Without completion the session reads as live, but no actor answers Status.
         fs_err::remove_file(SessionLayout::new(&session_path).completion())
             .expect("remove completion");
@@ -1795,6 +1796,7 @@ mod tests {
         let error = Session::open(session_path, PathBuf::from("/unused"), Some(recorder))
             .err()
             .expect("open without group authority");
+
         let deadline = Instant::now() + Duration::from_secs(1);
 
         while recorder_path.exists() && Instant::now() < deadline {

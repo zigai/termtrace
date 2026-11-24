@@ -1049,9 +1049,7 @@ fn annotations_anchor_to_the_transformed_output_canvas() {
         ],
         ..PresentationPlan::default()
     };
-
     let ass = generated_ass(&plan).expect("generated ASS");
-
     assert!(ass.contains("PlayResX: 60\nPlayResY: 32\n"), "{ass}");
     assert!(ass.contains("{\\an1\\pos(0,32)}label"), "{ass}");
     assert!(ass.contains("{\\an3\\pos(60,32)}label"), "{ass}");

@@ -859,19 +859,22 @@ mod tests {
             provenance_policy: Default::default(),
             resource_limits: Default::default(),
         };
+
         record_with_output(&options, &mut io::sink()).expect("record completed evidence");
         let log = EventLog::read(session.join("events.jsonl")).expect("read completed evidence");
         let end = log.events.last().expect("terminal event").monotonic_ns;
         let source = plan(&session, &log, 4, 0, end, SemanticRasterProfile::Direct)
             .expect("semantic source plan");
+
         let directory = temporary
             .path()
             .join(OsString::from_vec(b"staging-\xff".to_vec()));
+
         fs_err::create_dir(&directory).expect("non-UTF-8 directory");
 
         let (video, manifest) = materialize(&source, &directory).expect("materialize");
-
         assert_eq!(video, directory.join("semantic-source.mkv"));
+
         let bytes = fs_err::read(&video).expect("semantic source video");
         assert_eq!(
             manifest.source_video_hash,

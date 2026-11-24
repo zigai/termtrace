@@ -283,8 +283,8 @@ fn imports_and_bundles_report_non_utf8_destinations_exactly() {
     let exact_path = |output: &[u8], field: &str| {
         let response: serde_json::Value =
             serde_json::from_slice(output).expect("non-UTF-8 response JSON");
-        let bytes: ByteString = serde_json::from_value(response[field]["base64"].clone())
-            .expect("exact path bytes");
+        let bytes: ByteString =
+            serde_json::from_value(response[field]["base64"].clone()).expect("exact path bytes");
         return bytes.as_bytes().to_vec();
     };
 

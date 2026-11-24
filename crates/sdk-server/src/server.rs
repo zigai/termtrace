@@ -62,6 +62,7 @@ impl Server {
             // A request thread already reports its own panic.
             let _ignored = request.join();
         }
+
         server.recordings.clear();
         server.originals.clear();
         server.emitters.clear();
