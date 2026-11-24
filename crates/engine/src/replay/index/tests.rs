@@ -334,6 +334,45 @@ fn index_session_with_video_options_samples_cleanly() {
 }
 
 #[test]
+fn index_session_rejects_a_zero_sampling_stride_without_panicking() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let session = temporary.path().join("session");
+    create_private_directory(&session).expect("private directory");
+
+    let event_path = session.join("events.jsonl");
+    let mut writer = writer(&event_path);
+    writer
+        .append(Event::Output {
+            data: ByteString::from(b"frame".as_slice()),
+        })
+        .expect("output");
+    drop(writer);
+
+    let error = index_session_with_options(
+        &session,
+        IndexOptions {
+            live_snapshot: true,
+            sampling_stride_ns: Some(0),
+            ..IndexOptions::default()
+        },
+    )
+    .expect_err("zero stride")
+    .to_string();
+
+    assert!(error.contains("sampling stride must be positive"), "{error}");
+    assert!(
+        !fs_err::read_dir(&session)
+            .expect("session entries")
+            .any(|entry| return entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".derived.")),
+        "a rejected index left its staging directory behind"
+    );
+}
+
+#[test]
 fn high_resolution_canvas_video_stride_captures_only_stride_states() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let session = temporary.path().join("session_4k");

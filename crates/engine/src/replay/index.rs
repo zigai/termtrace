@@ -206,22 +206,13 @@ pub fn index_session_with_options(
         return Err(Error::ArtifactExists { path: destination });
     }
 
+    let sampling_stride_ns = match options.sampling_stride_ns {
+        Some(stride) => Some(stride),
+        None => configured_sampling_stride()?,
+    };
+
     let staging = session_directory.join(format!(".derived.{}.tmp", Uuid::now_v7()));
     create_private_directory(&staging)?;
-
-    let sampling_stride_ns = options.sampling_stride_ns.or_else(|| {
-        return env::var("TERMTRACE_INDEX_SAMPLING_STRIDE_NS")
-            .ok()
-            .and_then(|v| return v.parse::<u64>().ok())
-            .filter(|&v| return v > 0)
-            .or_else(|| {
-                return env::var("TERMTRACE_INDEX_FPS")
-                    .ok()
-                    .and_then(|v| return v.parse::<u32>().ok())
-                    .filter(|&fps| return fps > 0)
-                    .map(|fps| return 1_000_000_000_u64 / u64::from(fps));
-            });
-    });
 
     let result = write_source_index(
         &staging,
@@ -290,6 +281,33 @@ pub fn index_session_with_options(
         return Err(primary);
     }
     return result;
+}
+
+fn configured_sampling_stride() -> Result<Option<u64>> {
+    if let Some(stride) = env::var("TERMTRACE_INDEX_SAMPLING_STRIDE_NS")
+        .ok()
+        .and_then(|v| return v.parse::<u64>().ok())
+        .filter(|&v| return v > 0)
+    {
+        return Ok(Some(stride));
+    }
+
+    let Some(fps) = env::var("TERMTRACE_INDEX_FPS")
+        .ok()
+        .and_then(|v| return v.parse::<u32>().ok())
+        .filter(|&fps| return fps > 0)
+    else {
+        return Ok(None);
+    };
+
+    let stride = 1_000_000_000_u64 / u64::from(fps);
+    if stride == 0 {
+        return Err(invalid_replay(
+            "TERMTRACE_INDEX_FPS must be at most 1000000000",
+        ));
+    }
+
+    return Ok(Some(stride));
 }
 
 /// Resolve the deterministic derived artifact directory for a source range.
@@ -765,6 +783,10 @@ struct StateIndexWriter {
 
 impl StateIndexWriter {
     fn create(directory: &Path, selection: StateSelection, stride_ns: Option<u64>) -> Result<Self> {
+        if stride_ns == Some(0) {
+            return Err(invalid_replay("sampling stride must be positive"));
+        }
+
         return Ok(Self {
             writer: secure_writer(&directory.join(STATE_INDEX))?,
             selection,
