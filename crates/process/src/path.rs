@@ -1,8 +1,11 @@
+use nix::{
+    fcntl::{AtFlags, AT_FDCWD},
+    unistd::{faccessat, AccessFlags},
+};
 use std::{
     env,
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -29,10 +32,33 @@ pub fn find_executable(program: impl AsRef<OsStr>) -> Option<PathBuf> {
         .find(|candidate| return is_executable(candidate));
 }
 
-/// Whether `candidate` is a regular file with an execute permission bit.
+/// Whether the calling process has execute access to the regular file at `candidate`.
 #[must_use]
 pub fn is_executable(candidate: &Path) -> bool {
-    return fs::metadata(candidate).is_ok_and(|metadata| {
-        return metadata.is_file() && metadata.permissions().mode() & 0o111 != 0;
-    });
+    return fs::metadata(candidate).is_ok_and(|metadata| return metadata.is_file())
+        && faccessat(AT_FDCWD, candidate, AccessFlags::X_OK, AtFlags::AT_EACCESS).is_ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::unistd::geteuid;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn executable_lookup_respects_the_callers_permission_class() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let tool = temporary.path().join("tool");
+        fs::write(&tool, "#!/bin/sh\nexit 0\n").expect("tool script");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).expect("owner executable");
+
+        assert!(is_executable(&tool));
+        assert!(!is_executable(temporary.path()));
+
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o010)).expect("group executable");
+        assert_eq!(is_executable(&tool), geteuid().is_root());
+
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o600)).expect("not executable");
+        assert!(!is_executable(&tool));
+    }
 }
