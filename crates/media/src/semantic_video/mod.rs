@@ -34,6 +34,7 @@ use termtrace_render::{
 };
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
+const SEMANTIC_SOURCE_FILE: &str = "semantic-source.mkv";
 
 /// Plan a bounded semantic video source from one completed session.
 ///
@@ -210,16 +211,19 @@ pub fn materialize(
 
     require_semantic_video_capability()?;
 
-    let output = directory.join("semantic-source.mkv");
+    let output = directory.join(SEMANTIC_SOURCE_FILE);
     drop(secure_file(&output)?);
 
     let stderr_path = directory.join("semantic-source-ffmpeg.log");
     let stderr_file = secure_file(&stderr_path)?;
     let spans_path = directory.join("semantic-source-map.jsonl");
     let mut spans_writer = secure_writer(&spans_path)?;
-    let ffmpeg_arguments = semantic_ffmpeg_arguments(source, &output);
+    let ffmpeg_arguments = semantic_ffmpeg_arguments(source);
+    // The output name is relative so that FFmpeg writes the exact directory bytes,
+    // which need not be UTF-8.
     let mut child = Command::new("ffmpeg")
         .args(&ffmpeg_arguments)
+        .current_dir(directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file))
@@ -550,7 +554,7 @@ fn frame_ceil(monotonic_ns: u64, fps: u16) -> u64 {
     return u64::try_from(frames).unwrap_or(u64::MAX);
 }
 
-fn semantic_ffmpeg_arguments(source: &SemanticVideoSourcePlan, output: &Path) -> Vec<String> {
+fn semantic_ffmpeg_arguments(source: &SemanticVideoSourcePlan) -> Vec<String> {
     return vec![
         "-hide_banner".to_owned(),
         "-nostdin".to_owned(),
@@ -578,7 +582,7 @@ fn semantic_ffmpeg_arguments(source: &SemanticVideoSourcePlan, output: &Path) ->
         "0".to_owned(),
         "-preset".to_owned(),
         "medium".to_owned(),
-        output.display().to_string(),
+        SEMANTIC_SOURCE_FILE.to_owned(),
     ];
 }
 
@@ -819,6 +823,60 @@ mod tests {
         );
         assert_eq!(spans[0].state_id, 7);
         assert_eq!((spans[0].start_frame, spans[0].end_frame), (0, 2));
+    }
+
+    #[test]
+    fn materialize_writes_into_a_non_utf8_directory() {
+        use std::{ffi::OsString, io, os::unix::ffi::OsStringExt};
+        use termtrace_engine::recording::{record_with_output, RecordOptions};
+        use termtrace_evidence::event_log::EventLog;
+        use termtrace_model::execution::session::RecordingFailurePolicy;
+
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let session = temporary.path().join("session");
+        let options = RecordOptions {
+            failure_policy: RecordingFailurePolicy::Stop,
+            output_directory: session.clone(),
+            creation_alias: None,
+            lineage: None,
+            import_provenance: None,
+            tmux_pane: None,
+            command: vec!["/bin/printf".into(), "semantic".into()],
+            working_directory: None,
+            cols: 20,
+            rows: 4,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            geometry_provenance: Default::default(),
+            ghostty_profile: None,
+            visual_profile: None,
+            term: "xterm-256color".to_owned(),
+            environment: Default::default(),
+            colors: Default::default(),
+            forward_stdin: false,
+            continue_after_output_mirror_closes: false,
+            durability_policy: Default::default(),
+            provenance_policy: Default::default(),
+            resource_limits: Default::default(),
+        };
+        record_with_output(&options, &mut io::sink()).expect("record completed evidence");
+        let log = EventLog::read(session.join("events.jsonl")).expect("read completed evidence");
+        let end = log.events.last().expect("terminal event").monotonic_ns;
+        let source = plan(&session, &log, 4, 0, end, SemanticRasterProfile::Direct)
+            .expect("semantic source plan");
+        let directory = temporary
+            .path()
+            .join(OsString::from_vec(b"staging-\xff".to_vec()));
+        fs_err::create_dir(&directory).expect("non-UTF-8 directory");
+
+        let (video, manifest) = materialize(&source, &directory).expect("materialize");
+
+        assert_eq!(video, directory.join("semantic-source.mkv"));
+        let bytes = fs_err::read(&video).expect("semantic source video");
+        assert_eq!(
+            manifest.source_video_hash,
+            blake3::hash(&bytes).to_hex().to_string()
+        );
     }
 
     #[test]
