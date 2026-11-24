@@ -2,8 +2,9 @@ use super::*;
 use crate::{
     observation::observe_session,
     recording::{record_with_output, RecordOptions},
+    registry::STATE_DIR_ENV,
 };
-use std::{collections::BTreeMap, ffi::OsString, fs, io};
+use std::{collections::BTreeMap, env, ffi::OsString, fs, io, process::Command, thread};
 use tempfile::TempDir;
 use termtrace_evidence::session::read_completion;
 use termtrace_model::{
@@ -12,11 +13,42 @@ use termtrace_model::{
 };
 use zstd::stream::decode_all;
 
-fn fixture(script: &str) -> TempDir {
-    let root = TempDir::new().expect("private fixture");
+fn isolated_recording(script: &str) -> Option<PathBuf> {
+    const FIXTURE_ROOT_ENV: &str = "TERMTRACE_REPLAY_CACHE_TEST_ROOT";
+
+    // The verification key comes from the default registry. Only the child may
+    // override it, since the parent can be running other tests concurrently.
+    let Some(root) = env::var_os(FIXTURE_ROOT_ENV) else {
+        let root = TempDir::new().expect("private fixture");
+        let current = thread::current();
+        let test = current.name().expect("libtest test name");
+        let output = Command::new(env::current_exe().expect("current test executable"))
+            .args(["--exact", test, "--nocapture"])
+            .env(FIXTURE_ROOT_ENV, root.path())
+            .env(STATE_DIR_ENV, root.path().join("state"))
+            .output()
+            .expect("run cache test with private registry");
+
+        assert!(
+            output.status.success(),
+            "{test}: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            SessionLayout::new(&root.path().join("source"))
+                .completion()
+                .is_file(),
+            "{test} did not run in the child"
+        );
+
+        return None;
+    };
+    let source = PathBuf::from(root).join("source");
     let options = RecordOptions {
         failure_policy: RecordingFailurePolicy::Stop,
-        output_directory: root.path().join("source"),
+        output_directory: source.clone(),
         creation_alias: None,
         lineage: None,
         import_provenance: None,
@@ -45,7 +77,7 @@ fn fixture(script: &str) -> TempDir {
 
     record_with_output(&options, &mut io::sink()).expect("actual completed PTY recording");
 
-    return root;
+    return Some(source);
 }
 
 fn hashes(source: &Path) -> BTreeMap<String, String> {
@@ -77,9 +109,11 @@ fn observe(source: &Path) -> Observation {
 
 #[test]
 fn cold_warm_late_and_pruned_cache_preserve_exact_observation_facts() {
-    let root = fixture("printf 'CACHE\\n'");
-    let source = root.path().join("source");
+    let Some(source) = isolated_recording("printf 'CACHE\\n'") else {
+        return;
+    };
     let before = hashes(&source);
+
     prune_replay_cache(&source).expect("discard optional recorder checkpoint");
     let expected = normalized(observe(&source));
     assert!(expected.event_seq.is_some());
@@ -115,8 +149,9 @@ fn cold_warm_late_and_pruned_cache_preserve_exact_observation_facts() {
 
 #[test]
 fn either_missing_position_rejects_authenticated_older_style_endpoints() {
-    let root = fixture("printf POSITION");
-    let source = root.path().join("source");
+    let Some(source) = isolated_recording("printf POSITION") else {
+        return;
+    };
     prune_replay_cache(&source).expect("cold fixture");
     let expected = normalized(observe(&source));
     let completion = read_completion(&source).expect("completion");
@@ -146,9 +181,11 @@ fn either_missing_position_rejects_authenticated_older_style_endpoints() {
 
 #[test]
 fn older_version_and_tampered_authentication_still_require_canonical_replay() {
-    let root = fixture("printf AUTHENTICATED");
-    let source = root.path().join("source");
+    let Some(source) = isolated_recording("printf AUTHENTICATED") else {
+        return;
+    };
     let before = hashes(&source);
+
     prune_replay_cache(&source).expect("cold fixture");
     let expected = normalized(observe(&source));
     let completion = read_completion(&source).expect("completion");
@@ -189,8 +226,9 @@ fn older_version_and_tampered_authentication_still_require_canonical_replay() {
 
 #[test]
 fn genuinely_absent_initial_positions_remain_absent_after_repeated_replay() {
-    let root = fixture("true");
-    let source = root.path().join("source");
+    let Some(source) = isolated_recording("true") else {
+        return;
+    };
     let before = hashes(&source);
 
     for _ in 0..3 {
@@ -213,8 +251,9 @@ fn genuinely_absent_initial_positions_remain_absent_after_repeated_replay() {
 
 #[test]
 fn recorded_validation_never_vouches_for_changed_event_bytes() {
-    let root = fixture("printf 'VALIDATED\\n'");
-    let source = root.path().join("source");
+    let Some(source) = isolated_recording("printf 'VALIDATED\\n'") else {
+        return;
+    };
     let validated = ValidatedSession::open(&source).expect("full validation");
 
     assert!(SessionLayout::new(&source)
@@ -246,8 +285,9 @@ fn recorded_validation_never_vouches_for_changed_event_bytes() {
 
 #[test]
 fn unauthenticated_validation_records_fall_back_to_full_validation() {
-    let root = fixture("printf 'REVALIDATED\\n'");
-    let source = root.path().join("source");
+    let Some(source) = isolated_recording("printf 'REVALIDATED\\n'") else {
+        return;
+    };
     let validated = ValidatedSession::open(&source).expect("full validation");
     let record = SessionLayout::new(&source)
         .derived_cache()
