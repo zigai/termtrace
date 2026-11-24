@@ -43,6 +43,33 @@ fn store(temporary: &TempDir) -> RecordingStore {
 }
 
 #[test]
+fn a_zero_limit_event_page_is_rejected() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let store = store(&temporary);
+    let events = (0..5_u64)
+        .map(|index| {
+            return TmuxEvent::PaneTrackLinked {
+                track: TmuxPaneTrack {
+                    pane_id: "%1".to_owned(),
+                    session_id: Uuid::now_v7(),
+                    session: ByteString::from(format!("/private/source-{index}").as_bytes()),
+                    linked_unix_ns: index + 1,
+                },
+            };
+        })
+        .collect();
+
+    store.initialize(manifest(), events, 2).expect("history");
+    let snapshot = store.read().expect("snapshot");
+
+    let error = store
+        .events(&snapshot, 1, 0)
+        .expect_err("zero limit")
+        .to_string();
+    assert!(error.contains("1 to 4096"), "{error}");
+}
+
+#[test]
 fn thousands_of_incarnations_have_bounded_snapshots_and_rebuildable_pages() {
     let temporary = TempDir::new().expect("temporary directory");
     let store = store(&temporary);

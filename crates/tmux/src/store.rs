@@ -202,7 +202,7 @@ impl RecordingStore {
     /// Read at most `limit` events from `from_sequence`, within four MiB.
     ///
     /// # Errors
-    /// Returns catalog, journal, or encoding failures.
+    /// Returns invalid limits, catalog, journal, or encoding failures.
     pub fn events(
         &self,
         manifest: &TmuxRecordingManifest,

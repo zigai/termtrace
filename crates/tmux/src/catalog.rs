@@ -374,16 +374,18 @@ impl TmuxCatalog {
     /// [`ControlFlow::Break`].
     ///
     /// # Errors
-    /// Returns missing events, invalid positions, source mismatches, or visitor failures.
+    /// Returns invalid limits, missing events, invalid positions, source mismatches, or visitor
+    /// failures.
     pub fn visit_events(
         &self,
         from_sequence: u64,
         limit: u16,
         mut visit: impl FnMut(TmuxEventRecord) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
+        check_limit(limit)?;
         let first = from_sequence.max(1);
 
-        if limit == 0 || first > self.head.sequence {
+        if first > self.head.sequence {
             return Ok(());
         }
 
