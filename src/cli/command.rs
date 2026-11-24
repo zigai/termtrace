@@ -264,6 +264,7 @@ pub(super) fn requested_quiet_mode() -> bool {
             for (idx, ch) in chars.char_indices() {
                 match ch {
                     'q' => return true,
+                    'd' => break,
                     'o' | 'L' | 'S' => {
                         if idx + ch.len_utf8() == chars.len() {
                             arguments.next();

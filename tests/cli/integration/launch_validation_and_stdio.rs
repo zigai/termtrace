@@ -3,6 +3,29 @@
 use crate::support::*;
 
 #[test]
+fn detach_alias_does_not_suppress_clap_errors() {
+    for arguments in [&["-dq"][..], &["-d", "q"]] {
+        Command::cargo_bin("termtrace")
+            .expect("binary should build")
+            .arg("record")
+            .args(arguments)
+            .args(["--cols", "0", "--", "/bin/true"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("invalid value '0' for '--cols"));
+    }
+
+    Command::cargo_bin("termtrace")
+        .expect("binary should build")
+        .args(["record", "-d", "-q", "--cols", "0", "--", "/bin/true"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr("");
+}
+
+#[test]
 fn fitted_geometry_requires_a_viewport() {
     let temporary = TempDir::new().expect("temporary directory");
     let session = temporary.path().join("missing-viewport");
