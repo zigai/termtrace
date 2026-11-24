@@ -21,8 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 use termtrace_control::{
-    observe_phase, read_completed, send_or_completed, send_request, ExchangeTiming,
-    PhaseObservation, Reached,
+    observe_phase, read_completed, request_or_completed, send_or_completed, send_request,
+    ExchangeTiming, PhaseObservation, Reached,
 };
 use termtrace_engine::{
     inspection::wait_for_completion,
@@ -231,22 +231,35 @@ pub enum SessionStatus {
 impl Session {
     pub(super) fn open(path: PathBuf, helper: PathBuf, recorder: Option<Child>) -> Result<Self> {
         let manifest = read_manifest(&path)?;
-        let ownership = recorder.map_or(Ownership::Attached, |process| {
-            let (recorded_group, recorded_identity) =
-                match send_request(&path, &ControlRequest::new(ControlCommand::Status)) {
-                    Ok(ControlPayload::Status { pid, .. }) => (
-                        pid.and_then(ProcessGroup::from_leader),
-                        pid.and_then(|pid| return ProcessIdentity::of(pid).ok()),
-                    ),
-                    _ => (None, None),
+        let ownership = match recorder {
+            None => Ownership::Attached,
+            Some(process) => {
+                // A completed session has no live recorded group left to own.
+                let pid = match request_or_completed(
+                    &path,
+                    ControlCommand::Status,
+                    defaults::COMPLETION_GRACE,
+                ) {
+                    Ok(Reached::Live(payload)) => match *payload {
+                        ControlPayload::Status { pid, .. } => pid,
+                        _ => {
+                            return Err(refuse_recorder(
+                                process,
+                                "the actor returned the wrong status payload",
+                            ));
+                        }
+                    },
+                    Ok(Reached::Completed(_)) => None,
+                    Err(error) => return Err(refuse_recorder(process, &error.to_string())),
                 };
 
-            return Ownership::Launched(Arc::new(RecorderOwner::new(
-                process,
-                recorded_group,
-                recorded_identity,
-            )));
-        });
+                Ownership::Launched(Arc::new(RecorderOwner::new(
+                    process,
+                    pid.and_then(ProcessGroup::from_leader),
+                    pid.and_then(|pid| return ProcessIdentity::of(pid).ok()),
+                )))
+            }
+        };
 
         return Ok(Self {
             path,
@@ -1369,6 +1382,35 @@ fn frame_monotonic_ns(frame: &ScreenFrame) -> u64 {
     };
 }
 
+// Without the recorded group, force-close could stop only the recorder. SIGTERM lets the recorder
+// stop its recorded group itself; SIGKILL follows only if it does not exit within the reap budget.
+fn refuse_recorder(mut process: Child, reason: &str) -> Error {
+    if let Ok(pid) = i32::try_from(process.id()) {
+        let _signalled = kill(Pid::from_raw(pid), Signal::SIGTERM);
+    }
+
+    let deadline = Instant::now() + Session::FORCE_REAP_TIMEOUT;
+
+    while matches!(process.try_wait(), Ok(None)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    if matches!(process.try_wait(), Ok(None)) {
+        let _killed = process.kill();
+        thread::spawn(move || {
+            if let Err(error) = process.wait() {
+                tracing::warn!(%error, "failed to reap refused recorder");
+            }
+        });
+    }
+
+    return Error::RecorderStartup {
+        reason: format!(
+            "recorder did not report its recorded process group ({reason}); the recorder was terminated"
+        ),
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,5 +1746,62 @@ mod tests {
             .stop(StopRequest::default(), Some(Duration::from_millis(50)))
             .is_err());
         assert!(session.stop(StopRequest::default(), None).is_err());
+    }
+
+    #[test]
+    fn open_refuses_a_live_recorder_that_does_not_name_its_group() {
+        use std::ffi::OsString;
+        use termtrace_engine::recording::{record, RecordOptions};
+        use termtrace_model::execution::session::RecordingFailurePolicy;
+
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let session_path = temporary.path().join("session");
+        record(&RecordOptions {
+            failure_policy: RecordingFailurePolicy::Stop,
+            output_directory: session_path.clone(),
+            creation_alias: None,
+            lineage: None,
+            import_provenance: None,
+            tmux_pane: None,
+            command: vec![OsString::from("/bin/true")],
+            working_directory: None,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 9,
+            cell_height_px: 18,
+            geometry_provenance: Default::default(),
+            ghostty_profile: None,
+            visual_profile: None,
+            term: "xterm-256color".to_owned(),
+            environment: Default::default(),
+            colors: Default::default(),
+            forward_stdin: false,
+            continue_after_output_mirror_closes: false,
+            durability_policy: Default::default(),
+            provenance_policy: Default::default(),
+            resource_limits: Default::default(),
+        })
+        .expect("record fixture");
+        // Without completion the session reads as live, but no actor answers Status.
+        fs_err::remove_file(SessionLayout::new(&session_path).completion())
+            .expect("remove completion");
+
+        let recorder = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .spawn()
+            .expect("recorder stand-in");
+        let recorder_path = PathBuf::from(format!("/proc/{}", recorder.id()));
+
+        let error = Session::open(session_path, PathBuf::from("/unused"), Some(recorder))
+            .err()
+            .expect("open without group authority");
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        while recorder_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(error.to_string().contains("process group"), "{error}");
+        assert!(!recorder_path.exists(), "refused recorder was left running");
     }
 }
