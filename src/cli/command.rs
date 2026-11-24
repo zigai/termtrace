@@ -1,6 +1,8 @@
 use crate::cli::{
     analysis::args::{AnalyzeArgs, InspectFacadeArgs, PlaybackArgs, PlaybackWorkerArgs},
-    artifacts::args::{ArtifactArgs, BundleArgs, ScreenshotArgs, VideoFacadeArgs},
+    artifacts::args::{
+        ArtifactArgs, BundleArgs, BundleProfileArg, ScreenshotArgs, VideoFacadeArgs,
+    },
     compare::args::CompareArgs,
     control::args::{ScreenArgs, ScreenEncoding, SendArgs, StatusArgs, StopArgs, WaitArgs},
     frame::args::FrameArgs,
@@ -180,6 +182,15 @@ impl Cli {
                         "--durability-max-interval-ms and --durability-max-uncommitted-bytes require --durability bounded\n\nhelp: specify `--durability bounded` when supplying durability thresholds",
                     ));
                 }
+            }
+            Command::Bundle(bundle_args)
+                if bundle_args.screenshot
+                    && (bundle_args.profile != BundleProfileArg::Debug || bundle_args.archive) =>
+            {
+                return Err(cmd.error(
+                    ClapErrorKind::ArgumentConflict,
+                    "--screenshot requires --profile debug without --archive",
+                ));
             }
             Command::Screen(screen_args)
                 if screen_args.screen == ScreenEncoding::Diff && screen_args.since.is_none() =>

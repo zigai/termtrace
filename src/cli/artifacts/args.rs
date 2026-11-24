@@ -74,7 +74,7 @@ pub(in crate::cli) struct BundleArgs {
     /// Publish a deterministic compressed archive instead of a directory.
     #[arg(long)]
     pub(in crate::cli) archive: bool,
-    /// Include a semantic PNG screenshot of the last presented screen.
+    /// Include a semantic PNG of the last screen (debug profile only, no archive).
     #[arg(long)]
     pub(in crate::cli) screenshot: bool,
     /// Emit stable structured output as JSON.

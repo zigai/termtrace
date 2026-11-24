@@ -415,6 +415,31 @@ fn state_hash_selectors_reach_every_exact_state_workflow() {
 }
 
 #[test]
+fn bundle_rejects_screenshots_outside_debug_directories() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let destination = temporary.path().join("new-parent").join("bundle");
+
+    for options in [
+        &[][..],
+        &["--profile", "forensic"],
+        &["--profile", "debug", "--archive"],
+    ] {
+        Command::cargo_bin("termtrace")
+            .expect("binary should build")
+            .args(["bundle", "missing-session", "--screenshot", "--out"])
+            .arg(&destination)
+            .args(options)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "--screenshot requires --profile debug without --archive",
+            ));
+    }
+
+    assert!(!temporary.path().join("new-parent").exists());
+}
+
+#[test]
 fn bundles_publish_sensitivity_profiles_and_verify_offline() {
     let temporary = TempDir::new().expect("temporary directory");
     let session = temporary.path().join("bundle-session");

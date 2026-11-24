@@ -654,7 +654,7 @@ pub(super) struct BundleInput {
     out: String,
     /// Content policy; defaults to `screen`.
     profile: Option<BundleProfile>,
-    /// Include a PNG of the last presented screen.
+    /// Include a PNG of the last presented screen (debug profile only, no archive).
     #[serde(default)]
     screenshot: bool,
     /// Write one compressed archive instead of a directory.
