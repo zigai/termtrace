@@ -29,8 +29,8 @@ mod tests {
         }
     }
 
-    /// Serve `requests`, one per line, and collect every response once the server and its request
-    /// threads finish.
+    /// Serve `requests`, one per line, and collect every response written before the server
+    /// returns.
     fn exchange(requests: &[Value]) -> Vec<Value> {
         let input = requests
             .iter()
@@ -51,10 +51,8 @@ mod tests {
             return termtrace_sdk_server::serve(Cursor::new(input), output);
         });
 
-        let responses = receiver.iter().collect();
-
         server.join().expect("server thread").expect("serve");
-        return responses;
+        return receiver.try_iter().collect();
     }
 
     fn by_id(responses: Vec<Value>) -> HashMap<String, Value> {

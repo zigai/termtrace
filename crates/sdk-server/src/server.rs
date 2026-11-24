@@ -10,7 +10,7 @@ use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use termtrace_sdk::client::Terminal;
 use termtrace_sdk::instrumentation::Instrumentation;
 use termtrace_sdk::locator::WaitCancellation;
@@ -54,7 +54,27 @@ impl Server {
 
         let registry = Arc::new(methods::registry());
         let responder = Responder::new(output);
+        let mut requests = Vec::new();
+        let served = server.serve(input, &registry, &responder, &mut requests);
 
+        // Requests accepted before end of input still owe their responses.
+        for request in requests {
+            // A request thread already reports its own panic.
+            let _ignored = request.join();
+        }
+        server.recordings.clear();
+        server.originals.clear();
+        server.emitters.clear();
+        return served;
+    }
+
+    fn serve(
+        self: &Arc<Self>,
+        input: impl BufRead,
+        registry: &Arc<Registry>,
+        responder: &Responder,
+        requests: &mut Vec<JoinHandle<()>>,
+    ) -> io::Result<()> {
         for line in input.lines() {
             let line = line?;
             if line.trim().is_empty() {
@@ -64,11 +84,11 @@ impl Server {
             match protocol::parse(&line) {
                 Ok(Incoming::Request { id, method, params }) => {
                     if method == methods::INITIALIZE {
-                        responder.respond(&id, server.initialize(&params))?;
+                        responder.respond(&id, self.initialize(&params))?;
                         continue;
                     }
 
-                    if server.terminal.get().is_none() {
+                    if self.terminal.get().is_none() {
                         let failure = Failure::protocol(
                             NOT_INITIALIZED,
                             format!("call initialize before {method}"),
@@ -78,22 +98,19 @@ impl Server {
                         continue;
                     }
 
-                    server.spawn(&registry, &responder, id, method, params);
+                    requests.retain(|request| return !request.is_finished());
+                    requests.extend(self.spawn(registry, responder, id, method, params));
                 }
                 Ok(Incoming::Notification { method, params }) => {
                     if method == CANCEL
                         && let Ok(CancelParams { id }) = serde_json::from_str(params.get())
                     {
-                        server.cancel(&id);
+                        self.cancel(&id);
                     }
                 }
                 Err((id, failure)) => responder.respond(&id, Err(failure))?,
             }
         }
-
-        server.recordings.clear();
-        server.originals.clear();
-        server.emitters.clear();
         return Ok(());
     }
 
@@ -122,14 +139,14 @@ impl Server {
         id: Value,
         method: String,
         params: Box<RawValue>,
-    ) {
+    ) -> Option<JoinHandle<()>> {
         let Some(entry) = registry.get(method.as_str()).cloned() else {
             let failure = Failure::protocol(METHOD_NOT_FOUND, format!("unknown method `{method}`"));
             if let Err(error) = responder.respond(&id, Err(failure)) {
                 report_write_failure(&error);
             }
 
-            return;
+            return None;
         };
 
         let server = Arc::clone(self);
@@ -139,7 +156,7 @@ impl Server {
             .lock_cancellations()
             .insert(id.to_string(), cancellation.clone());
 
-        thread::spawn(move || {
+        return Some(thread::spawn(move || {
             let call = Call {
                 server: &server,
                 cancellation,
@@ -161,7 +178,7 @@ impl Server {
             if let Err(error) = responder.respond(&id, outcome) {
                 report_write_failure(&error);
             }
-        });
+        }));
     }
 
     fn cancel(&self, id: &Value) {
