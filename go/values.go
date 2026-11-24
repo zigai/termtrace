@@ -139,6 +139,14 @@ func (d *DecimalU64) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		return err
 	}
 
+	if !canonicalDecimal(text) {
+		return fmt.Errorf(
+			"%w: unsigned 64-bit decimal %q is not canonical",
+			errUnexpectedJSON,
+			text,
+		)
+	}
+
 	value, err := strconv.ParseUint(text, decimalBase, uint64Bits)
 	if err != nil {
 		return fmt.Errorf("termtrace: invalid unsigned 64-bit decimal %q: %w", text, err)
@@ -296,9 +304,23 @@ func (p *Pair[A, B]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
+func canonicalDecimal(text string) bool {
+	if text == "" || (len(text) > 1 && text[0] == '0') {
+		return false
+	}
+
+	for _, digit := range text {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
 func parseUint128(text string) (Uint128, error) {
 	value, ok := new(big.Int).SetString(text, decimalBase)
-	if !ok || value.Sign() < 0 || value.Cmp(maxUint128) > 0 {
+	if !ok || !canonicalDecimal(text) || value.Sign() < 0 || value.Cmp(maxUint128) > 0 {
 		return Uint128{}, fmt.Errorf(
 			"%w: invalid unsigned 128-bit integer %q",
 			errUnexpectedJSON,

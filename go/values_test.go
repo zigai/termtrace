@@ -53,7 +53,15 @@ func TestPathKeepsExactBytes(t *testing.T) {
 
 func TestWideIntegersKeepFullRange(t *testing.T) {
 	roundTrip(t, DecimalU64(18446744073709551615), `"18446744073709551615"`)
-	rejects[DecimalU64](t, `18446744073709551615`, `"18446744073709551616"`, `"-1"`, `"1e3"`)
+	rejects[DecimalU64](
+		t,
+		`18446744073709551615`,
+		`"18446744073709551616"`,
+		`"-1"`,
+		`"1e3"`,
+		`"01"`,
+		`"+1"`,
+	)
 
 	maxValue := Uint128{Hi: ^uint64(0), Lo: ^uint64(0)}
 	roundTrip(t, maxValue, `340282366920938463463374607431768211455`)
@@ -61,7 +69,7 @@ func TestWideIntegersKeepFullRange(t *testing.T) {
 	rejects[Uint128](t, `340282366920938463463374607431768211456`, `-1`, `"5"`)
 
 	roundTrip(t, DecimalU128{Uint128: maxValue}, `"340282366920938463463374607431768211455"`)
-	rejects[DecimalU128](t, `5`, `"340282366920938463463374607431768211456"`)
+	rejects[DecimalU128](t, `5`, `"340282366920938463463374607431768211456"`, `"042"`, `"+42"`)
 }
 
 func TestPairIsATwoElementArray(t *testing.T) {
