@@ -143,7 +143,7 @@ pub(in crate::cli) fn run_doctor(
 
     if arguments.fix && !state.repairs.is_empty() {
         for path in &state.repairs {
-            let action = format!("chmod 700 {}", shell_path(path, home.as_deref()));
+            let action = format!("chmod -- 700 {}", shell_path(path, home.as_deref()));
             write_progress(response, &action);
             let error = fs::set_permissions(path, Permissions::from_mode(0o700)).err();
             fixes.push(DoctorFixOutcome {
@@ -585,7 +585,7 @@ fn state_fix(repairable: bool, repairs: &[PathBuf], home: Option<&Path>) -> Doct
         .collect();
 
     return DoctorFix {
-        command: Some(format!("chmod 700 {}", paths.join(" "))),
+        command: Some(format!("chmod -- 700 {}", paths.join(" "))),
         manual: None,
         automatic: true,
     };

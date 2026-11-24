@@ -350,6 +350,48 @@ fn doctor_require_passes_ready_capabilities_and_fails_blocked_ones() {
 }
 
 #[test]
+fn doctor_suggests_a_working_repair_for_dash_prefixed_state() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("-state");
+    fs::create_dir_all(&state).expect("create state directory");
+    fs::set_permissions(&state, Permissions::from_mode(0o755)).expect("insecure state mode");
+
+    let report = Command::cargo_bin("termtrace")
+        .expect("binary should build")
+        .current_dir(temporary.path())
+        .env("TERMTRACE_STATE_DIR", "-state")
+        .env("PATH", "")
+        .args(["doctor", "--json"])
+        .assert()
+        .code(1);
+    let report: serde_json::Value =
+        serde_json::from_slice(&report.get_output().stdout).expect("doctor JSON");
+    let state_check = report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|check| return check["id"] == "state.root")
+        .expect("state check");
+    let repair = state_check["fix"]["command"]
+        .as_str()
+        .expect("repair command");
+
+    Command::new("/bin/sh")
+        .current_dir(temporary.path())
+        .args(["-c", repair])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::metadata(state)
+            .expect("state metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
+#[test]
 fn doctor_tmux_integration_applicability_preserves_diagnostics() {
     let script = r#"#!/bin/sh
 if [ "$1" = "-V" ]; then
