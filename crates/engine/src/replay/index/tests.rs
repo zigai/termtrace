@@ -358,8 +358,10 @@ fn index_session_rejects_a_zero_sampling_stride_without_panicking() {
     )
     .expect_err("zero stride")
     .to_string();
-
-    assert!(error.contains("sampling stride must be positive"), "{error}");
+    assert!(
+        error.contains("sampling stride must be positive"),
+        "{error}"
+    );
     assert!(
         !fs_err::read_dir(&session)
             .expect("session entries")

@@ -61,7 +61,6 @@ fn a_zero_limit_event_page_is_rejected() {
 
     store.initialize(manifest(), events, 2).expect("history");
     let snapshot = store.read().expect("snapshot");
-
     let error = store
         .events(&snapshot, 1, 0)
         .expect_err("zero limit")

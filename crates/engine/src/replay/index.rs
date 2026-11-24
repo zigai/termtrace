@@ -306,7 +306,6 @@ fn configured_sampling_stride() -> Result<Option<u64>> {
             "TERMTRACE_INDEX_FPS must be at most 1000000000",
         ));
     }
-
     return Ok(Some(stride));
 }
 
@@ -786,7 +785,6 @@ impl StateIndexWriter {
         if stride_ns == Some(0) {
             return Err(invalid_replay("sampling stride must be positive"));
         }
-
         return Ok(Self {
             writer: secure_writer(&directory.join(STATE_INDEX))?,
             selection,

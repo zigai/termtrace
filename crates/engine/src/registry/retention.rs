@@ -150,6 +150,7 @@ impl SessionRegistry {
         let (registered, corrupt_entries, stale_aliases) =
             self.reap_and_resolve_protected_paths(apply)?;
         report.skipped_corrupt_registry_entries = corrupt_entries;
+
         if apply {
             report.removed_stale_aliases = u64::try_from(stale_aliases.len()).unwrap_or(u64::MAX);
         }

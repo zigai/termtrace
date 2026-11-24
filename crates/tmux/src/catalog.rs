@@ -383,6 +383,7 @@ impl TmuxCatalog {
         mut visit: impl FnMut(TmuxEventRecord) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         check_limit(limit)?;
+
         let first = from_sequence.max(1);
 
         if first > self.head.sequence {

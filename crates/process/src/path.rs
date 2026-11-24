@@ -51,7 +51,6 @@ mod tests {
         let tool = temporary.path().join("tool");
         fs::write(&tool, "#!/bin/sh\nexit 0\n").expect("tool script");
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).expect("owner executable");
-
         assert!(is_executable(&tool));
         assert!(!is_executable(temporary.path()));
 
