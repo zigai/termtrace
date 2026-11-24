@@ -30,6 +30,7 @@ pub mod video;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use std::time::Duration;
+use termtrace_sdk::locator::wait_duration_from_secs;
 
 /// Parse and validate an optional timeout in seconds, falling back to a shared default.
 ///
@@ -49,6 +50,18 @@ pub fn parse_timeout(timeout_secs: Option<f64>, default: Duration) -> PyResult<D
         return pyo3::exceptions::PyValueError::new_err(format!(
             "timeout {secs} is out of range: {error}"
         ));
+    });
+}
+
+/// Parse an optional control-wait duration in seconds, bounded by the shared control wait
+/// maximum, falling back to `default`.
+///
+/// # Errors
+///
+/// Returns `ValueError` when `seconds` is negative, not finite, or above the bound.
+pub fn parse_wait_duration(seconds: Option<f64>, default: Duration) -> PyResult<Duration> {
+    return seconds.map_or(Ok(default), |seconds| {
+        return wait_duration_from_secs(seconds).map_err(pyo3::exceptions::PyValueError::new_err);
     });
 }
 

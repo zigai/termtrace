@@ -5,7 +5,7 @@
 use crate::errors::{locator_err, query_err};
 use crate::host::{Arg, Model};
 use crate::screen::PyFrame;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -15,9 +15,8 @@ use std::time::Duration;
 use termtrace_sdk::client::{Session, Terminal};
 use termtrace_sdk::defaults;
 use termtrace_sdk::locator::{
-    wait_duration_from_secs, Locator, LocatorCondition, LocatorSpec, LocatorWaitOptions,
-    LocatorWaitResult, MatchRange, MatchedCell, QueryDescription, QueryResult, ScreenMatch,
-    StyleFilter, WaitCancellation,
+    Locator, LocatorCondition, LocatorSpec, LocatorWaitOptions, LocatorWaitResult, MatchRange,
+    MatchedCell, QueryDescription, QueryResult, ScreenMatch, StyleFilter, WaitCancellation,
 };
 use termtrace_sdk::screen::ScreenRegion;
 
@@ -31,12 +30,6 @@ pub(crate) fn regex_spec(pattern: &Bound<'_, PyAny>) -> PyResult<LocatorSpec> {
     })?;
 
     return LocatorSpec::native_regex(source.to_str()?).map_err(|error| return query_err(&error));
-}
-
-fn seconds(value: Option<f64>, default: Duration) -> PyResult<Duration> {
-    return value.map_or(Ok(default), |seconds| {
-        return wait_duration_from_secs(seconds).map_err(PyValueError::new_err);
-    });
 }
 
 /// Cooperative cancellation for locator waits, shared across threads.
@@ -536,8 +529,8 @@ impl PyLocator {
         timeout_secs: Option<f64>,
         interval_secs: Option<f64>,
     ) -> PyResult<PyLocatorWaitResult> {
-        let timeout = seconds(timeout_secs, defaults::WAIT_TIMEOUT)?;
-        let interval = seconds(interval_secs, defaults::LOCATOR_POLL_INTERVAL)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let interval = crate::parse_wait_duration(interval_secs, defaults::LOCATOR_POLL_INTERVAL)?;
 
         return self
             .run(py, |locator| return locator.wait(timeout, interval))
@@ -557,9 +550,9 @@ impl PyLocator {
         interval_secs: Option<f64>,
         stable_for_secs: Option<f64>,
     ) -> PyResult<PyLocatorWaitResult> {
-        let timeout = seconds(timeout_secs, defaults::WAIT_TIMEOUT)?;
-        let interval = seconds(interval_secs, defaults::LOCATOR_POLL_INTERVAL)?;
-        let stable_for = seconds(stable_for_secs, Duration::ZERO)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let interval = crate::parse_wait_duration(interval_secs, defaults::LOCATOR_POLL_INTERVAL)?;
+        let stable_for = crate::parse_wait_duration(stable_for_secs, Duration::ZERO)?;
 
         return self
             .run(py, |locator| {
@@ -601,9 +594,9 @@ impl PyLocator {
         let condition = condition.map_or(LocatorCondition::Exists, |condition| return condition.0);
         let options = LocatorWaitOptions {
             condition,
-            timeout: seconds(timeout_secs, defaults::WAIT_TIMEOUT)?,
-            interval: seconds(interval_secs, defaults::LOCATOR_POLL_INTERVAL)?,
-            stable_for: seconds(stable_for_secs, Duration::ZERO)?,
+            timeout: crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?,
+            interval: crate::parse_wait_duration(interval_secs, defaults::LOCATOR_POLL_INTERVAL)?,
+            stable_for: crate::parse_wait_duration(stable_for_secs, Duration::ZERO)?,
             cancel: cancel.map(|cancel| return cancel.inner.clone()),
         };
 

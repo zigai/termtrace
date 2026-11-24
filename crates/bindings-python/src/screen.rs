@@ -20,7 +20,7 @@ use termtrace_model::terminal::{
 use termtrace_sdk::client::Terminal;
 use termtrace_sdk::defaults;
 use termtrace_sdk::input::Reaction;
-use termtrace_sdk::locator::{wait_duration_from_secs, LocatorSpec, ScreenFrameQuery, StyleFilter};
+use termtrace_sdk::locator::{LocatorSpec, ScreenFrameQuery, StyleFilter};
 use termtrace_sdk::screen::{
     frame_text, FrameDetail, ScreenFrame, ScreenPredicate, ScreenProjectionRequest, ScreenRegion,
     ScreenWaitResult, StableCaptureOptions, StableScreenCapture,
@@ -251,12 +251,6 @@ fn projection(
     };
 }
 
-fn seconds(value: Option<f64>, default: Duration) -> PyResult<Duration> {
-    return value.map_or(Ok(default), |seconds| {
-        return wait_duration_from_secs(seconds).map_err(PyValueError::new_err);
-    });
-}
-
 fn reaction(object: &Bound<'_, PyAny>) -> PyResult<Reaction> {
     let dict = object
         .cast::<PyDict>()
@@ -272,7 +266,8 @@ fn reaction(object: &Bound<'_, PyAny>) -> PyResult<Reaction> {
         match name.as_str() {
             "changed_from" => reaction.changed_from = value.extract::<Option<String>>()?,
             "timeout_secs" => {
-                reaction.timeout = seconds(Some(value.extract::<f64>()?), reaction.timeout)?;
+                reaction.timeout =
+                    crate::parse_wait_duration(Some(value.extract::<f64>()?), reaction.timeout)?;
             }
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -510,8 +505,8 @@ impl PyScreen {
         reaction: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Framed<StableScreenCapture>> {
         let options = StableCaptureOptions {
-            stable_for: seconds(stable_for_secs, defaults::IDLE_STABLE_FOR)?,
-            timeout: seconds(timeout_secs, defaults::WAIT_TIMEOUT)?,
+            stable_for: crate::parse_wait_duration(stable_for_secs, defaults::IDLE_STABLE_FOR)?,
+            timeout: crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?,
             projection: projection(detail, region),
             allow_incomplete,
             reaction: reaction.map(self::reaction).transpose()?,
@@ -544,8 +539,8 @@ impl PyScreen {
         timeout_secs: Option<f64>,
     ) -> PyResult<Framed<ScreenWaitResult>> {
         let predicate = predicate.0;
-        let stable_for = seconds(stable_for_secs, Duration::ZERO)?;
-        let timeout = seconds(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let stable_for = crate::parse_wait_duration(stable_for_secs, Duration::ZERO)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
 
         let outcome = py.detach(|| {
             return self
@@ -646,7 +641,7 @@ impl PyScreen {
         timeout_secs: Option<f64>,
         unwrap: bool,
     ) -> PyResult<PyResolvedState> {
-        let timeout = crate::parse_timeout(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
 
         return py.detach(|| return self.blocking_wait_for_text(&pattern, timeout, unwrap));
     }
@@ -664,7 +659,7 @@ impl PyScreen {
         py: Python<'_>,
         timeout_secs: Option<f64>,
     ) -> PyResult<PyResolvedState> {
-        let timeout = crate::parse_timeout(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
 
         return py.detach(|| return self.blocking_wait_for_idle(timeout));
     }

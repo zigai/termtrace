@@ -584,6 +584,14 @@ def test_live_locator_parity_rich_frame_and_waits() -> None:
             for bad in (-1.0, math.nan, math.inf, 3600.5):
                 with pytest.raises(ValueError):
                     locator.wait_for(timeout_secs=bad)
+            for over_bound in (
+                lambda: screen.wait_for_text("END", timeout_secs=3600.5),
+                lambda: screen.wait_for_idle(timeout_secs=3600.5),
+                lambda: rec.actions().until_screen("END", timeout_secs=3600.5),
+                lambda: rec.actions().until_idle(timeout_secs=3600.5),
+            ):
+                with pytest.raises(ValueError):
+                    over_bound()
             with pytest.raises(QueryError):
                 locator.wait_for(timeout_secs=0)
             with pytest.raises(QueryError):

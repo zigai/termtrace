@@ -381,7 +381,7 @@ impl PyActionBuilder {
         timeout_secs: Option<f64>,
         unwrap: bool,
     ) -> PyResult<PyRef<'_, Self>> {
-        let timeout = crate::parse_timeout(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
         return Self::edit(slf, |request| {
             request.postcondition = ActionCondition::Screen {
                 predicate: ScreenPredicate::Contains {
@@ -432,7 +432,7 @@ impl PyActionBuilder {
         reaction_timeout_ms: Option<u64>,
     ) -> PyResult<PyRef<'_, Self>> {
         let stable_for = stable_for_ms.map_or(defaults::IDLE_STABLE_FOR, Duration::from_millis);
-        let timeout = crate::parse_timeout(timeout_secs, defaults::WAIT_TIMEOUT)?;
+        let timeout = crate::parse_wait_duration(timeout_secs, defaults::WAIT_TIMEOUT)?;
         let reaction = Reaction {
             changed_from: None,
             timeout: reaction_timeout_ms.map_or(Ok(defaults::REACTION_TIMEOUT), wait_millis)?,
