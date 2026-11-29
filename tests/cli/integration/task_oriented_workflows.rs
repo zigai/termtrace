@@ -1059,6 +1059,48 @@ fn send_until_output_waits_for_program_output() {
 }
 
 #[test]
+fn row_and_region_waits_outside_the_viewport_fail_at_once() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record", "-d", "bounds", "--cols", "12", "--rows", "4", "--", "/bin/sh", "-c",
+            "sleep 30",
+        ])
+        .assert()
+        .success();
+
+    for (flag, value, message) in [
+        (
+            "--row-contains",
+            "4:x",
+            "row 4 lies outside the 12x4 viewport",
+        ),
+        (
+            "--region-contains",
+            "0,0,13,2:x",
+            "region 0,0,13,2 lies outside the 12x4 viewport",
+        ),
+    ] {
+        let mut wait = Command::cargo_bin("termtrace").expect("binary should build");
+        wait.env("TERMTRACE_STATE_DIR", &state)
+            .args(["wait", "bounds", flag, value, "--timeout", "30s"])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+    }
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "bounds", "--wait"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn last_action_stops_at_the_next_resize() {
     let temporary = TempDir::new().expect("temporary directory");
     let state = temporary.path().join("state");

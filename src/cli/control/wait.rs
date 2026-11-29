@@ -65,6 +65,39 @@ pub(in crate::cli) fn run_wait(
     }
 
     let predicate = parse_screen_predicate(&arguments)?;
+    let extent = match &predicate {
+        ScreenPredicate::RowContains { row, .. } => {
+            Some((format!("row {row}"), 0, row.saturating_add(1)))
+        }
+        ScreenPredicate::RegionContains { region, .. } => Some((
+            format!(
+                "region {},{},{},{}",
+                region.left, region.top, region.right, region.bottom
+            ),
+            region.right,
+            region.bottom,
+        )),
+        _ => None,
+    };
+
+    if let Some((target, right, bottom)) = extent {
+        let geometry = attached
+            .frame(ScreenProjectionRequest {
+                detail: FrameDetail::None,
+                region: None,
+            })
+            .into_diagnostic()?
+            .geometry;
+
+        if right > geometry.cols || bottom > geometry.rows {
+            return Err(miette::miette!(
+                "{target} lies outside the {}x{} viewport",
+                geometry.cols,
+                geometry.rows
+            ));
+        }
+    }
+
     let outcome = attached
         .wait_screen(predicate, arguments.stable_for, timeout)
         .into_diagnostic()?;
