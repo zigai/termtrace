@@ -59,4 +59,4 @@ use observation::{
     admitted_postcondition, evaluate_action_postcondition, AdmittedAction, AdmittedPostcondition,
 };
 pub(in crate::recording::control) use response::screen_frame_error;
-use response::{control_error_code, mutation_failure_effect};
+use response::{control_error_code, control_error_message, mutation_failure_effect};

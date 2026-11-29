@@ -223,3 +223,39 @@ fn rejected_control_requests_do_not_terminate_the_recorder_actor() {
     let completion = read_completion(&session).expect("durable completion");
     assert!(completion.failure.is_none());
 }
+
+#[test]
+fn rejected_send_names_the_rejection_once() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args(["record", "-d", "reject", "--", "/bin/sh", "-c", "sleep 30"])
+        .assert()
+        .success();
+
+    let mut send = Command::cargo_bin("termtrace").expect("binary should build");
+    let rejected = send
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args(["send", "reject", "paste:\u{1}"])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let rejected = String::from_utf8_lossy(&rejected);
+    assert_eq!(
+        rejected
+            .matches("rejected control request `unsafe_paste_content`")
+            .count(),
+        1,
+        "{rejected}"
+    );
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "reject", "--wait"])
+        .assert()
+        .success();
+}

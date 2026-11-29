@@ -1,10 +1,11 @@
 use super::{
-    actor_boundaries, control_error_code, control_error_response, evaluate_action_postcondition,
-    mpsc, mutation_failure_effect, presented_state_hash, reaction_window, screen_frame_error,
-    ActionInputResult, AdmittedAction, AdmittedPostcondition, ControlCommand, ControlErrorDetails,
-    ControlPayload, ControlRequest, ControlResponse, ControlResult, Duration, Error,
-    EventLogWriter, InputSequenceExecution, InputSequenceFailureDetails, Instant, MutationEffect,
-    Result, SessionActor, Uuid, CONTROL_PROTOCOL_VERSION,
+    actor_boundaries, control_error_code, control_error_message, control_error_response,
+    evaluate_action_postcondition, mpsc, mutation_failure_effect, presented_state_hash,
+    reaction_window, screen_frame_error, ActionInputResult, AdmittedAction, AdmittedPostcondition,
+    ControlCommand, ControlErrorDetails, ControlPayload, ControlRequest, ControlResponse,
+    ControlResult, Duration, Error, EventLogWriter, InputSequenceExecution,
+    InputSequenceFailureDetails, Instant, MutationEffect, Result, SessionActor, Uuid,
+    CONTROL_PROTOCOL_VERSION,
 };
 use std::result::Result as StdResult;
 
@@ -351,7 +352,7 @@ pub(super) fn input_sequence_error_response(
         error => control_error_response(
             request_id,
             control_error_code(error),
-            error.to_string(),
+            control_error_message(error),
             effect,
         ),
     };

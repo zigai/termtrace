@@ -99,6 +99,13 @@ pub(in crate::recording::control) fn screen_frame_failure_details(
     };
 }
 
+pub(super) fn control_error_message(error: &Error) -> String {
+    return match error {
+        Error::ControlRejected { message, .. } => message.clone(),
+        error => error.to_string(),
+    };
+}
+
 pub(super) fn control_error_code(error: &Error) -> &str {
     match error {
         Error::ControlRejected { code, .. } => return code,

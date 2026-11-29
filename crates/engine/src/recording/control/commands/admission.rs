@@ -1,11 +1,11 @@
 use super::{
-    action, actor_boundaries, admitted_postcondition, control_error_code, control_error_response,
-    control_rejected, deliver_response, is_lowercase_blake3_hex, mpsc, mutation_failure_effect,
-    presented_state_hash, reaction_window, screen_frame_error, terminal_error,
-    validate_screen_region, AdmittedAction, ControlCommand, ControlErrorDetails, ControlRequest,
-    ControlResponse, ControlResult, Duration, Error, InputSequenceExecution, Instant,
-    MutationEffect, PendingInputSequence, Result, ScreenWaiter, SessionActor, WaiterReaction,
-    CONTROL_PROTOCOL_VERSION, MAX_SCREEN_WAITERS,
+    action, actor_boundaries, admitted_postcondition, control_error_code, control_error_message,
+    control_error_response, control_rejected, deliver_response, is_lowercase_blake3_hex, mpsc,
+    mutation_failure_effect, presented_state_hash, reaction_window, screen_frame_error,
+    terminal_error, validate_screen_region, AdmittedAction, ControlCommand, ControlErrorDetails,
+    ControlRequest, ControlResponse, ControlResult, Duration, Error, InputSequenceExecution,
+    Instant, MutationEffect, PendingInputSequence, Result, ScreenWaiter, SessionActor,
+    WaiterReaction, CONTROL_PROTOCOL_VERSION, MAX_SCREEN_WAITERS,
 };
 use termtrace_model::terminal::screen::screen_match_text;
 use termtrace_model::{execution::event::InputKind, protocol::control::InputSequenceAtom};
@@ -367,7 +367,7 @@ impl SessionActor<'_> {
                             _ => control_error_response(
                                 request.request_id,
                                 control_error_code(&error),
-                                error.to_string(),
+                                control_error_message(&error),
                                 MutationEffect::NotApplied,
                             ),
                         };
@@ -472,7 +472,7 @@ impl SessionActor<'_> {
             (Err(error), _) => control_error_response(
                 request.request_id,
                 control_error_code(error),
-                error.to_string(),
+                control_error_message(error),
                 effect,
             ),
         };
