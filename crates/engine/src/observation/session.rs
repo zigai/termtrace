@@ -30,7 +30,7 @@ use termtrace_model::{
         ObservationSourceKind, StatePoint, TruthLayer,
     },
     terminal::replay::{ReplayEndpoint, StateSelector},
-    terminal::screen::ScreenFrameSource,
+    terminal::screen::{ScreenFrame, ScreenFrameContent, ScreenFrameSource, ScreenRegion},
     terminal::state::SemanticState,
     value::ByteString,
 };
@@ -283,7 +283,93 @@ pub fn observation_from_live_snapshot(
     });
 }
 
-/// Observe an explicitly requested validated incomplete canonical prefix.
+/// Build a truth-labeled observation from one actor-owned live text frame, so the
+/// observation and the frame's full rows name the same presented state.
+///
+/// # Errors
+///
+/// Returns an error when the session identity is invalid, or the frame is not a full-viewport
+/// text projection the live actor produced.
+pub fn observation_from_live_frame(session: &Path, frame: &ScreenFrame) -> Result<Observation> {
+    let canonical = session.canonicalize().map_err(|source| {
+        return Error::Filesystem {
+            path: session.to_path_buf(),
+            source,
+        };
+    })?;
+
+    let manifest = read_manifest(&canonical)?;
+    let ScreenFrameSource::Actor {
+        session_id,
+        boundaries,
+        observed_monotonic_ns,
+        ..
+    } = &frame.source
+    else {
+        return Err(observation_error(
+            "live frame was not produced by the actor",
+        ));
+    };
+
+    let ScreenFrameContent::Text { rows } = &frame.data else {
+        return Err(observation_error("live frame lacks text rows"));
+    };
+
+    if *session_id != manifest.session_id || frame.returned_region != full_region(frame) {
+        return Err(observation_error(
+            "live frame does not cover this session's full viewport",
+        ));
+    }
+
+    let viewport_text = rows
+        .iter()
+        .map(|row| return row.text.trim_end_matches(' '))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let observed = ObservationFrame {
+        viewport_text,
+        cols: frame.geometry.cols,
+        rows: frame.geometry.rows,
+        cursor_column: frame.cursor.column,
+        cursor_row: frame.cursor.row,
+        cursor_visible: frame.cursor.visible,
+        modes: frame.modes.clone(),
+    };
+    let payload_hash = frame_hash(&observed)?;
+
+    return Ok(Observation {
+        source_kind: ObservationSourceKind::LiveSession,
+        session_id: Some(manifest.session_id),
+        canonical_session: Some(ByteString::from(canonical.as_os_str().as_bytes())),
+        source_completed: false,
+        state_point: StatePoint::LatestPresented,
+        state_id: None,
+        state_hash: frame.state_hash.clone(),
+        event_seq: boundaries.observed.next_event_seq.checked_sub(1),
+        monotonic_ns: Some(*observed_monotonic_ns),
+        presented: frame.presented,
+        boundary: boundaries.observed.clone(),
+        capture_quality: CaptureQuality::Live,
+        truth_layer: TruthLayer::Semantic,
+        integrity: ObservationIntegrity::CanonicalChained,
+        resolution: ObservationResolution::ActorSnapshot,
+        frame: observed,
+        payload_hash,
+    });
+}
+
+fn full_region(frame: &ScreenFrame) -> ScreenRegion {
+    return ScreenRegion {
+        top: 0,
+        left: 0,
+        right: frame.geometry.cols,
+        bottom: frame.geometry.rows,
+    };
+}
+
+/// Observe an explicitly requested validated incomplete canonical prefix, together with the
+/// observed semantic state.
 ///
 /// # Errors
 ///
@@ -293,7 +379,7 @@ pub fn observe_validated_prefix(
     session: &Path,
     point: StatePoint,
     include_hidden: bool,
-) -> Result<Observation> {
+) -> Result<(Observation, SemanticState)> {
     let canonical = session.canonicalize().map_err(|source| {
         return Error::Filesystem {
             path: session.to_path_buf(),
@@ -349,7 +435,7 @@ pub fn observe_validated_prefix(
         }
     };
 
-    return Ok(Observation {
+    let observation = Observation {
         source_kind: ObservationSourceKind::InterruptedSession,
         session_id: Some(manifest.session_id),
         canonical_session: Some(ByteString::from(canonical.as_os_str().as_bytes())),
@@ -371,7 +457,9 @@ pub fn observe_validated_prefix(
         resolution: ObservationResolution::CanonicalReplay,
         frame,
         payload_hash,
-    });
+    };
+
+    return Ok((observation, inspection.state));
 }
 
 fn observe_completed(

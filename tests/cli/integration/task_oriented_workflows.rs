@@ -1059,6 +1059,188 @@ fn send_until_output_waits_for_program_output() {
 }
 
 #[test]
+fn exact_and_sparse_screens_account_for_every_viewport_cell() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "grid",
+            "--cols",
+            "12",
+            "--rows",
+            "4",
+            "--until-screen",
+            "日本",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'ready 日本'; sleep 30",
+        ])
+        .assert()
+        .success();
+
+    let screen = |encoding: &str| {
+        let mut screen = Command::cargo_bin("termtrace").expect("binary should build");
+        let output = screen
+            .env("TERMTRACE_STATE_DIR", &state)
+            .args(["screen", "--json", "grid", "--screen", encoding])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let observed: serde_json::Value =
+            serde_json::from_slice(&output).expect("screen response should be JSON");
+        return observed["screen"].clone();
+    };
+
+    let blank = " ".repeat(12);
+    assert_eq!(
+        screen("exact"),
+        serde_json::json!(["ready 日本  ", &blank, &blank, &blank].join("\n"))
+    );
+    assert_eq!(screen("sparse")["blank_rows_omitted"], 3);
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "grid", "--wait"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn exact_screen_reads_a_continuously_repainting_screen_at_once() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "ticker",
+            "--cols",
+            "12",
+            "--rows",
+            "2",
+            "--until-screen",
+            "tick",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            "import itertools, os, time\nfor i in itertools.count():\n    os.write(1, b'\\rtick %d' % i)\n    time.sleep(0.0002)",
+        ])
+        .assert()
+        .success();
+
+    for _ in 0..5 {
+        let mut screen = Command::cargo_bin("termtrace").expect("binary should build");
+        let output = screen
+            .env("TERMTRACE_STATE_DIR", &state)
+            .args(["screen", "--json", "ticker", "--screen", "exact"])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let observed: serde_json::Value =
+            serde_json::from_slice(&output).expect("screen response should be JSON");
+        let exact = observed["screen"].as_str().expect("exact screen text");
+        assert!(exact.starts_with("tick "), "{exact:?}");
+        assert_eq!(exact.split('\n').count(), 2, "{exact:?}");
+    }
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "ticker", "--wait"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn exact_screen_reads_the_largest_viewport_and_completed_and_recovered_sessions() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "large",
+            "--cols",
+            "500",
+            "--rows",
+            "500",
+            "--until-screen",
+            "corner",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'top\\033[500;495Hcorner'; sleep 30",
+        ])
+        .assert()
+        .success();
+
+    let exact = |arguments: &[&OsStr]| {
+        let mut screen = Command::cargo_bin("termtrace").expect("binary should build");
+        let output = screen
+            .env("TERMTRACE_STATE_DIR", &state)
+            .args(["screen", "--json", "--screen", "exact"])
+            .args(arguments)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let observed: serde_json::Value =
+            serde_json::from_slice(&output).expect("screen response should be JSON");
+        return observed["screen"]
+            .as_str()
+            .expect("exact screen text")
+            .to_owned();
+    };
+
+    let expect_large = |exact: &str| {
+        let rows = exact.split('\n').collect::<Vec<_>>();
+        assert_eq!(rows.len(), 500);
+        assert!(rows.iter().all(|row| return row.chars().count() == 500));
+        assert!(rows
+            .first()
+            .is_some_and(|row| return row.starts_with("top ")));
+        assert!(rows
+            .last()
+            .is_some_and(|row| return row.ends_with("corner")));
+    };
+    expect_large(&exact(&[OsStr::new("large")]));
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "large", "--wait"])
+        .assert()
+        .success();
+
+    let session = SessionRegistry::open(&state)
+        .expect("registry")
+        .resolve("large")
+        .expect("recording")
+        .session_path();
+
+    expect_large(&exact(&[session.as_os_str()]));
+
+    fs_err::remove_file(session.join("completion.json")).expect("remove completion fixture");
+    expect_large(&exact(&[
+        session.as_os_str(),
+        OsStr::new("--recover-prefix"),
+    ]));
+}
+
+#[test]
 fn row_and_region_waits_outside_the_viewport_fail_at_once() {
     let temporary = TempDir::new().expect("temporary directory");
     let state = temporary.path().join("state");

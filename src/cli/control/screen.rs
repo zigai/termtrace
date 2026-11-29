@@ -5,6 +5,8 @@ use termtrace_engine::observation::observe_completed_with_formats;
 use termtrace_model::terminal::{
     diff::{row_moves, RowMove},
     observation::Observation,
+    screen::{self, ScreenFrameContent},
+    state::SemanticState,
 };
 use termtrace_terminal::Format as GhosttyFormat;
 
@@ -59,6 +61,7 @@ pub(in crate::cli) fn run_screen(
                 let obs = if arguments.recover_prefix {
                     observe_validated_prefix(&session, point, arguments.include_hidden)
                         .into_diagnostic()?
+                        .0
                 } else {
                     attach_session(&session)?
                         .observe(point, arguments.include_hidden)
@@ -96,15 +99,15 @@ pub(in crate::cli) fn run_screen(
 
     let resolved = resolve_session(arguments.session)?;
     let session = resolved.path.clone();
-    let (mut observation, stable_hash) = if arguments.recover_prefix {
-        let observation = observe_validated_prefix(
+    let exact = arguments.screen == ScreenEncoding::Exact;
+    let (mut observation, exact_rows, stable_hash) = if arguments.recover_prefix {
+        let (observation, state) = observe_validated_prefix(
             &session,
             StatePoint::LatestPresented,
             arguments.include_hidden,
         )
         .into_diagnostic()?;
-
-        (observation, None)
+        (observation, Some(exact_rows(&state)), None)
     } else {
         if !matches!(
             resolved.phase,
@@ -143,8 +146,27 @@ pub(in crate::cli) fn run_screen(
             (capture.quality == StableCaptureQuality::Stable).then_some(capture.frame.state_hash)
         };
 
-        match attached.observe(StatePoint::LatestPresented, false) {
-            Ok(observation) => (observation, stable_hash),
+        let observed = if exact {
+            attached
+                .observe_with_text_frame(StatePoint::LatestPresented, false)
+                .map(|(observation, frame)| return (observation, Some(frame.data)))
+        } else {
+            attached
+                .observe(StatePoint::LatestPresented, false)
+                .map(|observation| return (observation, None))
+        };
+
+        match observed {
+            Ok((observation, None)) => (observation, None, stable_hash),
+            Ok((observation, Some(ScreenFrameContent::Text { rows }))) => {
+                let rows = rows.into_iter().map(|row| return row.text).collect();
+                (observation, Some(rows), stable_hash)
+            }
+            Ok((_, Some(_))) => {
+                return Err(miette::miette!(
+                    "text projection returned another frame detail"
+                ));
+            }
             Err(_) if resolved.phase != SessionPhase::Live => {
                 return write_session_lifecycle(response, &resolved, "screen", ExitCode::FAILURE);
             }
@@ -250,7 +272,11 @@ pub(in crate::cli) fn run_screen(
     }
 
     let screen = match arguments.screen {
-        ScreenEncoding::Exact => Some(serde_json::Value::String(observation.frame.viewport_text)),
+        ScreenEncoding::Exact => {
+            let rows =
+                exact_rows.ok_or_else(|| miette::miette!("exact screen requires full rows"))?;
+            Some(serde_json::Value::String(rows.join("\n")))
+        }
         ScreenEncoding::Text => Some(serde_json::Value::String(
             observation
                 .frame
@@ -274,7 +300,9 @@ pub(in crate::cli) fn run_screen(
                     .observe(point, false)
                     .into_diagnostic()?
             } else {
-                observe_validated_prefix(&session, point, false).into_diagnostic()?
+                observe_validated_prefix(&session, point, false)
+                    .into_diagnostic()?
+                    .0
             };
 
             Some(difference(
@@ -358,6 +386,14 @@ pub(super) struct DiffScreenResponse<'viewport> {
     rows: Vec<(usize, &'viewport str)>,
 }
 
+fn exact_rows(state: &SemanticState) -> Vec<String> {
+    return state
+        .grid
+        .iter()
+        .map(|row| return screen::row_text(&row.cells))
+        .collect();
+}
+
 pub(super) fn sparse(viewport_text: &str) -> serde_json::Value {
     let rows: Vec<(usize, &str)> = viewport_text
         .lines()
@@ -367,7 +403,7 @@ pub(super) fn sparse(viewport_text: &str) -> serde_json::Value {
             return (!text.is_empty()).then(|| return (row, text));
         })
         .collect();
-    let total_rows = viewport_text.lines().count();
+    let total_rows = viewport_text.split('\n').count();
     let response = SparseScreenResponse {
         encoding: "rows",
         blank_rows_omitted: total_rows.saturating_sub(rows.len()),

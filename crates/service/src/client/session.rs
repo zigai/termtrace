@@ -27,8 +27,8 @@ use termtrace_control::{
 use termtrace_engine::{
     inspection::wait_for_completion,
     observation::{
-        observation_from_live_snapshot, observe_session_with_options, project_screen_frame,
-        resolved_screen_state_for_session, semantic_state_from_live_snapshot,
+        observation_from_live_frame, observation_from_live_snapshot, observe_session_with_options,
+        project_screen_frame, resolved_screen_state_for_session, semantic_state_from_live_snapshot,
         semantic_state_with_hash_for_session, state_text,
     },
 };
@@ -46,7 +46,10 @@ use termtrace_model::{
     terminal::{
         inspection::ScreenWaitOutcome,
         observation::{ActorBoundaries, CaptureQuality, Observation, StatePoint},
-        screen::{ScreenFrame, ScreenFrameContent, ScreenFrameSource, ScreenProjectionRequest},
+        screen::{
+            FrameDetail, ScreenFrame, ScreenFrameContent, ScreenFrameSource,
+            ScreenProjectionRequest,
+        },
         state::SemanticState,
     },
 };
@@ -814,6 +817,46 @@ impl Session {
             point,
             include_hidden,
         )?);
+    }
+
+    /// Observe a state point together with a full-viewport text frame of that same state,
+    /// both from one live actor projection or from the same completed evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::observe`] and [`Self::frame_at`].
+    pub fn observe_with_text_frame(
+        &self,
+        point: StatePoint,
+        include_hidden: bool,
+    ) -> Result<(Observation, ScreenFrame)> {
+        let projection = ScreenProjectionRequest {
+            detail: FrameDetail::Text,
+            region: None,
+        };
+
+        if self.live_selectable(&point, include_hidden)? {
+            let request = ControlRequest::new(ControlCommand::ScreenFrame { projection });
+
+            if let Reached::Live(data) = self.reach(&request)? {
+                let ControlPayload::ScreenFrame { frame } = *data else {
+                    return Err(client_error("actor returned the wrong rich-screen payload"));
+                };
+                let observation = observation_from_live_frame(&self.path, &frame)?;
+
+                return Ok((observation, frame));
+            }
+        }
+
+        let observation = observe_session_with_options(&self.path, point.clone(), include_hidden)?;
+        let frame = self.completed_frame(point, include_hidden, projection)?;
+
+        if frame.state_hash != observation.state_hash {
+            return Err(client_error(
+                "completed evidence resolved two different states for one state point",
+            ));
+        }
+        return Ok((observation, frame));
     }
 
     /// Resolve the complete semantic state and its hash, live or completed.
