@@ -383,3 +383,24 @@ const EXTENDED_FUNCTION_FIXTURES: &[(u8, KeyModifiers, &[u8])] = &[
         b"\x1b[45;8~",
     ),
 ];
+
+#[test]
+fn shifted_letters_type_their_uppercase_text_unless_all_keys_are_reported() {
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+
+    for (setup, expected) in [
+        (&b""[..], &b"P"[..]),
+        (b"\x1b[=1;1u", b"P"),
+        (b"\x1b[=8;1u", b"\x1b[112;2u"),
+    ] {
+        let mut terminal = GhosttyVt::new(80, 24, 0).expect("create terminal");
+        terminal.write(setup);
+        let encoded = terminal
+            .encode_key(NamedKey::Letter('p'), shift)
+            .expect("shift p");
+        assert_eq!(encoded.data.as_bytes(), expected, "{setup:?}");
+    }
+}

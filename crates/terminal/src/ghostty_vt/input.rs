@@ -52,6 +52,15 @@ pub(super) fn encode_key(
     modifiers: KeyModifiers,
 ) -> Result<EncodedKey> {
     let (physical_key, text) = physical_key(key)?;
+    // Ghostty borrows the UTF-8 pointer until encoding finishes, so the buffer must outlive both
+    // encoder calls below.
+    let produced = text.map(|[unshifted]| {
+        return (
+            unshifted,
+            [if modifiers.shift { unshifted.to_ascii_uppercase() } else { unshifted }],
+        );
+    });
+
     let mut encoder = ptr::null_mut();
     check("create key encoder", unsafe {
         sys::ghostty_key_encoder_new(ptr::null(), &raw mut encoder)
@@ -80,9 +89,24 @@ pub(super) fn encode_key(
         sys::ghostty_key_event_set_key(event.0, physical_key);
         sys::ghostty_key_event_set_mods(event.0, modifier_bits(modifiers));
 
-        if let Some(text) = text.as_ref() {
-            sys::ghostty_key_event_set_utf8(event.0, text.as_ptr().cast::<c_char>(), text.len());
-            sys::ghostty_key_event_set_unshifted_codepoint(event.0, u32::from(text[0]));
+        if let Some((unshifted, produced)) = produced.as_ref() {
+            sys::ghostty_key_event_set_utf8(
+                event.0,
+                produced.as_ptr().cast::<c_char>(),
+                produced.len(),
+            );
+
+            sys::ghostty_key_event_set_unshifted_codepoint(event.0, u32::from(*unshifted));
+
+            if modifiers.shift {
+                sys::ghostty_key_event_set_consumed_mods(
+                    event.0,
+                    modifier_bits(KeyModifiers {
+                        shift: true,
+                        ..KeyModifiers::default()
+                    }),
+                );
+            }
         }
     }
 
