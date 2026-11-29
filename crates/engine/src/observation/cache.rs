@@ -191,7 +191,7 @@ pub(super) fn publish_checkpoint(
         state: inspection.state.clone(),
     };
 
-    return publish_cached_checkpoint(validated, point, &state);
+    return publish_positioned_checkpoint(validated, point, &state);
 }
 
 pub(crate) fn publish_endpoint_checkpoint(
@@ -209,7 +209,18 @@ pub(crate) fn publish_endpoint_checkpoint(
         state: inspection.state.clone(),
     };
 
-    return publish_cached_checkpoint(validated, point, &state);
+    return publish_positioned_checkpoint(validated, point, &state);
+}
+
+fn publish_positioned_checkpoint(
+    validated: &ValidatedSession,
+    point: &StatePoint,
+    state: &CachedSemanticState,
+) -> Result<()> {
+    if state.event_seq.is_none() || state.monotonic_ns.is_none() {
+        return Ok(());
+    }
+    return publish_cached_checkpoint(validated, point, state);
 }
 
 fn publish_cached_checkpoint(

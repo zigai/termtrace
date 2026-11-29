@@ -200,6 +200,11 @@ fn genuinely_absent_initial_positions_remain_absent_after_repeated_replay() {
         assert_eq!(observation.state_id, Some(0));
     }
 
+    assert_eq!(
+        replay_cache_status(&source).expect("cache status").entries,
+        0
+    );
+
     prune_replay_cache(&source).expect("empty-state prune");
 
     assert_eq!(observe(&source).event_seq, None);
