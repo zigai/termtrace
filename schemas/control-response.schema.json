@@ -473,10 +473,29 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "Retry-stable match count from before a send's first step.",
+          "description": "Retry-stable screen from before a send's first step.",
           "properties": {
             "kind": {
               "const": "match_baseline",
+              "type": "string"
+            },
+            "screen": {
+              "$ref": "#/$defs/ScreenBaseline",
+              "description": "Presented screen at the actor ordering point."
+            }
+          },
+          "required": [
+            "kind",
+            "screen"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Pre-send match count that protocol 22 and earlier journaled for a send baseline; only\nversion 3 mutation journals hold it.",
+          "properties": {
+            "kind": {
+              "const": "match_count",
               "type": "string"
             },
             "matches": {
@@ -1805,6 +1824,56 @@
       "required": [
         "style",
         "selected"
+      ],
+      "type": "object"
+    },
+    "ScreenBaseline": {
+      "additionalProperties": false,
+      "description": "The presented screen at an actor ordering point, before some input.",
+      "properties": {
+        "alternate_screen": {
+          "description": "Whether the alternate screen was active.",
+          "type": "boolean"
+        },
+        "cursor_column": {
+          "description": "Cursor column when the cursor lies in the viewport.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cursor_row": {
+          "description": "Cursor row when the cursor lies in the viewport.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "echoes_input": {
+          "description": "Whether typed input can appear on screen: the terminal echoes it, or the program reads\nit unbuffered and may echo it itself.",
+          "type": "boolean"
+        },
+        "rows": {
+          "description": "Viewport rows, holding the grapheme each column starts; a wide grapheme's spacer column\nand an unused column hold an empty string, a blank cell a space.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rows",
+        "alternate_screen",
+        "echoes_input"
       ],
       "type": "object"
     },

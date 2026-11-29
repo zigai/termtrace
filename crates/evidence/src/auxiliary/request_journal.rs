@@ -6,6 +6,7 @@ use crate::storage::{
 };
 use rusqlite::{params, Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
@@ -32,6 +33,8 @@ use uuid::Uuid;
 
 const MAX_MUTATION_JOURNAL_BYTES: u64 = 64 * MAX_CONTROL_MESSAGE_BYTES;
 const MAX_MUTATION_JOURNAL_RECORD_BYTES: u64 = 3 * MAX_CONTROL_MESSAGE_BYTES;
+// Still readable; its send baselines journal a match count instead of a screen.
+const MUTATION_JOURNAL_COUNTED_BASELINE_VERSION: u32 = 3;
 
 #[derive(Deserialize)]
 struct MutationJournalHeader {
@@ -39,8 +42,26 @@ struct MutationJournalHeader {
     version: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRecord<'line> {
+    format: String,
+    version: u32,
+    seq: u64,
+    prev_hash: String,
+    hash: String,
+    request_id: Uuid,
+    command_hash: String,
+    operation_ids: Vec<Uuid>,
+    event_start_seq: u64,
+    event_end_seq: u64,
+    event_hash: String,
+    #[serde(borrow)]
+    response: &'line RawValue,
+}
+
 #[derive(Serialize)]
-struct MutationJournalBody<'record> {
+struct MutationJournalBody<'record, Response: Serialize + ?Sized = ControlResponse> {
     format: &'record str,
     version: u32,
     seq: u64,
@@ -51,7 +72,7 @@ struct MutationJournalBody<'record> {
     event_start_seq: u64,
     event_end_seq: u64,
     event_hash: &'record str,
-    response: &'record ControlResponse,
+    response: &'record Response,
 }
 
 /// Append-only, hash-chained journal of completed mutation requests.
@@ -611,6 +632,7 @@ fn response_boundaries(response: &ControlResponse) -> Option<&ActorBoundaries> {
             | ControlPayload::Status { boundaries, .. }
             | ControlPayload::Marked { boundaries, .. } => Some(boundaries),
             ControlPayload::MatchBaseline { .. }
+            | ControlPayload::MatchCount { .. }
             | ControlPayload::ScreenFrame { .. }
             | ControlPayload::EventCursor { .. }
             | ControlPayload::StableSnapshot { .. }
@@ -667,20 +689,70 @@ fn decode_record(
         };
     })?;
 
-    if header.format != MUTATION_JOURNAL_FORMAT || header.version != MUTATION_JOURNAL_VERSION {
+    if header.format != MUTATION_JOURNAL_FORMAT
+        || ![
+            MUTATION_JOURNAL_VERSION,
+            MUTATION_JOURNAL_COUNTED_BASELINE_VERSION,
+        ]
+        .contains(&header.version)
+    {
         return Err(Error::invalid(format!(
             "unsupported mutation journal format `{}` version {}",
             header.format, header.version
         )));
     }
 
-    let record: MutationJournalRecord = serde_json::from_str(line).map_err(|source| {
+    let invalid_json = |source| {
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
             source,
         };
-    })?;
+    };
+    let stored: StoredRecord<'_> = serde_json::from_str(line).map_err(invalid_json)?;
+
+    // The hash covers the response exactly as written, before any older payload is read
+    // into the current protocol types.
+    let body = MutationJournalBody {
+        format: &stored.format,
+        version: stored.version,
+        seq: stored.seq,
+        prev_hash: &stored.prev_hash,
+        request_id: stored.request_id,
+        command_hash: &stored.command_hash,
+        operation_ids: &stored.operation_ids,
+        event_start_seq: stored.event_start_seq,
+        event_end_seq: stored.event_end_seq,
+        event_hash: &stored.event_hash,
+        response: stored.response,
+    };
+
+    if stored.hash != hash_body(&body, path)? {
+        return Err(Error::invalid(
+            "mutation journal record hash does not match",
+        ));
+    }
+
+    let response = if stored.version == MUTATION_JOURNAL_COUNTED_BASELINE_VERSION {
+        counted_baseline_response(stored.response).map_err(invalid_json)?
+    } else {
+        serde_json::from_str(stored.response.get()).map_err(invalid_json)?
+    };
+
+    let record = MutationJournalRecord {
+        format: stored.format,
+        version: stored.version,
+        seq: stored.seq,
+        prev_hash: stored.prev_hash,
+        hash: stored.hash,
+        request_id: stored.request_id,
+        command_hash: stored.command_hash,
+        operation_ids: stored.operation_ids,
+        event_start_seq: stored.event_start_seq,
+        event_end_seq: stored.event_end_seq,
+        event_hash: stored.event_hash,
+        response,
+    };
 
     let seq = u64::try_from(index).unwrap_or(u64::MAX);
 
@@ -693,30 +765,26 @@ fn decode_record(
             "mutation journal sequence, correlation, or event range is invalid",
         ));
     }
-
-    let body = MutationJournalBody {
-        format: &record.format,
-        version: record.version,
-        seq: record.seq,
-        prev_hash: &record.prev_hash,
-        request_id: record.request_id,
-        command_hash: &record.command_hash,
-        operation_ids: &record.operation_ids,
-        event_start_seq: record.event_start_seq,
-        event_end_seq: record.event_end_seq,
-        event_hash: &record.event_hash,
-        response: &record.response,
-    };
-
-    if record.hash != hash_body(&body, path)? {
-        return Err(Error::invalid(
-            "mutation journal record hash does not match",
-        ));
-    }
     return Ok(record);
 }
 
-fn hash_body(body: &MutationJournalBody<'_>, path: &Path) -> Result<String> {
+fn counted_baseline_response(raw: &RawValue) -> serde_json::Result<ControlResponse> {
+    let mut response: serde_json::Value = serde_json::from_str(raw.get())?;
+
+    if let Some(data) = response.pointer_mut("/result/data")
+        && data.get("kind").and_then(serde_json::Value::as_str) == Some("match_baseline")
+        && let Some(kind) = data.get_mut("kind")
+    {
+        *kind = serde_json::Value::from("match_count");
+    }
+
+    return serde_json::from_value(response);
+}
+
+fn hash_body<Response: Serialize + ?Sized>(
+    body: &MutationJournalBody<'_, Response>,
+    path: &Path,
+) -> Result<String> {
     let bytes = serde_json::to_vec(body).map_err(|source| {
         return Error::InvalidJson {
             path: path.to_path_buf(),
@@ -774,6 +842,68 @@ mod tests {
                 if reason.contains("unsupported mutation journal format")
                     && reason.contains("version 1")
         ));
+    }
+
+    #[test]
+    fn version_3_journals_keep_their_send_baseline_match_counts_readable() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let path = SessionLayout::new(temporary.path()).mutation_journal();
+        let request_id = Uuid::from_u128(7);
+        let response = RawValue::from_string(format!(
+            r#"{{"version":22,"request_id":"{request_id}","result":{{"status":"ok","data":{{"kind":"match_baseline","matches":2}}}}}}"#
+        ))
+        .expect("legacy response");
+
+        let prev_hash = "0".repeat(64);
+        let command_hash = "a".repeat(64);
+        let event_hash = "b".repeat(64);
+        let body = MutationJournalBody {
+            format: MUTATION_JOURNAL_FORMAT,
+            version: 3,
+            seq: 0,
+            prev_hash: &prev_hash,
+            request_id,
+            command_hash: &command_hash,
+            operation_ids: &[],
+            event_start_seq: 4,
+            event_end_seq: 4,
+            event_hash: &event_hash,
+            response: &*response,
+        };
+        let hash = hash_body(&body, &path).expect("legacy hash");
+        fs::write(
+            &path,
+            format!(
+                r#"{{"format":"{MUTATION_JOURNAL_FORMAT}","version":3,"seq":0,"prev_hash":"{prev_hash}","hash":"{hash}","request_id":"{request_id}","command_hash":"{command_hash}","operation_ids":[],"event_start_seq":4,"event_end_seq":4,"event_hash":"{event_hash}","response":{}}}
+"#,
+                response.get()
+            ),
+        )
+        .expect("legacy journal fixture");
+
+        let expected = ControlResponse {
+            version: 22,
+            request_id,
+            result: ControlResult::Ok {
+                data: ControlPayload::MatchCount { matches: 2 },
+            },
+        };
+        let records = read_mutation_journal(&path).expect("version 3 journal");
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| return &record.response)
+                .collect::<Vec<_>>(),
+            vec![&expected]
+        );
+        let mut cursor = MutationJournalCursor::open(&path).expect("journal cursor");
+        assert_eq!(
+            cursor
+                .next_record()
+                .expect("version 3 record")
+                .map(|record| return record.response),
+            Some(expected)
+        );
     }
 
     #[test]

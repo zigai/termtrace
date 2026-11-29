@@ -7,7 +7,9 @@ use super::{
     ScreenProjectionRequest, SessionActor, StableCaptureQuality, Uuid,
 };
 use nix::time::{clock_gettime, ClockId};
-use termtrace_model::protocol::control::{ClockSample, ReactionRequirement};
+use termtrace_model::protocol::control::{
+    ClockSample, ReactionRequirement, TextMatch, TextMatchBaseline,
+};
 use termtrace_model::terminal::screen::screen_match_text;
 use termtrace_model::terminal::screen::FrameDetail;
 
@@ -52,7 +54,7 @@ pub(super) struct AdmittedAction {
     pub(super) projection: ScreenProjectionRequest,
     pub(super) baseline_state_hash: String,
     pub(super) baseline_output_bytes: u64,
-    pub(super) excluded_matches: usize,
+    pub(super) text_baseline: Option<TextMatchBaseline>,
 }
 
 pub(super) fn admitted_postcondition(
@@ -212,11 +214,31 @@ pub(super) fn evaluate_action_postcondition(
             stable_for_ns,
         } => {
             let state_hash = presented_state_hash(live)?;
-            let (viewport_text, row_starts) = screen_match_text(&live.presented);
-            let text_matches = predicate.text_matches(&viewport_text);
-            let matched = text_matches.as_ref().map_or_else(
-                || return predicate.matches(&live.presented, &viewport_text, &state_hash),
-                |matches| return matches.len() > waiting.action.excluded_matches,
+            let (found, matched) = waiting.action.text_baseline.as_ref().map_or_else(
+                || {
+                    let (match_text, row_starts) = screen_match_text(&live.presented);
+                    let found = predicate
+                        .text_matches(&match_text)
+                        .and_then(|matches| return matches.last().cloned())
+                        .and_then(|matched| {
+                            let (_, row) = row_starts
+                                .iter()
+                                .rev()
+                                .find(|(start, _)| return *start <= matched.start)?;
+
+                            return Some(TextMatch {
+                                row: *row,
+                                text: match_text.get(matched)?.to_owned(),
+                            });
+                        });
+                    let matched = predicate.matches(&live.presented, &match_text, &state_hash);
+                    return (found, matched);
+                },
+                |baseline| {
+                    let found = baseline.new_match(&live.presented, predicate);
+                    let matched = found.is_some();
+                    return (found, matched);
+                },
             );
             match &waiting.matching_state {
                 _ if !matched => waiting.matching_state = None,
@@ -272,23 +294,13 @@ pub(super) fn evaluate_action_postcondition(
             Ok(Some(ActionPostconditionResult::Screen {
                 matched: accepted,
                 quality,
-                matched_row: text_matches
+                matched_row: found
                     .as_ref()
-                    .and_then(|matches| return matches.last())
                     .filter(|_| return accepted)
-                    .and_then(|matched| {
-                        return row_starts
-                            .iter()
-                            .rev()
-                            .find(|(start, _)| return *start <= matched.start);
-                    })
-                    .map(|(_, row)| return *row),
-                matched_text: text_matches
-                    .as_ref()
-                    .and_then(|matches| return matches.last())
+                    .map(|found| return found.row),
+                matched_text: found
                     .filter(|_| return accepted)
-                    .and_then(|matched| return viewport_text.get(matched.clone()))
-                    .map(str::to_owned),
+                    .map(|found| return found.text),
                 state_hash,
                 frame,
             }))

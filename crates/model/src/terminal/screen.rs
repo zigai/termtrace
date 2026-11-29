@@ -13,7 +13,7 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, ops::Range};
 use uuid::Uuid;
 
 /// One visible grapheme of a row and the half-open columns it covers.
@@ -73,16 +73,54 @@ pub fn viewport_text(state: &SemanticState) -> String {
     return output;
 }
 
+/// One grapheme of the screen match text and the cell it starts at.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScreenGrapheme {
+    /// Byte range in the screen match text.
+    pub bytes: Range<usize>,
+    /// Viewport row.
+    pub row: u16,
+    /// First covered column.
+    pub column: u16,
+}
+
 /// Text for screen matching with soft wraps joined and byte offsets mapped to viewport rows.
 pub fn screen_match_text(state: &SemanticState) -> (String, Vec<(usize, u16)>) {
+    let (text, starts, _) = write_screen_match_text(state, false);
+
+    return (text, starts);
+}
+
+/// [`screen_match_text`] with the cell each of its graphemes starts at.
+pub fn screen_match_graphemes(state: &SemanticState) -> (String, Vec<ScreenGrapheme>) {
+    let (text, _, graphemes) = write_screen_match_text(state, true);
+
+    return (text, graphemes);
+}
+
+fn write_screen_match_text(
+    state: &SemanticState,
+    locate: bool,
+) -> (String, Vec<(usize, u16)>, Vec<ScreenGrapheme>) {
     let mut text = String::new();
     let mut starts = Vec::with_capacity(state.grid.len());
+    let mut graphemes = Vec::new();
+
     for row in &state.grid {
         let start = text.len();
         starts.push((start, row.row));
 
         for grapheme in row_graphemes(&row.cells) {
+            let begin = text.len();
             text.push_str(grapheme.text);
+
+            if locate {
+                graphemes.push(ScreenGrapheme {
+                    bytes: begin..text.len(),
+                    row: row.row,
+                    column: grapheme.start_column,
+                });
+            }
         }
 
         if !row.soft_wrapped {
@@ -90,11 +128,18 @@ pub fn screen_match_text(state: &SemanticState) -> (String, Vec<(usize, u16)>) {
                 text.pop();
             }
 
+            while graphemes
+                .last()
+                .is_some_and(|grapheme| return grapheme.bytes.end > text.len())
+            {
+                graphemes.pop();
+            }
+
             text.push('\n');
         }
     }
 
-    return (text, starts);
+    return (text, starts, graphemes);
 }
 
 /// Screen text as logical lines: soft wraps join directly, and each hard row break together with

@@ -7,8 +7,7 @@ use super::{
     Instant, MutationEffect, PendingInputSequence, Result, ScreenWaiter, SessionActor,
     WaiterReaction, CONTROL_PROTOCOL_VERSION, MAX_SCREEN_WAITERS,
 };
-use termtrace_model::terminal::screen::screen_match_text;
-use termtrace_model::{execution::event::InputKind, protocol::control::InputSequenceAtom};
+use termtrace_model::protocol::control::{is_text_match, typed_text, TextMatchBaseline};
 
 impl SessionActor<'_> {
     pub(in crate::recording) fn handle_control_request(
@@ -101,6 +100,7 @@ impl SessionActor<'_> {
             stable_for_ns,
             timeout_ns,
             projection,
+            text_baseline,
             ..
         } = &request.command
         {
@@ -137,6 +137,7 @@ impl SessionActor<'_> {
             self.screen_waiters.push(ScreenWaiter {
                 request_id: request.request_id,
                 predicate: validated.into_predicate(),
+                text_baseline: text_baseline.clone(),
                 stable_for: Duration::from_nanos(*stable_for_ns),
                 deadline: Instant::now() + Duration::from_nanos(*timeout_ns),
                 matching_state: None,
@@ -199,6 +200,7 @@ impl SessionActor<'_> {
             self.screen_waiters.push(ScreenWaiter {
                 request_id: request.request_id,
                 predicate: None,
+                text_baseline: None,
                 stable_for: Duration::from_nanos(*stable_for_ns),
                 deadline: now + Duration::from_nanos(*timeout_ns),
                 matching_state: None,
@@ -249,62 +251,34 @@ impl SessionActor<'_> {
                     include_atom_outcomes,
                     postcondition,
                     projection,
+                    text_baseline,
                 } => Some((
                     atoms,
                     *pace_ns,
                     *include_atom_outcomes,
-                    Some((postcondition, projection)),
+                    Some((postcondition, projection, text_baseline)),
                 )),
                 _ => None,
             };
 
             if let Some((atoms, pace_ns, include_atom_outcomes, action)) = sequence {
                 let admitted_action = action
-                    .map(|(postcondition, projection)| {
+                    .map(|(postcondition, projection, text_baseline)| {
                         let postcondition =
                             admitted_postcondition(postcondition, validated.into_predicate())?;
-                        let excluded_matches =
-                            if let super::AdmittedPostcondition::Screen { predicate, .. } =
-                                &postcondition
+
+                        let text_baseline = match &postcondition {
+                            _ if text_baseline.is_some() => text_baseline.clone(),
+                            super::AdmittedPostcondition::Screen { predicate, .. }
+                                if is_text_match(predicate.predicate()) =>
                             {
-                                let (before, _) = screen_match_text(&self.live.presented);
-                                let mut typed = String::new();
-                                let mut atom_matches = 0;
-                                for atom in atoms {
-                                    match atom {
-                                        InputSequenceAtom::Bytes {
-                                            data,
-                                            input_kind: InputKind::Text,
-                                            ..
-                                        }
-                                        | InputSequenceAtom::Paste { data, .. } => {
-                                            let text = String::from_utf8_lossy(data.as_bytes());
-                                            atom_matches += predicate
-                                                .text_matches(&text)
-                                                .map_or(0, |matches| return matches.len());
-
-                                            typed.push_str(&text);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-
-                                predicate.minimum_text_matches().map_or_else(
-                                    || {
-                                        return predicate
-                                            .text_matches(&before)
-                                            .map_or(0, |matches| return matches.len())
-                                            + atom_matches.max(
-                                                predicate
-                                                    .text_matches(&typed)
-                                                    .map_or(0, |matches| return matches.len()),
-                                            );
-                                    },
-                                    |minimum| return minimum.saturating_sub(1),
-                                )
-                            } else {
-                                0
-                            };
+                                Some(TextMatchBaseline {
+                                    screen: self.screen_baseline(),
+                                    typed: typed_text(atoms),
+                                })
+                            }
+                            _ => None,
+                        };
 
                         validate_screen_region(
                             projection,
@@ -318,7 +292,7 @@ impl SessionActor<'_> {
                             projection: *projection,
                             baseline_state_hash: current_state_hash.clone(),
                             baseline_output_bytes: self.progress.output_bytes,
-                            excluded_matches,
+                            text_baseline,
                         });
                     })
                     .transpose();

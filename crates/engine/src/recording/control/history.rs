@@ -372,6 +372,7 @@ mod tests {
                 .collect(),
             postcondition: ActionPostcondition::None,
             projection: ScreenProjectionRequest::default(),
+            text_baseline: None,
             pace_ns: 0,
             include_atom_outcomes: false,
         };

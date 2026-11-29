@@ -1532,3 +1532,114 @@ while True:
         streamed.diagnostics.findings
     );
 }
+
+#[test]
+fn until_screen_matches_output_of_a_program_that_does_not_echo() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "quiet",
+            "--until-screen",
+            "pw:",
+            "--",
+            "/bin/sh",
+            "-c",
+            "stty -echo; printf 'pw:'; read x; printf '\\n%s\\n' \"$x\"; sleep 30",
+        ])
+        .assert()
+        .success();
+
+    let mut send = Command::cargo_bin("termtrace").expect("binary should build");
+    let output = send
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "send",
+            "--json",
+            "quiet",
+            "text:ready",
+            "enter",
+            "--until-screen",
+            "ready",
+            "--timeout",
+            "5s",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let sent: serde_json::Value = serde_json::from_slice(&output).expect("send JSON");
+
+    assert_eq!(sent["postcondition"]["matched"], true);
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "quiet", "--wait"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn multi_step_until_screen_settles_on_a_match_produced_after_the_send() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "settling",
+            "--until-screen",
+            "ready 0",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'ready 0\\n'; read x; printf 'ready 1'; sleep 0.2; printf '\\r\\033[K'; sleep 1; printf 'ready 2\\n'; sleep 30",
+        ])
+        .assert()
+        .success();
+
+    let mut send = Command::cargo_bin("termtrace").expect("binary should build");
+    let output = send
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "send",
+            "--json",
+            "settling",
+            "text:go",
+            "enter",
+            "mark:sent",
+            "--until-screen",
+            "ready",
+            "--settle",
+            "500ms",
+            "--timeout",
+            "5s",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let sent: serde_json::Value = serde_json::from_slice(&output).expect("send JSON");
+
+    assert_eq!(sent["postcondition"]["matched"], true);
+    assert!(
+        sent["screen"]
+            .as_str()
+            .is_some_and(|screen| return screen.contains("ready 2")),
+        "{sent}"
+    );
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "settling", "--wait"])
+        .assert()
+        .success();
+}

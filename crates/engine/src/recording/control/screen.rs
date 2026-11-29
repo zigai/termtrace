@@ -15,7 +15,7 @@ use termtrace_model::terminal::screen;
 use termtrace_model::{
     protocol::control::{
         CompiledScreenPredicate, ControlPayload, ControlResponse, ControlResult, ScreenWaitQuality,
-        StableCaptureQuality, CONTROL_PROTOCOL_VERSION,
+        StableCaptureQuality, TextMatchBaseline, CONTROL_PROTOCOL_VERSION,
     },
     protocol::mutation::MutationEffect,
     terminal::observation::CaptureQuality,
@@ -31,6 +31,7 @@ pub(super) const MAX_SCREEN_WAITERS: usize = 128;
 pub(in crate::recording) struct ScreenWaiter {
     pub(in crate::recording) request_id: Uuid,
     pub(super) predicate: Option<CompiledScreenPredicate>,
+    pub(super) text_baseline: Option<TextMatchBaseline>,
     pub(super) stable_for: Duration,
     pub(super) deadline: Instant,
     pub(super) projection: ScreenProjectionRequest,
@@ -112,6 +113,12 @@ impl SessionActor<'_> {
 
             let matched = reacted
                 && waiter.predicate.as_ref().is_none_or(|predicate| {
+                    if let Some(baseline) = &waiter.text_baseline {
+                        return baseline
+                            .new_match(&self.live.presented, predicate)
+                            .is_some();
+                    }
+
                     let text = if predicate.needs_viewport_text() {
                         viewport_text
                             .get_or_insert_with(|| {

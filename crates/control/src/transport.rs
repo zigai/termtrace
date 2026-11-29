@@ -188,6 +188,7 @@ pub fn wait_for_screen(
             stable_for_ns,
             timeout_ns,
             projection: ScreenProjectionRequest::default(),
+            text_baseline: None,
         },
     )?;
 

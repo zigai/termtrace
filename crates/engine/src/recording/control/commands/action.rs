@@ -390,7 +390,7 @@ mod tests {
                 },
                 baseline_state_hash: "baseline".to_owned(),
                 baseline_output_bytes: 0,
-                excluded_matches: 0,
+                text_baseline: None,
             },
             started_at,
             matching_state,

@@ -39,8 +39,8 @@ use termtrace_evidence::{
 use termtrace_model::{
     execution::{layout::SessionLayout, session::SessionCompletion},
     protocol::control::{
-        ClockSample, CommandError, ControlCommand, ControlPayload, ControlRequest, ScreenPredicate,
-        ScreenWaitQuality, StableCaptureQuality,
+        ClockSample, CommandError, ControlCommand, ControlPayload, ControlRequest, ScreenBaseline,
+        ScreenPredicate, ScreenWaitQuality, StableCaptureQuality, TextMatchBaseline,
     },
     protocol::mutation::MutationEffect,
     terminal::{
@@ -566,6 +566,16 @@ impl Session {
     /// Returns the actor's rejection or transport failure; its effect states what was applied.
     /// An unmet postcondition is an error unless the request allows incomplete outcomes.
     pub fn act(&self, request: ActRequest) -> Result<ActOutcome> {
+        return self.act_since(request, None);
+    }
+
+    /// [`Self::act`] judging a literal or regex postcondition against `text_baseline`, when
+    /// given, instead of the screen before this action.
+    pub(crate) fn act_since(
+        &self,
+        request: ActRequest,
+        text_baseline: Option<TextMatchBaseline>,
+    ) -> Result<ActOutcome> {
         let request_id = request.guard.request_id.unwrap_or_else(Uuid::now_v7);
         let mut wire = ControlRequest::new(ControlCommand::Act {
             atoms: request.wire_atoms(request_id),
@@ -573,6 +583,7 @@ impl Session {
             include_atom_outcomes: request.verbose_atom_outcomes,
             postcondition: request.postcondition.to_wire(),
             projection: request.projection,
+            text_baseline,
         });
         wire.request_id = request_id;
         wire.expected_presented_state_hash = request.guard.if_state;
@@ -605,6 +616,19 @@ impl Session {
         return Ok(outcome);
     }
 
+    /// Capture the presented screen under `guard`, journaled so a retry with the same request
+    /// identity returns the same screen.
+    pub(crate) fn screen_baseline(&self, guard: &MutationGuard) -> Result<ScreenBaseline> {
+        let ControlPayload::MatchBaseline { screen } =
+            self.control(&guard.request(ControlCommand::MatchBaseline))?
+        else {
+            return Err(client_error(
+                "actor returned the wrong screen baseline payload",
+            ));
+        };
+        return Ok(screen);
+    }
+
     /// Wait for a presented-screen predicate, or evaluate it once on a completed session.
     ///
     /// # Errors
@@ -616,17 +640,34 @@ impl Session {
         stable_for: Duration,
         timeout: Duration,
     ) -> Result<ScreenWaitOutcome> {
+        return self.wait_screen_since(predicate, None, stable_for, timeout);
+    }
+
+    /// [`Self::wait_screen`] for a literal or regex predicate that only counts matches output
+    /// produced after `text_baseline`, when given.
+    pub(crate) fn wait_screen_since(
+        &self,
+        predicate: ScreenPredicate,
+        text_baseline: Option<TextMatchBaseline>,
+        stable_for: Duration,
+        timeout: Duration,
+    ) -> Result<ScreenWaitOutcome> {
         let request = ControlRequest::new(ControlCommand::WaitScreen {
             predicate: predicate.clone(),
             stable_for_ns: duration_ns(stable_for),
             timeout_ns: duration_ns(timeout),
             projection: ScreenProjectionRequest::default(),
+            text_baseline: text_baseline.clone(),
         });
 
         let data = match self.reach(&request)? {
             Reached::Live(data) => *data,
             Reached::Completed(_) => {
-                return self.completed_screen_wait(predicate, duration_ns(stable_for));
+                return self.completed_screen_wait(
+                    predicate,
+                    text_baseline.as_ref(),
+                    duration_ns(stable_for),
+                );
             }
         };
 
@@ -657,6 +698,7 @@ impl Session {
     fn completed_screen_wait(
         &self,
         predicate: ScreenPredicate,
+        text_baseline: Option<&TextMatchBaseline>,
         stable_for_ns: u64,
     ) -> Result<ScreenWaitOutcome> {
         let compiled = predicate
@@ -675,7 +717,11 @@ impl Session {
         )
         .map_err(Error::ScreenFrame)?;
 
-        let matched = compiled.matches(&state, &state_text(&state), &frame.state_hash);
+        let matched = match text_baseline {
+            Some(baseline) => baseline.new_match(&state, &compiled).is_some(),
+            None => compiled.matches(&state, &state_text(&state), &frame.state_hash),
+        };
+
         let observed_monotonic_ns = frame_monotonic_ns(&frame);
 
         return Ok(ScreenWaitOutcome {

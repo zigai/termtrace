@@ -13,13 +13,14 @@ use std::{error::Error as StdError, fmt, result::Result as StdResult, time::Dura
 use termtrace_engine::diff::screen_changes;
 use termtrace_model::{
     protocol::control::{
-        ActionPostconditionResult, ControlCommand, ControlPayload, ScreenPredicate,
-        ScreenWaitQuality, StableCaptureQuality,
+        is_text_match, ActionPostconditionResult, ControlCommand, ControlPayload, ScreenPredicate,
+        ScreenWaitQuality, StableCaptureQuality, TextMatchBaseline,
     },
     terminal::{
         diff::ScreenChanges,
         inspection::ScreenWaitOutcome,
         screen::{FrameDetail, ScreenFrame, ScreenProjectionRequest},
+        state::NamedKey,
     },
 };
 use uuid::Uuid;
@@ -236,13 +237,6 @@ impl Session {
             _ => None,
         };
 
-        let screen_needs_start = screen_predicate.as_ref().is_some_and(|predicate| {
-            return matches!(
-                predicate.predicate(),
-                ScreenPredicate::Contains { .. } | ScreenPredicate::MatchesRegex { .. }
-            );
-        });
-
         let start_frame = if request.report_changes || idle_needs_start_state {
             let start_projection =
                 if request.report_changes { projection } else { hash_only_projection() };
@@ -261,85 +255,44 @@ impl Session {
             None
         };
 
-        let postcondition = match &request.postcondition {
-            ActionCondition::Screen {
-                predicate,
-                timeout,
-                settle,
-            } if screen_needs_start => {
-                let compiled = screen_predicate.as_ref().ok_or_else(|| {
+        // Earlier steps can already show the awaited text, so new matches are judged against
+        // the screen from before the first step.
+        let text_baseline = match screen_predicate {
+            Some(compiled) if is_text_match(compiled.predicate()) => {
+                let guard = MutationGuard {
+                    request_id: Some(Uuid::new_v5(
+                        &Uuid::NAMESPACE_URL,
+                        format!("termtrace/send-baseline/{send_request_id}").as_bytes(),
+                    )),
+                    if_state: request.guard.if_state.clone(),
+                };
+                let screen = self.screen_baseline(&guard).map_err(|error| {
                     return SendFailure {
                         step: 0,
                         request_id: send_request_id,
-                        error: Box::new(client_error("missing compiled text predicate")),
+                        error: Box::new(error),
                         wait_atom: None,
                     };
                 })?;
 
                 let mut typed = String::new();
-                let mut atom_matches = 0;
-                for step in &request.steps {
-                    if let SendStep::Input(atoms) = step {
-                        for atom in atoms {
-                            if let InputAtom::Text(text) | InputAtom::Paste(text) = atom {
-                                atom_matches += compiled
-                                    .text_matches(text)
-                                    .map_or(0, |matches| return matches.len());
-
-                                typed.push_str(text);
-                            }
-                        }
+                for atom in request.steps.iter().flat_map(|step| match step {
+                    SendStep::Input(atoms) => return atoms.as_slice(),
+                    SendStep::Command(_) | SendStep::Wait(_) => return &[],
+                }) {
+                    match atom {
+                        InputAtom::Text(text) | InputAtom::Paste(text) => typed.push_str(text),
+                        InputAtom::Key(chord) if chord.key == NamedKey::Enter => typed.push('\n'),
+                        _ => {}
                     }
                 }
 
-                let request_id = Uuid::new_v5(
-                    &Uuid::NAMESPACE_URL,
-                    format!("termtrace/send-baseline/{send_request_id}").as_bytes(),
-                );
-
-                let guard = MutationGuard {
-                    request_id: Some(request_id),
-                    if_state: request.guard.if_state.clone(),
-                };
-                let baseline = self
-                    .control(&guard.request(ControlCommand::MatchBaseline {
-                        predicate: predicate.clone(),
-                    }))
-                    .map_err(|error| {
-                        return SendFailure {
-                            step: 0,
-                            request_id,
-                            error: Box::new(error),
-                            wait_atom: None,
-                        };
-                    })?;
-
-                let ControlPayload::MatchBaseline { matches } = baseline else {
-                    return Err(SendFailure {
-                        step: 0,
-                        request_id,
-                        error: Box::new(client_error(
-                            "actor returned the wrong send baseline payload",
-                        )),
-                        wait_atom: None,
-                    });
-                };
-                let minimum = matches
-                    + atom_matches.max(
-                        compiled
-                            .text_matches(&typed)
-                            .map_or(0, |matches| return matches.len()),
-                    )
-                    + 1;
-                ActionCondition::Screen {
-                    predicate: ScreenPredicate::TextCount {
-                        matching: Box::new(predicate.clone()),
-                        minimum,
-                    },
-                    timeout: *timeout,
-                    settle: *settle,
-                }
+                Some(TextMatchBaseline { screen, typed })
             }
+            _ => None,
+        };
+
+        let postcondition = match &request.postcondition {
             ActionCondition::Idle {
                 stable_for,
                 timeout,
@@ -370,6 +323,7 @@ impl Session {
                 index,
                 step,
                 ActionCondition::None,
+                None,
             )?;
         }
 
@@ -382,17 +336,18 @@ impl Session {
             last,
             last_step,
             request.postcondition.clone(),
+            text_baseline.clone(),
         )? {
             StepOutcome::Command(payload) => SendLastStep::Command {
                 request_id,
                 payload,
-                postcondition: self.command_postcondition(&request),
+                postcondition: self.command_postcondition(&request, text_baseline),
             },
             StepOutcome::Action(outcome) => SendLastStep::Action(outcome),
             StepOutcome::Wait(frame) => SendLastStep::Wait {
                 request_id,
                 frame,
-                postcondition: self.command_postcondition(&request),
+                postcondition: self.command_postcondition(&request, text_baseline),
             },
         };
 
@@ -465,6 +420,7 @@ impl Session {
         index: usize,
         step: &SendStep,
         postcondition: ActionCondition,
+        text_baseline: Option<TextMatchBaseline>,
     ) -> StdResult<StepOutcome, SendFailure> {
         let request_id = send_step_request_id(send_request_id, index);
         let guard = MutationGuard {
@@ -489,16 +445,19 @@ impl Session {
                 });
             }
             SendStep::Input(atoms) => self
-                .act(ActRequest {
-                    atoms: atoms.clone(),
-                    guard,
-                    intent: request.intent.clone(),
-                    pace: request.pace,
-                    verbose_atom_outcomes: request.verbose_atom_outcomes,
-                    postcondition,
-                    projection: request.projection,
-                    allow_incomplete: true,
-                })
+                .act_since(
+                    ActRequest {
+                        atoms: atoms.clone(),
+                        guard,
+                        intent: request.intent.clone(),
+                        pace: request.pace,
+                        verbose_atom_outcomes: request.verbose_atom_outcomes,
+                        postcondition,
+                        projection: request.projection,
+                        allow_incomplete: true,
+                    },
+                    text_baseline,
+                )
                 .map(|outcome| return StepOutcome::Action(Box::new(outcome))),
         };
 
@@ -554,7 +513,11 @@ impl Session {
         });
     }
 
-    fn command_postcondition(&self, request: &SendRequest) -> Option<Box<CommandPostcondition>> {
+    fn command_postcondition(
+        &self,
+        request: &SendRequest,
+        text_baseline: Option<TextMatchBaseline>,
+    ) -> Option<Box<CommandPostcondition>> {
         let postcondition = match &request.postcondition {
             ActionCondition::None => return None,
             ActionCondition::Idle {
@@ -572,9 +535,12 @@ impl Session {
                 predicate,
                 timeout,
                 settle,
-            } => {
-                CommandPostcondition::Screen(self.wait_screen(predicate.clone(), *settle, *timeout))
-            }
+            } => CommandPostcondition::Screen(self.wait_screen_since(
+                predicate.clone(),
+                text_baseline,
+                *settle,
+                *timeout,
+            )),
         };
         return Some(Box::new(postcondition));
     }

@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod baseline;
 mod validation;
 
+pub use baseline::{typed_text, ScreenBaseline, TextMatch, TextMatchBaseline};
 pub use validation::{
-    is_lowercase_blake3_hex, CommandError, CompiledScreenPredicate, PredicateError,
+    is_lowercase_blake3_hex, is_text_match, CommandError, CompiledScreenPredicate, PredicateError,
     ValidatedCommand, MAX_CONTROL_WAIT,
 };
 
@@ -37,7 +39,7 @@ pub struct ClockSample {
 }
 
 /// Current control protocol version.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 22;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 23;
 /// Maximum encoded request or response size.
 pub const MAX_CONTROL_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 /// Response deadline for commands that do not wait or pace input.
@@ -341,11 +343,8 @@ pub enum ScreenPostconditionQuality {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlCommand {
-    /// Journal the pre-send match count so a mixed send reuses it on retry.
-    MatchBaseline {
-        /// Literal or regex predicate whose occurrences are counted.
-        predicate: ScreenPredicate,
-    },
+    /// Journal the presented screen before a send so its text wait reuses it on retry.
+    MatchBaseline,
     /// Verify that the host and protocol are responsive.
     Ping,
     /// Return current process and event counters.
@@ -372,6 +371,9 @@ pub enum ControlCommand {
         timeout_ns: u64,
         /// Rich projection returned from the exact satisfying or terminating state.
         projection: ScreenProjectionRequest,
+        /// Count only literal or regex matches that output produced after this earlier screen.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_baseline: Option<TextMatchBaseline>,
     },
     /// Atomically wait for a stable presented state and return that exact actor snapshot.
     CaptureStable {
@@ -416,6 +418,10 @@ pub enum ControlCommand {
         postcondition: ActionPostcondition,
         /// Rich projection returned from the exact terminating state.
         projection: ScreenProjectionRequest,
+        /// Screen before earlier requests of the same input, against which a literal or regex
+        /// postcondition counts new matches; the screen at admission when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_baseline: Option<TextMatchBaseline>,
     },
     /// Encode and apply one symbolic key against the actor's live terminal modes.
     Key {
@@ -500,7 +506,7 @@ impl ControlCommand {
             | Self::ScreenFrame { .. }
             | Self::WaitScreen { .. }
             | Self::CaptureStable { .. } => false,
-            Self::MatchBaseline { .. }
+            Self::MatchBaseline
             | Self::Input { .. }
             | Self::InputSequence { .. }
             | Self::Act { .. }
@@ -564,7 +570,7 @@ impl ControlCommand {
             }
             Self::Ping
             | Self::Status
-            | Self::MatchBaseline { .. }
+            | Self::MatchBaseline
             | Self::EventCursor { .. }
             | Self::Snapshot
             | Self::ScreenFrame { .. }
@@ -655,8 +661,14 @@ pub struct LiveEventCursor {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "ControlData")]
 pub enum ControlPayload {
-    /// Retry-stable match count from before a send's first step.
+    /// Retry-stable screen from before a send's first step.
     MatchBaseline {
+        /// Presented screen at the actor ordering point.
+        screen: ScreenBaseline,
+    },
+    /// Pre-send match count that protocol 22 and earlier journaled for a send baseline; only
+    /// version 3 mutation journals hold it.
+    MatchCount {
         /// Number of matching occurrences in the presented screen.
         matches: usize,
     },
@@ -1194,6 +1206,7 @@ mod tests {
             stable_for_ns: 0,
             timeout_ns: 5_000_000_000,
             projection: ScreenProjectionRequest::default(),
+            text_baseline: None,
         };
 
         let act = ControlCommand::Act {
@@ -1202,6 +1215,7 @@ mod tests {
             include_atom_outcomes: false,
             postcondition: ActionPostcondition::None,
             projection: ScreenProjectionRequest::default(),
+            text_baseline: None,
         };
 
         for command in [wait, act] {

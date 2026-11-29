@@ -218,6 +218,7 @@ fn screen_wait_on_a_running_child_settles_when_the_child_completes() {
         stable_for_ns: 3_600_000_000_000,
         timeout_ns: 3_600_000_000_000,
         projection: ScreenProjectionRequest::default(),
+        text_baseline: None,
     });
 
     // The recorder serves every connection made before its control shutdown, so the wait is

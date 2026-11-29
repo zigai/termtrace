@@ -184,6 +184,7 @@ fn rejected_control_requests_do_not_terminate_the_recorder_actor() {
                 stable_for_ns: 1,
                 timeout_ns: 0,
                 projection: ScreenProjectionRequest::default(),
+                text_baseline: None,
             },
             "invalid_screen_wait",
         ),

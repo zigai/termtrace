@@ -8,30 +8,30 @@ use super::{
     SessionActor, TerminalGeometry, Uuid, ValidatedCommand,
 };
 use crate::recording::process::host_signal;
-use termtrace_model::terminal::screen::screen_match_text;
+use nix::sys::termios::LocalFlags;
+use termtrace_model::protocol::control::ScreenBaseline;
 use termtrace_process::ProcessGroup;
 
 impl SessionActor<'_> {
+    /// The presented screen, and whether the PTY line discipline lets typed input show on it:
+    /// it echoes, or the program reads raw input and may echo it itself.
+    pub(super) fn screen_baseline(&self) -> ScreenBaseline {
+        let echoes_input = self.spawned.master.get_termios().is_none_or(|termios| {
+            let modes = LocalFlags::from_bits_truncate(termios.local_flags.bits());
+            return modes.contains(LocalFlags::ECHO) || !modes.contains(LocalFlags::ICANON);
+        });
+
+        return ScreenBaseline::capture(&self.live.presented, echoes_input);
+    }
+
     pub(super) fn execute_control_command(
         &mut self,
         request_id: Uuid,
         command: &ValidatedCommand<'_>,
     ) -> Result<ControlPayload> {
-        if matches!(command.command(), ControlCommand::MatchBaseline { .. }) {
-            let predicate = command.predicate().ok_or_else(|| {
-                return terminal_error("capture send baseline", "missing compiled predicate");
-            })?;
-
-            let (text, _) = screen_match_text(&self.live.presented);
-            let matches = predicate.text_matches(&text).ok_or_else(|| {
-                return control_rejected(
-                    "invalid_action_postcondition",
-                    "send baseline requires a literal or regex predicate",
-                );
-            })?;
-
+        if matches!(command.command(), ControlCommand::MatchBaseline) {
             return Ok(ControlPayload::MatchBaseline {
-                matches: matches.len(),
+                screen: self.screen_baseline(),
             });
         }
 
@@ -710,7 +710,7 @@ impl SessionActor<'_> {
                     boundaries: actor_boundaries(&self.event_log),
                 });
             }
-            ControlCommand::MatchBaseline { .. }
+            ControlCommand::MatchBaseline
             | ControlCommand::Ping
             | ControlCommand::Status
             | ControlCommand::EventCursor { .. }

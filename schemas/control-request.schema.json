@@ -176,20 +176,15 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "Journal the pre-send match count so a mixed send reuses it on retry.",
+          "description": "Journal the presented screen before a send so its text wait reuses it on retry.",
           "properties": {
             "command": {
               "const": "match_baseline",
               "type": "string"
-            },
-            "predicate": {
-              "$ref": "#/$defs/ScreenPredicate",
-              "description": "Literal or regex predicate whose occurrences are counted."
             }
           },
           "required": [
-            "command",
-            "predicate"
+            "command"
           ],
           "type": "object"
         },
@@ -296,6 +291,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "text_baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TextMatchBaseline"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Count only literal or regex matches that output produced after this earlier screen."
             },
             "timeout_ns": {
               "description": "Server-side monotonic deadline interval.",
@@ -454,6 +460,17 @@
             "projection": {
               "$ref": "#/$defs/ScreenProjectionRequest",
               "description": "Rich projection returned from the exact terminating state."
+            },
+            "text_baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TextMatchBaseline"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Screen before earlier requests of the same input, against which a literal or regex\npostcondition counts new matches; the screen at admission when absent."
             }
           },
           "required": [
@@ -1296,6 +1313,56 @@
       ],
       "type": "object"
     },
+    "ScreenBaseline": {
+      "additionalProperties": false,
+      "description": "The presented screen at an actor ordering point, before some input.",
+      "properties": {
+        "alternate_screen": {
+          "description": "Whether the alternate screen was active.",
+          "type": "boolean"
+        },
+        "cursor_column": {
+          "description": "Cursor column when the cursor lies in the viewport.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cursor_row": {
+          "description": "Cursor row when the cursor lies in the viewport.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "echoes_input": {
+          "description": "Whether typed input can appear on screen: the terminal echoes it, or the program reads\nit unbuffered and may echo it itself.",
+          "type": "boolean"
+        },
+        "rows": {
+          "description": "Viewport rows, holding the grapheme each column starts; a wide grapheme's spacer column\nand an unused column hold an empty string, a blank cell a space.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rows",
+        "alternate_screen",
+        "echoes_input"
+      ],
+      "type": "object"
+    },
     "ScreenMode": {
       "description": "Stable terminal-mode selectors available to screen predicates.",
       "oneOf": [
@@ -1842,6 +1909,25 @@
           "type": "string"
         }
       ]
+    },
+    "TextMatchBaseline": {
+      "additionalProperties": false,
+      "description": "The screen before input together with the text that input types, for telling text matches\nthat output produced after the input from matches already shown or echoing the input.\n\nA match is already shown when every grapheme of it sits where the baseline showed it,\nafter following how far the screen scrolled. A match is echo when it lies within the typed\ntext as it appears from the baseline cursor and on the lines each typed newline starts.",
+      "properties": {
+        "screen": {
+          "$ref": "#/$defs/ScreenBaseline",
+          "description": "Screen before the input."
+        },
+        "typed": {
+          "description": "Text the input types, with `\\n` for each Enter.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "screen",
+        "typed"
+      ],
+      "type": "object"
     }
   },
   "$id": "https://github.com/zigai/termtrace/schemas/control-request.schema.json",

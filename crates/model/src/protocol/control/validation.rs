@@ -68,6 +68,8 @@ pub enum PredicateError {
     InvalidStateHash,
     /// `all` or `any` has other than 1 through 16 children.
     ChildCount,
+    /// A text baseline accompanies a predicate other than a literal or regex match.
+    TextBaseline,
 }
 
 impl fmt::Display for PredicateError {
@@ -91,6 +93,10 @@ impl fmt::Display for PredicateError {
                 write!(f, "state predicate requires a lowercase BLAKE3 hash")
             }
             Self::ChildCount => write!(f, "predicate composition must contain 1-16 children"),
+            Self::TextBaseline => write!(
+                f,
+                "a text baseline requires a contains or matches-regex predicate"
+            ),
         };
     }
 }
@@ -194,14 +200,6 @@ impl CompiledScreenPredicate {
         return text_matches(&self.predicate, &self.regexes, text);
     }
 
-    /// Minimum count explicitly requested for a text-count predicate.
-    pub fn minimum_text_matches(&self) -> Option<usize> {
-        return match self.predicate {
-            ScreenPredicate::TextCount { minimum, .. } => Some(minimum),
-            _ => None,
-        };
-    }
-
     /// The predicate as requested.
     pub const fn predicate(&self) -> &ScreenPredicate {
         return &self.predicate;
@@ -282,20 +280,23 @@ impl ControlCommand {
     /// Returns the violated rule; [`CommandError::code`] gives its wire rejection code.
     pub fn validate(&self) -> Result<ValidatedCommand<'_>, CommandError> {
         let predicate = match self {
-            Self::MatchBaseline { predicate } => Some(
-                predicate
-                    .compile()
-                    .map_err(CommandError::PostconditionPredicate)?,
-            ),
+            Self::MatchBaseline => None,
             Self::WaitScreen {
                 predicate,
                 stable_for_ns,
                 timeout_ns,
+                text_baseline,
                 ..
             } => {
                 let predicate = predicate
                     .compile()
                     .map_err(CommandError::ScreenWaitPredicate)?;
+
+                if text_baseline.is_some() && !is_text_match(predicate.predicate()) {
+                    return Err(CommandError::ScreenWaitPredicate(
+                        PredicateError::TextBaseline,
+                    ));
+                }
 
                 if !within_wait(*timeout_ns) || *stable_for_ns > *timeout_ns {
                     return Err(CommandError::ScreenWaitDurations);
@@ -323,7 +324,18 @@ impl ControlCommand {
 
                 None
             }
-            Self::Act { postcondition, .. } => match postcondition {
+            Self::Act {
+                postcondition,
+                text_baseline,
+                ..
+            } => match postcondition {
+                ActionPostcondition::None | ActionPostcondition::Idle { .. }
+                    if text_baseline.is_some() =>
+                {
+                    return Err(CommandError::PostconditionPredicate(
+                        PredicateError::TextBaseline,
+                    ));
+                }
                 ActionPostcondition::None => None,
                 ActionPostcondition::Idle {
                     stable_for_ns,
@@ -352,11 +364,17 @@ impl ControlCommand {
                         return Err(CommandError::PostconditionTimeout);
                     }
 
-                    Some(
-                        predicate
-                            .compile()
-                            .map_err(CommandError::PostconditionPredicate)?,
-                    )
+                    let predicate = predicate
+                        .compile()
+                        .map_err(CommandError::PostconditionPredicate)?;
+
+                    if text_baseline.is_some() && !is_text_match(predicate.predicate()) {
+                        return Err(CommandError::PostconditionPredicate(
+                            PredicateError::TextBaseline,
+                        ));
+                    }
+
+                    Some(predicate)
                 }
             },
             Self::Mark { label } => {
@@ -539,6 +557,14 @@ fn text_matches(
     };
 }
 
+/// Whether `predicate` is a literal or regex match whose matches a text baseline can judge.
+pub const fn is_text_match(predicate: &ScreenPredicate) -> bool {
+    return matches!(
+        predicate,
+        ScreenPredicate::Contains { .. } | ScreenPredicate::MatchesRegex { .. }
+    );
+}
+
 fn needs_viewport_text(predicate: &ScreenPredicate) -> bool {
     return match predicate {
         ScreenPredicate::Contains { unwrap, .. } | ScreenPredicate::Absent { unwrap, .. } => {
@@ -715,6 +741,7 @@ mod tests {
             stable_for_ns,
             timeout_ns,
             projection: ScreenProjectionRequest::default(),
+            text_baseline: None,
         };
     }
 
@@ -732,6 +759,7 @@ mod tests {
             include_atom_outcomes: false,
             postcondition,
             projection: ScreenProjectionRequest::default(),
+            text_baseline: None,
         };
     }
 

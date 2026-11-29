@@ -3,7 +3,7 @@ use crate::ghostty_vt::GhosttyVt;
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 use termtrace_model::{
     execution::event_log::CanonicalBoundary,
-    protocol::control::ScreenPredicate,
+    protocol::control::{ScreenBaseline, ScreenPredicate, TextMatchBaseline},
     terminal::{observation::ActorBoundaries, screen::viewport_text, state::DirtyState},
     value::ByteString,
 };
@@ -993,4 +993,156 @@ fn row_and_region_predicates_read_wide_text_as_the_viewport_does() {
         row: 0,
         text: "日 本".to_owned(),
     }));
+}
+
+struct TypedScreen {
+    terminal: GhosttyVt,
+    baseline: TextMatchBaseline,
+}
+
+impl TypedScreen {
+    fn new(rows: u16, before: &str, echoes_input: bool, typed: &str) -> Self {
+        let mut terminal = GhosttyVt::new(20, rows, 0).expect("create terminal");
+        terminal.write(before.as_bytes());
+        let state = terminal.snapshot().expect("baseline snapshot");
+
+        return Self {
+            terminal,
+            baseline: TextMatchBaseline {
+                screen: ScreenBaseline::capture(&state, echoes_input),
+                typed: typed.to_owned(),
+            },
+        };
+    }
+
+    fn new_match(&mut self, output: &str, predicate: ScreenPredicate) -> Option<String> {
+        return self
+            .new_match_at(output, predicate)
+            .map(|(_, text)| return text);
+    }
+
+    fn new_match_at(&mut self, output: &str, predicate: ScreenPredicate) -> Option<(u16, String)> {
+        self.terminal.write(output.as_bytes());
+        let state = self.terminal.snapshot().expect("snapshot after input");
+        let predicate = predicate.compile().expect("valid predicate");
+
+        return self
+            .baseline
+            .new_match(&state, &predicate)
+            .map(|found| return (found.row, found.text));
+    }
+}
+
+fn contains(text: &str) -> ScreenPredicate {
+    return ScreenPredicate::Contains {
+        text: text.to_owned(),
+        unwrap: false,
+    };
+}
+
+#[test]
+fn text_baseline_counts_output_of_a_reader_that_does_not_echo_on_the_prompt_line() {
+    let mut screen = TypedScreen::new(4, "pw:", false, "ready\n");
+    assert_eq!(screen.new_match("", contains("ready")), None);
+    assert_eq!(
+        screen.new_match("ready", contains("ready")),
+        Some("ready".to_owned())
+    );
+}
+
+#[test]
+fn text_baseline_skips_the_echo_of_typed_text_but_not_output_after_it() {
+    let mut screen = TypedScreen::new(4, "$ ", true, "echo ready\n");
+    assert_eq!(screen.new_match("echo ready\r\n", contains("ready")), None);
+    assert_eq!(
+        screen.new_match("ready\r\n$ ", contains("ready")),
+        Some("ready".to_owned())
+    );
+}
+
+#[test]
+fn text_baseline_skips_echo_on_the_lines_typed_newlines_start() {
+    let mut screen = TypedScreen::new(5, "name? ", true, "x\nready\nready");
+    assert_eq!(
+        screen.new_match("x\r\nready\r\nready", contains("ready")),
+        None
+    );
+    assert_eq!(
+        screen.new_match("\r\nready", contains("ready")),
+        Some("ready".to_owned())
+    );
+}
+
+#[test]
+fn text_baseline_keeps_a_match_already_on_the_line_being_edited() {
+    let mut screen = TypedScreen::new(3, "ready $", true, "go");
+    assert_eq!(screen.new_match("go", contains("ready")), None);
+    assert_eq!(
+        screen.new_match("\r\nready", contains("ready")),
+        Some("ready".to_owned())
+    );
+}
+
+#[test]
+fn text_baseline_follows_scrolled_matches_and_counts_a_reprint_at_their_old_row() {
+    let mut scrolled = TypedScreen::new(3, "x\r\nready\r\n", true, "go\n");
+    assert_eq!(scrolled.new_match("go\r\n", contains("ready")), None);
+    let mut reprinted = TypedScreen::new(5, "a\r\nb\r\nc\r\nready\r\n", true, "go\n");
+    assert_eq!(
+        reprinted.new_match_at("go\r\nready\r\n", contains("ready")),
+        Some((3, "ready".to_owned()))
+    );
+}
+
+#[test]
+fn text_baseline_keeps_untouched_rows_shown_when_a_row_above_them_redraws() {
+    let mut screen = TypedScreen::new(4, "counter0\r\nready\r\n$ ", false, "go\n");
+    assert_eq!(
+        screen.new_match("\x1b[1;1Hcounter1\x1b[3;3H", contains("ready")),
+        None
+    );
+    assert_eq!(
+        screen.new_match("\r\nready", contains("ready")),
+        Some("ready".to_owned())
+    );
+}
+
+#[test]
+fn text_baseline_keeps_whole_screen_literal_and_regex_semantics() {
+    let mut multiline = TypedScreen::new(3, "$ ", false, "go\n");
+    assert_eq!(
+        multiline.new_match("\r\nfoo\r\nbar", contains("foo\nbar")),
+        Some("foo\nbar".to_owned())
+    );
+
+    let mut crowded = TypedScreen::new(2, "$ ", false, "go\n");
+    let line = ScreenPredicate::MatchesRegex {
+        pattern: r"\Aready\n".to_owned(),
+    };
+    assert_eq!(crowded.new_match("\r\nready", line), None);
+
+    let screen = ScreenPredicate::MatchesRegex {
+        pattern: r"\A\$\nready\n\z".to_owned(),
+    };
+    assert_eq!(crowded.new_match("", screen), Some("$\nready\n".to_owned()));
+}
+
+#[test]
+fn text_baseline_matches_wide_text_by_its_columns() {
+    let mut screen = TypedScreen::new(3, "日本 $", true, "go");
+    assert_eq!(screen.new_match("go", contains("日本")), None);
+    assert_eq!(
+        screen.new_match("\r\n日本", contains("日本")),
+        Some("日本".to_owned())
+    );
+}
+
+#[test]
+fn text_baseline_reads_the_alternate_screen_as_redrawn_in_place() {
+    let mut screen = TypedScreen::new(3, "\x1b[?1049htop\r\nready\r\n", true, "j");
+    assert_eq!(screen.new_match("\x1b[Hnew", contains("ready")), None);
+    assert_eq!(
+        screen.new_match("\x1b[3;1Hready", contains("ready")),
+        Some("ready".to_owned())
+    );
 }
