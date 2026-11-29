@@ -18,11 +18,12 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::atomic::AtomicBool,
 };
+pub(crate) use stream::diagnose_session_before;
 pub use stream::{diagnose_session, diagnose_snapshot};
 use termtrace_evidence::event_log::EventLog;
 use termtrace_model::{
     artifact::visual::{VideoMapEntry, VisualManifest},
-    execution::event::Event,
+    execution::event::{Event, EventRecord},
     terminal::analysis::{
         DiagnoseReport, DiagnosticCheck, DiagnosticFinding, ExplainFinding, ExplainReport,
         FindingConfidence, NativeCorrelation, NativeEvidenceLevel, OmittedFindings,
@@ -234,6 +235,7 @@ pub fn diagnose(
 
     return Ok(diagnose_states(
         log,
+        &log.events,
         checks,
         broad_change_percent,
         visual_evidence,
@@ -329,6 +331,7 @@ impl EffectEvidence {
 
 pub(super) fn diagnose_states(
     log: &EventLog,
+    events: &[EventRecord],
     mut checks: Vec<DiagnosticCheck>,
     broad_change_percent: u8,
     visual_evidence: &[ValidatedVisualManifest],
@@ -373,7 +376,7 @@ pub(super) fn diagnose_states(
     detect_churn(&checks, states, &mut detected);
 
     if checks.contains(&DiagnosticCheck::QueryLoop) {
-        detect_query_loops(log, &mut detected);
+        detect_query_loops(events, &mut detected);
     }
 
     if checks.contains(&DiagnosticCheck::Effects) {
@@ -966,9 +969,9 @@ fn detect_churn(
     }
 }
 
-fn detect_query_loops(log: &EventLog, findings: &mut Vec<DiagnosticFinding>) {
+fn detect_query_loops(events: &[EventRecord], findings: &mut Vec<DiagnosticFinding>) {
     let mut counts = BTreeMap::<(Vec<u8>, Vec<u8>), usize>::new();
-    for record in &log.events {
+    for record in events {
         if let Event::QueryResponse {
             query, response, ..
         } = &record.event

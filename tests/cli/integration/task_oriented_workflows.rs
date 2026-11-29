@@ -1057,3 +1057,254 @@ fn send_until_output_waits_for_program_output() {
         .assert()
         .success();
 }
+
+#[test]
+fn last_action_stops_at_the_next_resize() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "resized",
+            "--cols",
+            "80",
+            "--rows",
+            "24",
+            "--until-screen",
+            "READY",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM; printf READY; while IFS= read -r line; do printf 'RESULT:%s' \"$line\"; done",
+        ])
+        .assert()
+        .success();
+
+    let run = |arguments: &[&str]| {
+        let mut command = Command::cargo_bin("termtrace").expect("binary should build");
+        command
+            .env("TERMTRACE_STATE_DIR", &state)
+            .args(arguments)
+            .assert()
+            .success();
+    };
+    run(&[
+        "send",
+        "resized",
+        "text:hello",
+        "enter",
+        "--until-screen",
+        "RESULT:hello",
+    ]);
+
+    run(&["send", "resized", "--resize", "40x5"]);
+    run(&["stop", "resized", "--wait"]);
+
+    let session = SessionRegistry::open(&state)
+        .expect("registry")
+        .resolve("resized")
+        .expect("recording")
+        .session_path();
+    let log = EventLog::read(session.join("events.jsonl")).expect("canonical source");
+    let materialized =
+        last_action::analyze(&session, &log, 50).expect("materialized last-action analysis");
+
+    let streamed =
+        last_action::analyze_session(&session, 50).expect("streamed last-action analysis");
+    let report = serde_json::to_value(&streamed).expect("streamed JSON");
+    assert_eq!(
+        report,
+        serde_json::to_value(&materialized).expect("materialized JSON")
+    );
+
+    let report = &report["inspection"];
+
+    assert_eq!(report["rows_changed"], serde_json::json!([0, 1]));
+    assert!(report["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .all(|warning| return warning["code"] != "broad_repaint"));
+}
+
+#[test]
+fn last_action_diagnostics_leave_out_evidence_from_after_the_next_resize() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let script = r"import os, signal, sys, time
+
+def churn(*_):
+    os.write(1, b'\x1b[3J')
+    for _ in range(3):
+        os.write(1, b'\x1b[?25l')
+        time.sleep(0.05)
+        os.write(1, b'\x1b[?25h')
+        time.sleep(0.05)
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGWINCH, churn)
+os.write(1, b'READY')
+line = sys.stdin.readline().strip()
+churn()
+os.write(1, b'RESULT:' + line.encode())
+while True:
+    signal.pause()
+";
+
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "churned",
+            "--until-screen",
+            "READY",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            script,
+        ])
+        .assert()
+        .success();
+
+    let run = |arguments: &[&str]| {
+        let mut command = Command::cargo_bin("termtrace").expect("binary should build");
+        command
+            .env("TERMTRACE_STATE_DIR", &state)
+            .args(arguments)
+            .assert()
+            .success();
+    };
+    run(&[
+        "send",
+        "churned",
+        "text:hello",
+        "enter",
+        "--until-screen",
+        "RESULT:hello",
+    ]);
+
+    run(&["send", "churned", "--resize", "40x5"]);
+    run(&["wait", "churned", "--idle=1s", "--timeout", "10s"]);
+    run(&["stop", "churned", "--wait"]);
+
+    let session = SessionRegistry::open(&state)
+        .expect("registry")
+        .resolve("churned")
+        .expect("recording")
+        .session_path();
+    let log = EventLog::read(session.join("events.jsonl")).expect("canonical source");
+    let materialized =
+        last_action::analyze(&session, &log, 50).expect("materialized last-action analysis");
+    let streamed =
+        last_action::analyze_session(&session, 50).expect("streamed last-action analysis");
+    assert_eq!(
+        serde_json::to_value(&streamed).expect("streamed JSON"),
+        serde_json::to_value(&materialized).expect("materialized JSON")
+    );
+
+    let diagnostics = &streamed.diagnostics;
+    for finding in &diagnostics.findings {
+        assert!(
+            finding
+                .state_ids
+                .iter()
+                .all(|state_id| return *state_id <= diagnostics.to_state_id),
+            "{finding:?}"
+        );
+    }
+
+    let scrollback = diagnostics
+        .findings
+        .iter()
+        .find(|finding| return finding.code == "clear_scrollback")
+        .expect("the action cleared scrollback");
+    assert_eq!(scrollback.token_ids.len(), 1, "{scrollback:?}");
+    assert!(diagnostics
+        .findings
+        .iter()
+        .any(|finding| return finding.code == "mode_churn"));
+}
+
+#[test]
+fn last_action_diagnostics_leave_out_a_sequence_completed_after_the_next_resize() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let script = r"import os, signal, sys
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGWINCH, lambda *_: os.write(1, b'J'))
+os.write(1, b'READY')
+line = sys.stdin.readline().strip()
+os.write(1, b'RESULT:' + line.encode() + b'\x1b[3')
+while True:
+    signal.pause()
+";
+
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "split",
+            "--until-screen",
+            "READY",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            script,
+        ])
+        .assert()
+        .success();
+
+    let run = |arguments: &[&str]| {
+        let mut command = Command::cargo_bin("termtrace").expect("binary should build");
+        command
+            .env("TERMTRACE_STATE_DIR", &state)
+            .args(arguments)
+            .assert()
+            .success();
+    };
+    run(&[
+        "send",
+        "split",
+        "text:hello",
+        "enter",
+        "--until-screen",
+        "RESULT:hello",
+    ]);
+
+    run(&["wait", "split", "--idle=300ms", "--timeout", "10s"]);
+    run(&["send", "split", "--resize", "40x5"]);
+    run(&["wait", "split", "--idle=300ms", "--timeout", "10s"]);
+    run(&["stop", "split", "--wait"]);
+
+    let session = SessionRegistry::open(&state)
+        .expect("registry")
+        .resolve("split")
+        .expect("recording")
+        .session_path();
+    let log = EventLog::read(session.join("events.jsonl")).expect("canonical source");
+    let materialized =
+        last_action::analyze(&session, &log, 50).expect("materialized last-action analysis");
+    let streamed =
+        last_action::analyze_session(&session, 50).expect("streamed last-action analysis");
+    assert_eq!(
+        serde_json::to_value(&streamed).expect("streamed JSON"),
+        serde_json::to_value(&materialized).expect("materialized JSON")
+    );
+    assert!(
+        streamed
+            .diagnostics
+            .findings
+            .iter()
+            .all(|finding| return finding.code != "clear_scrollback"),
+        "{:?}",
+        streamed.diagnostics.findings
+    );
+}

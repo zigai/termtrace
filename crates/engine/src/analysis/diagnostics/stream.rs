@@ -50,7 +50,14 @@ pub fn diagnose_session(
     visual_evidence: &[ValidatedVisualManifest],
 ) -> Result<DiagnoseReport> {
     let validated = ValidatedSession::open(session)?;
-    let report = diagnose_recording(session, true, checks, broad_change_percent, visual_evidence)?;
+    let report = diagnose_recording(
+        session,
+        true,
+        checks,
+        broad_change_percent,
+        visual_evidence,
+        None,
+    )?;
 
     validated.check()?;
 
@@ -66,7 +73,39 @@ pub fn diagnose_snapshot(
     checks: Vec<DiagnosticCheck>,
     broad_change_percent: u8,
 ) -> Result<DiagnoseReport> {
-    return diagnose_recording(snapshot.path(), false, checks, broad_change_percent, &[]);
+    return diagnose_recording(
+        snapshot.path(),
+        false,
+        checks,
+        broad_change_percent,
+        &[],
+        None,
+    );
+}
+
+/// Diagnose a completed source using only evidence from events before `end_event_seq`.
+///
+/// # Errors
+/// Same as [`diagnose_session`].
+pub(crate) fn diagnose_session_before(
+    session: &Path,
+    checks: Vec<DiagnosticCheck>,
+    broad_change_percent: u8,
+    end_event_seq: Option<u64>,
+) -> Result<DiagnoseReport> {
+    let validated = ValidatedSession::open(session)?;
+    let report = diagnose_recording(
+        session,
+        true,
+        checks,
+        broad_change_percent,
+        &[],
+        end_event_seq,
+    )?;
+
+    validated.check()?;
+
+    return Ok(report);
 }
 
 fn diagnose_recording(
@@ -75,7 +114,9 @@ fn diagnose_recording(
     mut checks: Vec<DiagnosticCheck>,
     broad_change_percent: u8,
     visual_evidence: &[ValidatedVisualManifest],
+    end_event_seq: Option<u64>,
 ) -> Result<DiagnoseReport> {
+    let before_end = |event_seq: u64| return end_event_seq.is_none_or(|end| return event_seq < end);
     let source = SourceIdentity::capture_candidate(session)?;
     let summary = EventLogSummary::read(SessionLayout::new(session).event_log())?;
 
@@ -112,11 +153,17 @@ fn diagnose_recording(
             let record = match visit {
                 ReplayVisit::State(record, _) => record,
                 ReplayVisit::Effect(record) => {
-                    effects.record(&record);
+                    if before_end(record.event_seq) {
+                        effects.record(&record);
+                    }
 
                     return Ok(true);
                 }
             };
+
+            if !record.event_seq.is_none_or(before_end) {
+                return Ok(false);
+            }
 
             let record = &record;
             DiagnosticStore::insert_state(&mut state_insert, record)?;
@@ -226,6 +273,10 @@ fn diagnose_recording(
 
     if checks.contains(&DiagnosticCheck::QueryLoop) {
         while let Some(record) = canonical.next_record()? {
+            if !before_end(record.seq) {
+                break;
+            }
+
             if let Event::QueryResponse {
                 query, response, ..
             } = record.event
@@ -257,7 +308,7 @@ fn diagnose_recording(
     }
 
     if checks.contains(&DiagnosticCheck::FullRedraw) {
-        let mut tokens = TokenCursor::new(session, None)?;
+        let mut tokens = TokenCursor::before(session, end_event_seq)?;
         let mut token_insert = store
             .connection
             .prepare("INSERT INTO tokens VALUES (?1, ?2, ?3, ?4)")

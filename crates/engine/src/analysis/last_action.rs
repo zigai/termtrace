@@ -12,7 +12,7 @@ use std::{
 };
 use termtrace_evidence::{event_log::EventLog, request_journal::MutationJournalCursor};
 use termtrace_model::{
-    execution::event::{Event, EventRecord, OperationStatus},
+    execution::event::{Event, EventRecord, InputSource, OperationStatus},
     execution::layout::SessionLayout,
     execution::request_journal::MutationJournalRecord,
     terminal::analysis::{
@@ -62,6 +62,15 @@ pub fn analyze(
     }
 
     let action = last_input_action(session, log)?;
+    let effect_end_seq = log
+        .events
+        .iter()
+        .find(|record| {
+            return record.seq >= action.request_event_end_seq
+                && ends_action_effects(&record.event);
+        })
+        .map(|record| return record.seq);
+
     let from_point = StatePoint::EventSeq {
         event_seq: action.request_event_start_seq,
     };
@@ -77,12 +86,18 @@ pub fn analyze(
         let (record, state) = match visit {
             ReplayVisit::State(record, state) => (record, state),
             ReplayVisit::Effect(record) => {
-                effects.record(&record);
-                shell_command.record(&record);
+                if before_effect_end(Some(record.event_seq), effect_end_seq) {
+                    effects.record(&record);
+                    shell_command.record(&record);
+                }
 
                 return Ok(true);
             }
         };
+
+        if !before_effect_end(record.event_seq, effect_end_seq) {
+            return Ok(false);
+        }
 
         if record
             .event_seq
@@ -118,10 +133,18 @@ pub fn analyze(
     let (difference, before, after) =
         diff_inspections_with_semantic_states(from_point, to_point, from_inspection, to_inspection);
 
-    let output_generated = output_summary(log, action.intent_event_seq);
-    let tokens = frame_event_records(&log.events)?;
+    let output_generated = output_summary(log, action.intent_event_seq, effect_end_seq);
+    let events = log
+        .events
+        .iter()
+        .position(|record| return !before_effect_end(Some(record.seq), effect_end_seq))
+        .and_then(|end| return log.events.get(..end))
+        .unwrap_or(log.events.as_slice());
+
+    let tokens = frame_event_records(events)?;
     let diagnostic_report = diagnose_states(
         log,
+        events,
         DiagnosticCheck::all(),
         broad_change_percent,
         &[],
@@ -131,22 +154,21 @@ pub fn analyze(
         false,
     );
 
-    let action_token_ids = tokens
+    let first_action_token_id = tokens
         .iter()
-        .filter(|token| {
+        .find(|token| {
             return token
                 .source
                 .iter()
                 .any(|source| return source.event_seq > action.intent_event_seq);
         })
-        .map(|token| return token.token_id)
-        .collect::<Vec<_>>();
+        .map(|token| return token.token_id);
 
     let (findings, findings_truncated) = bounded_action_findings(
         diagnostic_report.findings,
         difference.from.state_id,
         difference.to.state_id,
-        action_token_ids.first().copied(),
+        first_action_token_id,
     );
 
     let source_final_event_hash = log
@@ -225,6 +247,22 @@ impl ShellCommandTracker {
     fn finish(self) -> Option<ActionShellCommand> {
         return self.command;
     }
+}
+
+fn ends_action_effects(event: &Event) -> bool {
+    return matches!(
+        event,
+        Event::InputIntent {
+            source: InputSource::Human | InputSource::Agent,
+            ..
+        } | Event::ResizeIntent { .. }
+    );
+}
+
+fn before_effect_end(event_seq: Option<u64>, effect_end_seq: Option<u64>) -> bool {
+    return event_seq
+        .zip(effect_end_seq)
+        .is_none_or(|(seq, end)| return seq < end);
 }
 
 struct ActionAnalysisInputs {
@@ -447,11 +485,18 @@ fn action_boundary(
     });
 }
 
-fn output_summary(log: &EventLog, intent_event_seq: u64) -> ActionOutputSummary {
+fn output_summary(
+    log: &EventLog,
+    intent_event_seq: u64,
+    effect_end_seq: Option<u64>,
+) -> ActionOutputSummary {
     let (event_count, byte_count) = log
         .events
         .iter()
-        .filter(|record| return record.seq > intent_event_seq)
+        .filter(|record| {
+            return record.seq > intent_event_seq
+                && before_effect_end(Some(record.seq), effect_end_seq);
+        })
         .filter_map(|record| match &record.event {
             Event::Output { data } => {
                 return Some(u64::try_from(data.as_bytes().len()).unwrap_or(u64::MAX));

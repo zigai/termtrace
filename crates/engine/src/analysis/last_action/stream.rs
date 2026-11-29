@@ -1,8 +1,9 @@
 use super::{
-    bounded_action_findings, finish_analysis, task_error, ActionAnalysisInputs, ShellCommandTracker,
+    before_effect_end, bounded_action_findings, ends_action_effects, finish_analysis, task_error,
+    ActionAnalysisInputs, ShellCommandTracker,
 };
 use crate::{
-    analysis::diagnostics::diagnose_session,
+    analysis::diagnostics::diagnose_session_before,
     diff::diff_inspections_with_semantic_states,
     replay::{visit_recording_replay_range_while, ReplayVisit, StateInspection, ValidatedSession},
     timeline::stream::TokenCursor,
@@ -37,6 +38,30 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
     let validated = ValidatedSession::open(session)?;
     let completion = validated.completion();
     let action = last_input_action(session)?;
+    let mut effect_end_seq = None;
+    let mut output_generated = ActionOutputSummary {
+        event_count: 0,
+        byte_count: 0,
+    };
+
+    let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
+
+    while let Some(record) = cursor.next_record()? {
+        if record.seq >= action.request_event_end_seq && ends_action_effects(&record.event) {
+            effect_end_seq = Some(record.seq);
+            break;
+        }
+
+        if record.seq > action.intent_event_seq
+            && let Event::Output { data } = record.event
+        {
+            output_generated.event_count = output_generated.event_count.saturating_add(1);
+            output_generated.byte_count = output_generated
+                .byte_count
+                .saturating_add(u64::try_from(data.as_bytes().len()).unwrap_or(u64::MAX));
+        }
+    }
+
     let mut before = None;
     let mut after = None;
     let mut presentation_eligible_states = 0_u64;
@@ -46,11 +71,17 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
         let (record, state) = match visit {
             ReplayVisit::State(record, state) => (record, state),
             ReplayVisit::Effect(record) => {
-                shell_command.record(&record);
+                if before_effect_end(Some(record.event_seq), effect_end_seq) {
+                    shell_command.record(&record);
+                }
 
                 return Ok(true);
             }
         };
+
+        if !before_effect_end(record.event_seq, effect_end_seq) {
+            return Ok(false);
+        }
 
         if record
             .event_seq
@@ -87,24 +118,7 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
         after,
     );
 
-    let mut output_generated = ActionOutputSummary {
-        event_count: 0,
-        byte_count: 0,
-    };
-
-    let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
-    while let Some(record) = cursor.next_record()? {
-        if record.seq > action.intent_event_seq
-            && let Event::Output { data } = record.event
-        {
-            output_generated.event_count = output_generated.event_count.saturating_add(1);
-            output_generated.byte_count = output_generated
-                .byte_count
-                .saturating_add(u64::try_from(data.as_bytes().len()).unwrap_or(u64::MAX));
-        }
-    }
-
-    let mut tokens = TokenCursor::new(session, None)?;
+    let mut tokens = TokenCursor::before(session, effect_end_seq)?;
     let mut first_action_token_id = None;
     while let Some(entry) = tokens.next()? {
         if let TimelineItem::VtToken { token } = entry.item
@@ -118,7 +132,13 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
         }
     }
 
-    let report = diagnose_session(session, DiagnosticCheck::all(), broad_change_percent, &[])?;
+    let report = diagnose_session_before(
+        session,
+        DiagnosticCheck::all(),
+        broad_change_percent,
+        effect_end_seq,
+    )?;
+
     let (findings, findings_truncated) = bounded_action_findings(
         report.findings,
         difference.from.state_id,

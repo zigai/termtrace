@@ -240,6 +240,7 @@ pub(crate) struct TokenCursor {
     framer: Option<VtFramer>,
     pending: VecDeque<VtToken>,
     range: Option<SourceRange>,
+    end_event_seq: Option<u64>,
 }
 
 impl TokenCursor {
@@ -249,7 +250,15 @@ impl TokenCursor {
             framer: Some(VtFramer::with_default_bound()?),
             pending: VecDeque::new(),
             range,
+            end_event_seq: None,
         });
+    }
+
+    /// Tokens of the output before `end_event_seq`, framed as if output ended there.
+    pub(crate) fn before(session: &Path, end_event_seq: Option<u64>) -> Result<Self> {
+        let mut cursor = Self::new(session, None)?;
+        cursor.end_event_seq = end_event_seq;
+        return Ok(cursor);
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<TimelineEntry>> {
@@ -279,7 +288,9 @@ impl TokenCursor {
                 return Ok(None);
             };
 
-            match self.cursor.next_record()? {
+            match self.cursor.next_record()?.filter(|record| {
+                return self.end_event_seq.is_none_or(|end| return record.seq < end);
+            }) {
                 Some(record) => {
                     if let Event::Output { data } = &record.event {
                         self.pending.extend(framer.feed(
