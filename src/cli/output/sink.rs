@@ -149,3 +149,9 @@ fn emit(response: &mut ResponseWriter, output: &[u8]) -> Result<ExitCode> {
         ResponseMode::Human => direct_stdout(output),
     };
 }
+
+pub(in crate::cli) fn write_stderr(response: &ResponseWriter, message: &str) {
+    if response.mode() == ResponseMode::Human {
+        direct_stderr(message);
+    }
+}

@@ -64,5 +64,5 @@ use io_core::{direct_stderr, direct_stdout, report_message};
 pub(super) use pagination::paginate;
 pub(super) use sink::{
     finish_response, response_output, write_clap_error, write_follow_json_line,
-    write_follow_stdout, write_json_line, write_json_pretty, write_stdout,
+    write_follow_stdout, write_json_line, write_json_pretty, write_stderr, write_stdout,
 };

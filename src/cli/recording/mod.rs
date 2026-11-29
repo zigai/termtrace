@@ -4,7 +4,7 @@ pub(super) mod args;
 
 use crate::cli::{
     control::args::millis_or,
-    output::{response_output, write_json_line, write_json_pretty, write_stdout},
+    output::{response_output, write_json_line, write_json_pretty, write_stderr, write_stdout},
     recording::args::{
         ColorPolicyArg, DurabilityModeArg, GeometryMode, GeometryProbeArgs, ProvenancePolicyArg,
         RecordArgs, RecordingArgs, RestartArgs, RestartOverrides,
@@ -57,7 +57,8 @@ use termtrace_model::{
     execution::provenance::{ProvenanceCapture, ProvenancePolicy},
     execution::session::{
         GeometryProvenance, GeometrySource, GhosttyVisualOverrides, ImportProvenance,
-        ResourceLimits, SessionCompletion, SessionGeometry, SessionLineage, SessionManifest,
+        ResourceLimitKind, ResourceLimits, SessionCompletion, SessionGeometry, SessionLineage,
+        SessionManifest,
     },
     execution::visual_profile::{
         NativeVisualProfile, RecordedVisualProfile, VisualProfile, VisualProfileFailure,

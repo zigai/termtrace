@@ -217,6 +217,18 @@ pub(super) fn report_start_outcome(
 
     if json {
         write_json_pretty(response, &output)?;
+    } else if let Some(completion) =
+        completion.filter(|_| return startup_state == "completed_failure")
+    {
+        write_stderr(
+            response,
+            &format!(
+                "session `{}` {}; recorder stderr log: {}",
+                entry.alias,
+                startup_failure(completion),
+                paths.stderr_log.display()
+            ),
+        );
     } else {
         write_stdout(response, format!("Started session {}\n", entry.alias))?;
     }
@@ -235,6 +247,26 @@ pub(super) fn report_start_outcome(
         (Some(code), None) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
         _ => ExitCode::FAILURE,
     });
+}
+
+fn startup_failure(completion: &SessionCompletion) -> String {
+    if let Some(failure) = &completion.failure {
+        return format!("failed to start: {}", failure.message);
+    }
+
+    if let Some(limit) = &completion.resource_limit {
+        let limit = match limit.kind {
+            ResourceLimitKind::OutputBytes => "output byte",
+            ResourceLimitKind::MaxDuration => "maximum duration",
+            ResourceLimitKind::IdleTimeout => "idle timeout",
+        };
+        return format!("reached its {limit} limit during startup");
+    }
+    return match (&completion.signal_name, completion.exit_code) {
+        (Some(signal), _) => format!("was terminated by {signal} during startup"),
+        (None, Some(code)) => format!("exited with code {code} during startup"),
+        (None, None) => "ended during startup".to_owned(),
+    };
 }
 
 fn start_postcondition(

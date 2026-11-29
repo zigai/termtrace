@@ -360,3 +360,24 @@ fn bare_detach_names_the_session_after_the_program_and_keeps_its_arguments() {
     assert_eq!(started["alias"], "sh");
     assert_eq!(started["completion"]["exit_code"], 3);
 }
+
+#[test]
+fn detached_start_failure_is_reported_instead_of_a_started_line() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "broken",
+            "--",
+            "/definitely/missing/termtrace-command",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("session `broken` failed to start"))
+        .stderr(predicate::str::contains(".stderr"));
+}
