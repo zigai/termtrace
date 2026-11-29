@@ -1014,6 +1014,18 @@ pub enum InputSequenceAtom {
     },
 }
 
+impl InputSequenceAtom {
+    /// Caller-owned operation identifier of this atom.
+    pub const fn operation_id(&self) -> Uuid {
+        return match self {
+            Self::Bytes { operation_id, .. }
+            | Self::Key { operation_id, .. }
+            | Self::Paste { operation_id, .. }
+            | Self::Sleep { operation_id, .. } => *operation_id,
+        };
+    }
+}
+
 /// Canonical result coordinates for one atom in a successful input sequence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

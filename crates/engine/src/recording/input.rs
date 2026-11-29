@@ -316,7 +316,7 @@ impl InputSequenceExecution {
                 return Err(Error::InputSequenceIncomplete {
                     sequence_id: self.sequence_id,
                     failed_atom_index: u32::try_from(self.next_atom_index).unwrap_or(u32::MAX),
-                    failed_operation_id: sequence_operation_id(source_atom),
+                    failed_operation_id: source_atom.operation_id(),
                     atoms_applied: u32::try_from(self.next_atom_index).unwrap_or(u32::MAX),
                     bytes_written: self.total_bytes_written,
                     failed_atom_bytes_written: 0,
@@ -335,7 +335,7 @@ impl InputSequenceExecution {
         let applied = match apply(
             writer,
             event_log,
-            sequence_operation_id(source_atom),
+            source_atom.operation_id(),
             InputSource::Agent,
             atom.input_kind,
             atom.descriptor,
@@ -381,7 +381,7 @@ impl InputSequenceExecution {
 
         if self.include_atom_outcomes {
             self.outcomes.push(InputSequenceAtomOutcome {
-                operation_id: sequence_operation_id(source_atom),
+                operation_id: source_atom.operation_id(),
                 input_kind: atom.input_kind,
                 bytes_written: applied.bytes_written,
                 intent_event_seq: applied.intent_event_seq,
@@ -423,7 +423,7 @@ impl InputSequenceExecution {
             failed_operation_id: self
                 .atoms
                 .get(self.next_atom_index)
-                .map_or(self.sequence_id, sequence_operation_id),
+                .map_or(self.sequence_id, InputSequenceAtom::operation_id),
             atoms_applied: completed_atoms,
             bytes_written: self.total_bytes_written,
             failed_atom_bytes_written: 0,
@@ -473,7 +473,7 @@ fn validate_input_sequence(atoms: &[InputSequenceAtom], pace_ns: u64) -> Result<
     let mut operation_ids = HashSet::with_capacity(atoms.len());
 
     for atom in atoms {
-        if !operation_ids.insert(sequence_operation_id(atom)) {
+        if !operation_ids.insert(atom.operation_id()) {
             return Err(control_rejected(
                 "invalid_input_sequence",
                 "input sequence operation identifiers must be unique",
@@ -622,15 +622,6 @@ pub(super) fn mode_hash(modes: &ModeState, operation: &'static str) -> Result<St
     })?;
 
     return Ok(blake3::hash(&mode_bytes).to_hex().to_string());
-}
-
-pub(super) fn sequence_operation_id(atom: &InputSequenceAtom) -> Uuid {
-    return match atom {
-        InputSequenceAtom::Bytes { operation_id, .. }
-        | InputSequenceAtom::Key { operation_id, .. }
-        | InputSequenceAtom::Paste { operation_id, .. }
-        | InputSequenceAtom::Sleep { operation_id, .. } => *operation_id,
-    };
 }
 
 pub(super) fn apply_resize(

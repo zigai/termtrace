@@ -1,14 +1,11 @@
 //! Durable mutation replay and bounded in-memory retry caching.
 
-use super::super::{
-    input::sequence_operation_id,
-    support::{control_error_response, control_rejected},
-};
+use super::super::support::{control_error_response, control_rejected};
 use crate::Result;
 use std::collections::{HashMap, VecDeque};
 use termtrace_evidence::request_journal::{guarded_command_hash, MutationJournal};
 use termtrace_model::protocol::{
-    control::{ControlCommand, ControlPayload, ControlResponse, ControlResult},
+    control::{ControlCommand, ControlPayload, ControlResponse, ControlResult, InputSequenceAtom},
     mutation::MutationEffect,
 };
 use uuid::Uuid;
@@ -85,7 +82,7 @@ impl MutationHistory {
         if let ControlCommand::InputSequence { atoms, .. } | ControlCommand::Act { atoms, .. } =
             command
         {
-            let identifiers: Vec<_> = atoms.iter().map(sequence_operation_id).collect();
+            let identifiers: Vec<_> = atoms.iter().map(InputSequenceAtom::operation_id).collect();
 
             if !self.journal.reserve_operations(&identifiers)? {
                 return Err(control_rejected(
@@ -141,7 +138,7 @@ impl MutationHistory {
             atoms
                 .iter()
                 .take(attempted)
-                .map(sequence_operation_id)
+                .map(InputSequenceAtom::operation_id)
                 .collect()
         } else {
             vec![request_id]
