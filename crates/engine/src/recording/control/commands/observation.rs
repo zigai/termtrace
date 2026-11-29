@@ -1,7 +1,7 @@
 use super::{
     action, actor_boundaries, control_rejected, encode_all, presented_state_hash,
-    project_screen_frame, reaction_window, semantic_viewport_text, terminal_error,
-    ActionPostcondition, ActionPostconditionResult, ActorBoundaries, ByteString, CaptureQuality,
+    project_screen_frame, reaction_window, terminal_error, viewport_text, ActionPostcondition,
+    ActionPostconditionResult, ActorBoundaries, ByteString, CaptureQuality,
     CompiledScreenPredicate, ControlCommand, ControlPayload, Duration, Error, EventLogWriter,
     Instant, LiveTerminal, Result, ScreenFrame, ScreenFrameSource, ScreenPostconditionQuality,
     ScreenProjectionRequest, SessionActor, StableCaptureQuality, Uuid,
@@ -372,7 +372,7 @@ impl SessionActor<'_> {
 
                 Ok(ControlPayload::Snapshot {
                     semantic_state_zstd: ByteString::from(compressed),
-                    viewport_text: semantic_viewport_text(&self.live.presented),
+                    viewport_text: viewport_text(&self.live.presented),
                     state_hash,
                     presented: true,
                     cols: self.live.presented.cols,

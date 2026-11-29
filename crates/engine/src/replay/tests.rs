@@ -12,7 +12,10 @@ use termtrace_evidence::{
 };
 use termtrace_model::{
     execution::event::{Event, EventLogHeader, EventRecord, OperationStatus},
-    terminal::state::{DirtyState, WideKind},
+    terminal::{
+        screen::viewport_text,
+        state::{DirtyState, WideKind},
+    },
     value::ByteString,
 };
 use termtrace_terminal::GhosttyVt;
@@ -334,10 +337,7 @@ fn fast_endpoint_excludes_uncommitted_synchronized_output() {
 fn fast_endpoint_keeps_the_frame_from_the_start_of_a_hold() {
     let log = output_log(b"shown\x1b[?2026;1049hhidden");
     let fast = inspect_latest_presented_fast(&log).expect("fast endpoint replay");
-    assert_eq!(
-        termtrace_terminal::semantic_viewport_text(&fast.state).trim_end(),
-        "shown"
-    );
+    assert_eq!(viewport_text(&fast.state).trim_end(), "shown");
     assert!(!fast.state.modes.alternate_screen);
     assert_eq!(fast.state_id, 17);
     assert_eq!(fast.event_byte_offset, Some(16));
@@ -347,10 +347,7 @@ fn fast_endpoint_keeps_the_frame_from_the_start_of_a_hold() {
 fn fast_endpoint_presents_again_after_a_reset_ends_a_hold() {
     let log = output_log(b"kept\x1b[?2026hlost\x1bcafter");
     let fast = inspect_latest_presented_fast(&log).expect("fast endpoint replay");
-    assert_eq!(
-        termtrace_terminal::semantic_viewport_text(&fast.state).trim_end(),
-        "after"
-    );
+    assert_eq!(viewport_text(&fast.state).trim_end(), "after");
     assert!(!fast.state.modes.synchronized_output);
     assert_eq!(fast.state_id, 23);
     assert_eq!(fast.event_byte_offset, Some(22));

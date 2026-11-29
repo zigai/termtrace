@@ -11,6 +11,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use termtrace_model::terminal::screen;
 use termtrace_model::{
     protocol::control::{
         CompiledScreenPredicate, ControlPayload, ControlResponse, ControlResult, ScreenWaitQuality,
@@ -21,7 +22,7 @@ use termtrace_model::{
     terminal::screen::{ScreenFrameSource, ScreenProjectionRequest},
     value::ByteString,
 };
-use termtrace_terminal::{project_screen_frame, semantic_viewport_text};
+use termtrace_terminal::project_screen_frame;
 use uuid::Uuid;
 use zstd::stream::encode_all;
 
@@ -114,7 +115,7 @@ impl SessionActor<'_> {
                     let text = if predicate.needs_viewport_text() {
                         viewport_text
                             .get_or_insert_with(|| {
-                                return semantic_viewport_text(&self.live.presented);
+                                return screen::viewport_text(&self.live.presented);
                             })
                             .as_str()
                     } else {

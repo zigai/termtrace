@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use termtrace_evidence::event_log::EventLogWriter;
+use termtrace_model::terminal::screen::viewport_text;
 use termtrace_model::{
     execution::event::{Event, InputDescriptor, InputKind, InputSource, OperationStatus},
     protocol::control::{
@@ -42,9 +43,7 @@ use termtrace_model::{
     terminal::state::{supported_geometry_cell_count, FocusEvent, MouseAction, MouseButton},
     value::ByteString,
 };
-use termtrace_terminal::{
-    encode_focus, project_screen_frame, semantic_viewport_text, validate_screen_region,
-};
+use termtrace_terminal::{encode_focus, project_screen_frame, validate_screen_region};
 use uuid::Uuid;
 use zstd::stream::encode_all;
 

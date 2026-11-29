@@ -3,7 +3,8 @@ use crate::ghostty_vt::GhosttyVt;
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 use termtrace_model::{
     execution::event_log::CanonicalBoundary,
-    terminal::{observation::ActorBoundaries, state::DirtyState},
+    protocol::control::ScreenPredicate,
+    terminal::{observation::ActorBoundaries, screen::viewport_text, state::DirtyState},
     value::ByteString,
 };
 
@@ -592,7 +593,7 @@ fn viewport_text_keeps_leading_spaces_blank_rows_and_non_ascii_spaces() {
     let mut terminal = GhosttyVt::new(6, 3, 0).expect("terminal");
     terminal.write(" A  \r\n\r\n\u{a0} ".as_bytes());
     let state = terminal.snapshot().expect("snapshot");
-    assert_eq!(semantic_viewport_text(&state), " A\n\n\u{a0}");
+    assert_eq!(viewport_text(&state), " A\n\n\u{a0}");
 }
 
 #[test]
@@ -950,7 +951,46 @@ fn semantic_viewport_text_preserves_wide_characters_without_spacer_tail_spaces()
     let mut terminal = crate::GhosttyVt::new(10, 1, 0).expect("terminal");
     terminal.write("世界".as_bytes());
     let state = terminal.snapshot().expect("snapshot");
-    let text = semantic_viewport_text(&state);
+    let text = viewport_text(&state);
 
     assert_eq!(text, "世界");
+}
+
+#[test]
+fn row_and_region_predicates_read_wide_text_as_the_viewport_does() {
+    let mut terminal = GhosttyVt::new(20, 2, 0).expect("create terminal");
+    terminal.write("OK 日本 X".as_bytes());
+    let state = terminal.snapshot().expect("semantic snapshot");
+    let viewport = viewport_text(&state);
+    let hash = semantic_state_hash(&state).expect("semantic identity");
+    let region = ScreenRegion {
+        left: 0,
+        top: 0,
+        right: 20,
+        bottom: 2,
+    };
+
+    let matches = |predicate: ScreenPredicate| {
+        return predicate
+            .compile()
+            .expect("valid predicate")
+            .matches(&state, &viewport, &hash);
+    };
+
+    for text in ["日本", "日本 X"] {
+        assert!(viewport.contains(text));
+        assert!(matches(ScreenPredicate::RowContains {
+            row: 0,
+            text: text.to_owned(),
+        }));
+        assert!(matches(ScreenPredicate::RegionContains {
+            region,
+            text: text.to_owned(),
+        }));
+    }
+
+    assert!(!matches(ScreenPredicate::RowContains {
+        row: 0,
+        text: "日 本".to_owned(),
+    }));
 }

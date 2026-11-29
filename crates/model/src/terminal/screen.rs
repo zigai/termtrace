@@ -8,13 +8,70 @@ use crate::{
         StatePoint,
     },
     terminal::state::{
-        CellStyle, ColorState, CursorState, ModeState, Rgb, SemanticState, WideKind,
+        CellState, CellStyle, ColorState, CursorState, ModeState, Rgb, SemanticState, WideKind,
     },
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{error::Error as StdError, fmt};
 use uuid::Uuid;
+
+/// One visible grapheme of a row and the half-open columns it covers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RowGrapheme<'row> {
+    /// Grapheme text; a blank narrow cell reads as one space.
+    pub text: &'row str,
+    /// First covered column.
+    pub start_column: u16,
+    /// Column after the last covered one.
+    pub end_column: u16,
+}
+
+/// Visible graphemes of `cells` in column order.
+///
+/// A wide grapheme covers its spacer column, and spacer cells add no text of their own.
+pub fn row_graphemes(cells: &[CellState]) -> impl Iterator<Item = RowGrapheme<'_>> {
+    return cells.iter().filter_map(|cell| {
+        let text = match (cell.grapheme.as_str(), cell.wide_kind) {
+            ("", WideKind::Narrow) => " ",
+            ("", WideKind::Wide | WideKind::SpacerTail | WideKind::SpacerHead) => return None,
+            (grapheme, _) => grapheme,
+        };
+        let width = if cell.wide_kind == WideKind::Wide { 2 } else { 1 };
+
+        return Some(RowGrapheme {
+            text,
+            start_column: cell.column,
+            end_column: cell.column.saturating_add(width),
+        });
+    });
+}
+
+/// Visible text of `cells`, without trimming trailing blank cells.
+pub fn row_text(cells: &[CellState]) -> String {
+    return row_graphemes(cells)
+        .map(|grapheme| return grapheme.text)
+        .collect();
+}
+
+/// Project viewport rows as text, replacing empty cells with spaces and
+/// trimming only trailing ASCII spaces from each newline-separated row.
+pub fn viewport_text(state: &SemanticState) -> String {
+    let mut output = String::new();
+    for (index, row) in state.grid.iter().enumerate() {
+        output.push_str(&row_text(&row.cells));
+
+        while output.ends_with(' ') {
+            output.pop();
+        }
+
+        if index + 1 < state.grid.len() {
+            output.push('\n');
+        }
+    }
+
+    return output;
+}
 
 /// Text for screen matching with soft wraps joined and byte offsets mapped to viewport rows.
 pub fn screen_match_text(state: &SemanticState) -> (String, Vec<(usize, u16)>) {
@@ -24,12 +81,8 @@ pub fn screen_match_text(state: &SemanticState) -> (String, Vec<(usize, u16)>) {
         let start = text.len();
         starts.push((start, row.row));
 
-        for cell in row.cells.iter() {
-            if !cell.grapheme.is_empty() {
-                text.push_str(&cell.grapheme);
-            } else if cell.wide_kind == WideKind::Narrow {
-                text.push(' ');
-            }
+        for grapheme in row_graphemes(&row.cells) {
+            text.push_str(grapheme.text);
         }
 
         if !row.soft_wrapped {

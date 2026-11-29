@@ -4,7 +4,11 @@ use super::{input::apply_query_response, model::TerminalGeometry};
 use crate::{Error, Result};
 use std::{cell::RefCell, io::Write, mem::take};
 use termtrace_evidence::event_log::EventLogWriter;
-use termtrace_model::{execution::event::Event, terminal::state::SemanticState, value::ByteString};
+use termtrace_model::{
+    execution::event::Event,
+    terminal::{screen::row_graphemes, state::SemanticState},
+    value::ByteString,
+};
 use termtrace_terminal::{GhosttyVt, RenderHold};
 use uuid::Uuid;
 
@@ -241,34 +245,32 @@ pub(super) fn find_text_regions(state: &SemanticState, needle: &str) -> Vec<Text
     let mut regions = Vec::new();
     for row in &state.grid {
         let mut text = String::new();
-        let mut cells = Vec::with_capacity(row.cells.len());
+        let mut graphemes = Vec::with_capacity(row.cells.len());
 
-        for cell in row.cells.iter() {
+        for grapheme in row_graphemes(&row.cells) {
             let start = text.len();
-
-            if cell.grapheme.is_empty() {
-                text.push(' ');
-            } else {
-                text.push_str(&cell.grapheme);
-            }
-
-            cells.push((start, text.len(), cell.column, cell.style.invisible));
+            text.push_str(grapheme.text);
+            let concealed = row
+                .cells
+                .get(usize::from(grapheme.start_column))
+                .is_some_and(|cell| return cell.style.invisible);
+            graphemes.push((start, text.len(), grapheme, concealed));
         }
 
         for (start, _) in text.match_indices(needle) {
             let end = start.saturating_add(needle.len());
-            let mut matching = cells.iter().filter(|(cell_start, cell_end, _, _)| {
-                return *cell_start < end && *cell_end > start;
+            let mut matching = graphemes.iter().filter(|(text_start, text_end, _, _)| {
+                return *text_start < end && *text_end > start;
             });
             let Some(first) = matching.next() else {
                 continue;
             };
-            let (last, concealed) = matching.fold((first, first.3), |(_, concealed), cell| {
-                return (cell, concealed || cell.3);
+            let (last, concealed) = matching.fold((first, first.3), |(_, concealed), grapheme| {
+                return (grapheme, concealed || grapheme.3);
             });
             regions.push(TextRegion {
-                start_column: first.2,
-                end_column: last.2.saturating_add(1),
+                start_column: first.2.start_column,
+                end_column: last.2.end_column,
                 row: row.row,
                 concealed,
             });
@@ -288,11 +290,12 @@ mod tests {
         artifact::create_private_directory,
         event_log::{EventLog, SessionClock},
     };
+    use termtrace_model::terminal::screen::viewport_text;
     use termtrace_model::{
         execution::event::{EventLogHeader, OperationStatus},
         terminal::replay::StateSelector,
     };
-    use termtrace_terminal::{semantic_state_hash, semantic_viewport_text};
+    use termtrace_terminal::semantic_state_hash;
 
     struct Recording {
         live: LiveTerminal,
@@ -416,7 +419,7 @@ mod tests {
             self.live
                 .ensure_presented()
                 .expect("refresh presented state");
-            return semantic_viewport_text(&self.live.presented);
+            return viewport_text(&self.live.presented);
         }
 
         fn responses(self) -> Vec<Response> {
@@ -697,5 +700,17 @@ mod tests {
             live.presented_state_hash().expect("combined snapshot hash"),
             semantic_state_hash(&live.presented).expect("full combined snapshot hash")
         );
+    }
+
+    #[test]
+    fn text_regions_cover_both_columns_of_wide_characters() {
+        let mut recording = Recording::new(20, 2);
+        recording.output("OK 日本 X".as_bytes());
+        recording.presented_text();
+        let regions = find_text_regions(&recording.live.presented, "日本")
+            .iter()
+            .map(|region| return (region.row, region.start_column, region.end_column))
+            .collect::<Vec<_>>();
+        assert_eq!(regions, vec![(0, 3, 7)]);
     }
 }

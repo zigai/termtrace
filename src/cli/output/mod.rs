@@ -13,7 +13,7 @@ use termtrace_model::{
     terminal::{
         analysis::{LastActionDiagnosticsReport, LastActionReport},
         diff::{RowMove, ScreenChanges},
-        screen::ScreenFrame,
+        screen::{self, ScreenFrame},
         state::RowState,
     },
     value::{pagination::OutputPage, path_bytes::PathValue, ByteString},

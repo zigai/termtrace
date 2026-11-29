@@ -77,14 +77,5 @@ pub(in crate::cli) fn row_range(first: u16, count: u16) -> String {
 }
 
 pub(in crate::cli) fn row_text(row: &RowState) -> String {
-    let mut text = String::new();
-    for cell in row.cells.iter() {
-        if cell.grapheme.is_empty() {
-            text.push(' ');
-        } else {
-            text.push_str(&cell.grapheme);
-        }
-    }
-
-    return text.trim_end().to_owned();
+    return screen::row_text(&row.cells).trim_end().to_owned();
 }

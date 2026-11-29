@@ -270,32 +270,6 @@ fn semantic_state_metadata_hasher(state: &SemanticState) -> blake3::Hasher {
     return hasher;
 }
 
-/// Project viewport rows as text, replacing empty cells with spaces and
-/// trimming only trailing ASCII spaces from each newline-separated row.
-#[must_use]
-pub fn semantic_viewport_text(state: &SemanticState) -> String {
-    let mut output = String::new();
-    for (index, row) in state.grid.iter().enumerate() {
-        for cell in row.cells.iter() {
-            if !cell.grapheme.is_empty() {
-                output.push_str(&cell.grapheme);
-            } else if cell.wide_kind == WideKind::Narrow {
-                output.push(' ');
-            }
-        }
-
-        while output.ends_with(' ') {
-            output.pop();
-        }
-
-        if index + 1 < state.grid.len() {
-            output.push('\n');
-        }
-    }
-
-    return output;
-}
-
 /// Resolve and validate a requested region without allocating projection rows.
 ///
 /// # Errors
@@ -565,7 +539,7 @@ fn project_data(
                         row: row.row,
                         soft_wrapped: row.soft_wrapped,
                         wrap_continuation: row.wrap_continuation,
-                        text: convenience_text(selected_cells(&row.cells, region)),
+                        text: row_text(selected_cells(&row.cells, region)),
                     };
                 })
                 .collect();
@@ -581,7 +555,7 @@ fn project_data(
                         row: row.row,
                         soft_wrapped: row.soft_wrapped,
                         wrap_continuation: row.wrap_continuation,
-                        text: convenience_text(cells),
+                        text: row_text(cells),
                         spans: project_spans(cells),
                     };
                 })
@@ -598,7 +572,7 @@ fn project_data(
                         row: row.row,
                         soft_wrapped: row.soft_wrapped,
                         wrap_continuation: row.wrap_continuation,
-                        text: convenience_text(cells),
+                        text: row_text(cells),
                         cells: cells
                             .iter()
                             .map(|cell| return screen_cell(row.row, cell))
@@ -646,19 +620,6 @@ fn appearance(cell: &CellState) -> ScreenAppearance {
         resolved_background: cell.resolved_background,
         selected: cell.selected,
     };
-}
-
-fn convenience_text(cells: &[CellState]) -> String {
-    let mut text = String::new();
-    for cell in cells {
-        if !cell.grapheme.is_empty() {
-            text.push_str(&cell.grapheme);
-        } else if cell.wide_kind == WideKind::Narrow {
-            text.push(' ');
-        }
-    }
-
-    return text;
 }
 
 fn project_spans(cells: &[CellState]) -> Vec<ScreenSpan> {

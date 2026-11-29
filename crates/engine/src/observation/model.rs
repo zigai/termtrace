@@ -1,6 +1,8 @@
 use crate::{Error, Result};
 use std::path::PathBuf;
-use termtrace_model::{terminal::observation::ObservationFrame, terminal::state::SemanticState};
+use termtrace_model::terminal::{
+    observation::ObservationFrame, screen::viewport_text, state::SemanticState,
+};
 
 pub(super) fn frame_from_state(state: &SemanticState) -> ObservationFrame {
     return ObservationFrame {
@@ -16,7 +18,7 @@ pub(super) fn frame_from_state(state: &SemanticState) -> ObservationFrame {
 
 /// Render a semantic terminal grid as trimmed, newline-separated viewport text.
 pub fn state_text(state: &SemanticState) -> String {
-    return termtrace_terminal::semantic_viewport_text(state);
+    return viewport_text(state);
 }
 
 pub(super) fn frame_hash(frame: &ObservationFrame) -> Result<String> {

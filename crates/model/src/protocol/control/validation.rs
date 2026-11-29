@@ -5,7 +5,7 @@ use super::{
     StateHashComparison,
 };
 use crate::terminal::{
-    screen::{screen_match_text, screen_unwrapped_text, unwrap_match_text, ScreenRegion},
+    screen::{row_text, screen_match_text, screen_unwrapped_text, unwrap_match_text, ScreenRegion},
     state::SemanticState,
 };
 use regex::{Regex, RegexBuilder};
@@ -643,13 +643,7 @@ fn evaluate(
 
 fn screen_row_text(state: &SemanticState, row: u16) -> Option<String> {
     let row = state.grid.get(usize::from(row))?;
-
-    let mut text = String::new();
-    for cell in row.cells.iter() {
-        text.push_str(if cell.grapheme.is_empty() { " " } else { &cell.grapheme });
-    }
-
-    return Some(text.trim_end().to_owned());
+    return Some(row_text(&row.cells).trim_end().to_owned());
 }
 
 fn screen_region_text(state: &SemanticState, region: ScreenRegion) -> Option<String> {
@@ -660,10 +654,10 @@ fn screen_region_text(state: &SemanticState, region: ScreenRegion) -> Option<Str
     let mut text = String::new();
     for row_index in region.top..region.bottom {
         let row = state.grid.get(usize::from(row_index))?;
-        for column in region.left..region.right {
-            let cell = row.cells.get(usize::from(column))?;
-            text.push_str(if cell.grapheme.is_empty() { " " } else { &cell.grapheme });
-        }
+        text.push_str(&row_text(
+            row.cells
+                .get(usize::from(region.left)..usize::from(region.right))?,
+        ));
 
         while text.ends_with(' ') {
             text.pop();

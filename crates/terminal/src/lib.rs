@@ -17,7 +17,7 @@ pub use ghostty_vt::{encode_focus, Format, GhosttyVt, OutputStep, RenderHold};
 pub use output_projection::ControlStripper;
 pub use screen::{
     hash_semantic_row, project_screen_frame, screen_frame_hash, semantic_state_hash,
-    semantic_state_hash_from_row_hashes, semantic_viewport_text, validate_screen_region,
+    semantic_state_hash_from_row_hashes, validate_screen_region,
 };
 pub use vt_framer::{frame_event_records, VtFramer};
 
