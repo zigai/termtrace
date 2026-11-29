@@ -2,6 +2,7 @@
 
 use crate::support::*;
 use std::ffi::OsStr;
+use termtrace_engine::analysis::last_action;
 use termtrace_model::protocol::control::{derive_input_operation_id, InputSequenceAtom};
 use termtrace_sdk::MutationGuard;
 use uuid::Uuid;
@@ -711,6 +712,83 @@ fn paced_unicode_text_splits_only_at_scalar_boundaries() {
     assert!(text_chunks
         .iter()
         .all(|chunk| return str::from_utf8(chunk).is_ok()));
+}
+
+#[test]
+fn paced_text_longer_than_4096_characters_is_one_action() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let session = temporary.path().join("long-paced-session");
+    let child = StdCommand::new(env!("CARGO_BIN_EXE_termtrace"))
+        .args(["record", "--no-input", "--out"])
+        .arg(&session)
+        .args([
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            "import os,tty; tty.setraw(0); os.write(1,b'READY\\r\\n'); d=b''\nwhile len(d)<10: d+=os.read(0,10-len(d))\nos.write(1,b'SEEN\\r\\n')\nwhile len(d)<4100: d+=os.read(0,4100-len(d))\nos.write(1,b'GOT:%d' % d.count(b'a'))",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn long paced fixture");
+
+    wait_for_control(&session);
+    wait_for_output(&session, b"READY", Duration::from_secs(5)).expect("ready output");
+
+    let text = format!("text:{}", "a".repeat(4100));
+    let mut rejected = Command::cargo_bin("termtrace").expect("binary should build");
+    rejected
+        .args(["send", "--json"])
+        .arg(&session)
+        .args(["--pace", "100us", &text, "paste:\u{1}"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("unsafe_paste_content"));
+
+    let mut send = Command::cargo_bin("termtrace").expect("binary should build");
+    let sent = send
+        .args(["send", "--json"])
+        .arg(&session)
+        .args([
+            "--pace",
+            "100us",
+            &text,
+            "--until-screen",
+            "SEEN",
+            "--timeout",
+            "10s",
+        ])
+        .assert()
+        .success();
+
+    let response: serde_json::Value =
+        serde_json::from_slice(&sent.get_output().stdout).expect("sequence response");
+    assert_eq!(
+        response
+            .pointer("/input/bytes")
+            .and_then(serde_json::Value::as_u64),
+        Some(4100)
+    );
+    assert_eq!(response["postcondition"]["matched"], true);
+
+    let output = child
+        .wait_with_output()
+        .expect("long paced fixture completion");
+    assert!(output.status.success(), "fixture failed: {output:?}");
+
+    wait_for_output(&session, b"GOT:4100", Duration::from_secs(5)).expect("typed text");
+
+    let report = last_action::analyze_session(&session, 50).expect("last-action analysis");
+    assert_eq!(
+        report
+            .inspection
+            .action
+            .request_id
+            .map(|id| return id.to_string()),
+        response["request_id"].as_str().map(str::to_owned)
+    );
+    assert_eq!(report.inspection.action.atom_count, 4100);
+    assert_eq!(report.inspection.action.bytes_written, 4100);
 }
 
 #[test]

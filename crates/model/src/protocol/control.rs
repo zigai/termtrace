@@ -42,6 +42,9 @@ pub const CONTROL_PROTOCOL_VERSION: u32 = 22;
 pub const MAX_CONTROL_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 /// Response deadline for commands that do not wait or pace input.
 pub const DEFAULT_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of atoms in one input sequence request, so that one maximal text atom still
+/// fits when it is typed one Unicode scalar per atom.
+pub const MAX_INPUT_SEQUENCE_ATOMS: usize = 65_536;
 /// Upper bound on inter-atom pacing counted toward a response deadline.
 const MAX_INPUT_SEQUENCE_PACING: Duration = Duration::from_secs(60);
 /// Slack the actor adds after a waiting command's own timeout.

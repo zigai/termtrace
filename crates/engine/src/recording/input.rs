@@ -17,7 +17,10 @@ use termtrace_evidence::event_log::EventLogWriter;
 use termtrace_model::{
     execution::event::{Event, InputDescriptor, InputKind, InputSource, OperationStatus},
     protocol::{
-        control::{ActionInputResult, InputSequenceAtom, InputSequenceAtomOutcome},
+        control::{
+            ActionInputResult, InputSequenceAtom, InputSequenceAtomOutcome,
+            MAX_INPUT_SEQUENCE_ATOMS,
+        },
         mutation::MutationEffect,
     },
     terminal::state::{KeyModifiers, ModeState, MouseButton, NamedKey},
@@ -445,15 +448,15 @@ impl InputSequenceExecution {
 }
 
 fn validate_input_sequence(atoms: &[InputSequenceAtom], pace_ns: u64) -> Result<()> {
-    if atoms.is_empty() || atoms.len() > 4096 {
+    if atoms.is_empty() || atoms.len() > MAX_INPUT_SEQUENCE_ATOMS {
         return Err(control_rejected(
             "invalid_input_sequence",
-            "input sequence must contain 1 through 4096 atoms",
+            &format!("input sequence must contain 1 through {MAX_INPUT_SEQUENCE_ATOMS} atoms"),
         ));
     }
 
-    let atom_count = u64::try_from(atoms.len()).unwrap_or(u64::MAX);
-    let total_pace_ns = pace_ns.checked_mul(atom_count).ok_or_else(|| {
+    let gaps = u64::try_from(atoms.len().saturating_sub(1)).unwrap_or(u64::MAX);
+    let total_pace_ns = pace_ns.checked_mul(gaps).ok_or_else(|| {
         return control_rejected(
             "invalid_input_sequence",
             "input sequence pacing duration overflowed",
@@ -738,6 +741,25 @@ mod tests {
         fn flush(&mut self) -> IoResult<()> {
             return Ok(());
         }
+    }
+
+    fn sleeps(count: usize) -> Vec<InputSequenceAtom> {
+        return (0..count)
+            .map(|_| {
+                return InputSequenceAtom::Sleep {
+                    operation_id: Uuid::now_v7(),
+                    duration_ns: 0,
+                };
+            })
+            .collect();
+    }
+
+    #[test]
+    fn pacing_limit_counts_the_gaps_between_atoms() {
+        let pace_ns = 31_000_000_000;
+        assert!(validate_input_sequence(&sleeps(1), pace_ns).is_ok());
+        assert!(validate_input_sequence(&sleeps(2), pace_ns).is_ok());
+        assert!(validate_input_sequence(&sleeps(3), pace_ns).is_err());
     }
 
     #[test]
