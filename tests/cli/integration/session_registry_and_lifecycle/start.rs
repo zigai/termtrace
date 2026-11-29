@@ -340,3 +340,23 @@ fn start_rejects_a_grid_over_the_cell_limit_before_launching_a_recorder() {
         ));
     assert!(!state.join("sessions").exists());
 }
+
+#[test]
+fn bare_detach_names_the_session_after_the_program_and_keeps_its_arguments() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    let started = start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args(["record", "--json", "-d", "--", "sh", "-c", "exit 3"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+
+    let started = compact_json_line(&started);
+
+    assert_eq!(started["alias"], "sh");
+    assert_eq!(started["completion"]["exit_code"], 3);
+}

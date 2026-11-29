@@ -25,14 +25,21 @@ pub(super) fn run_detached_record(
         alias
     } else if let Some(d) = detach.filter(|s| return !s.is_empty()) {
         d
+    } else if recording
+        .command
+        .get(1)
+        .is_some_and(|arg| return arg == "--")
+    {
+        recording.command.remove(0).to_string_lossy().into_owned()
     } else {
-        if recording.command.is_empty() {
-            return Err(miette::miette!(
-                "detached recording requires a session alias and command"
-            ));
-        }
-
-        recording.command.remove(0).to_string_lossy().to_string()
+        recording
+            .command
+            .iter()
+            .find(|arg| return *arg != "--")
+            .map(|arg| return arg.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                return miette::miette!("detached recording requires a session alias and command");
+            })?
     };
 
     if recording
