@@ -15,6 +15,8 @@ use std::{
 use termtrace_evidence::artifact::{secure_file, write_secure};
 use termtrace_model::artifact::visual::{CaptureOptions, NativeFrameSample};
 
+const STABLE_SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
+
 pub(super) fn spawn_video_ffmpeg(
     helper: Option<&Path>,
     options: &CaptureOptions,
@@ -206,7 +208,7 @@ pub(super) fn capture_stable_x11_frame_with_check(
             return Ok(samples);
         }
 
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(STABLE_SAMPLE_INTERVAL);
     }
 
     write_secure(&staging.join("x11-screenshot.log"), &log)?;

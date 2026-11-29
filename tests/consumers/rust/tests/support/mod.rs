@@ -51,6 +51,7 @@ pub fn wait_text(session: &Session, text: &str) {
         .wait_screen(
             ScreenPredicate::Contains {
                 text: text.to_owned(),
+                unwrap: false,
             },
             Duration::ZERO,
             TIMEOUT,

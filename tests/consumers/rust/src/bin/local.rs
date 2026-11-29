@@ -55,6 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ready = live_session.wait_screen(
         ScreenPredicate::Contains {
             text: "READY".to_owned(),
+            unwrap: false,
         },
         Duration::ZERO,
         Duration::from_secs(5),

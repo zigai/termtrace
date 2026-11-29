@@ -295,6 +295,53 @@ fn presentation_map_distinguishes_retimed_and_hold_frames() {
 }
 
 #[test]
+fn source_mapping_uses_the_plan_native_frame_schedule() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let path = temporary.path().join("presentation-map.jsonl");
+    let plan = PresentationPlan {
+        version: PRESENTATION_FORMAT_VERSION,
+        edit_plan_hash: "a".repeat(64),
+        source: PresentationSource::Native {
+            video: PathBuf::from("source.mkv"),
+            video_hash: "b".repeat(64),
+        },
+        fps: 30,
+        clips: vec![NormalizedClip {
+            source_range: SourceRange {
+                start_monotonic_ns: 0,
+                end_monotonic_ns: 4 * 1_000_000_000 / 30,
+            },
+            source_start_frame: 0,
+            source_end_frame: 4,
+            output_start_frame: 0,
+            output_end_frame: 4,
+            retimed_frame_count: 4,
+            hold_frame_count: 0,
+            speed: RationalSpeed::default(),
+            caption: None,
+        }],
+        native_frame_schedule: Some(vec![5, 6, 6, 7]),
+        output_frame_count: 4,
+        ..PresentationPlan::default()
+    };
+    let second = source_for_output_frame(&plan, 2).expect("scheduled output frame");
+
+    assert_eq!(second.source_frame, 6);
+    assert_eq!(output_frames_for_source_frame(&plan, 6), vec![1..3]);
+
+    write_presentation_map(&path, &plan, &[]).expect("write scheduled frame map");
+    let entries = fs_err::read_to_string(path)
+        .expect("read map")
+        .lines()
+        .map(|line| {
+            return serde_json::from_str::<PresentationMapEntry>(line).expect("map entry");
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(entries[2].source_frame, 6);
+}
+
+#[test]
 fn failed_export_removes_its_staging_directory() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let source = temporary.path().join("invalid.mkv");

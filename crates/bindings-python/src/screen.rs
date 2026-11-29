@@ -356,6 +356,7 @@ impl PyScreen {
         &self,
         pattern: &str,
         timeout: Duration,
+        unwrap: bool,
     ) -> PyResult<PyResolvedState> {
         let session = self
             .terminal
@@ -364,6 +365,7 @@ impl PyScreen {
 
         let predicate = ScreenPredicate::Contains {
             text: pattern.to_owned(),
+            unwrap,
         };
         let outcome = session
             .wait_screen(predicate, Duration::ZERO, timeout)
@@ -628,21 +630,25 @@ impl PyScreen {
 
     /// Wait until the presented screen contains the specified text pattern.
     ///
+    /// With `unwrap`, the text also matches across terminal soft wraps and across row breaks an
+    /// application inserted, where a row break and its indentation read as one space.
+    ///
     /// # Errors
     ///
     /// Raises `ValueError` when `timeout_secs` is negative, not finite, or out of range,
     /// `TimeoutError` when the text is not presented in time, and `TermtraceError` or a subclass
     /// when the session cannot be attached or the wait fails.
-    #[pyo3(signature = (pattern, timeout_secs = None))]
+    #[pyo3(signature = (pattern, timeout_secs = None, *, unwrap = false))]
     pub fn wait_for_text(
         &self,
         py: Python<'_>,
         pattern: String,
         timeout_secs: Option<f64>,
+        unwrap: bool,
     ) -> PyResult<PyResolvedState> {
         let timeout = crate::parse_timeout(timeout_secs, defaults::WAIT_TIMEOUT)?;
 
-        return py.detach(|| return self.blocking_wait_for_text(&pattern, timeout));
+        return py.detach(|| return self.blocking_wait_for_text(&pattern, timeout, unwrap));
     }
 
     /// Wait until the presented screen remains unchanged for an idle window.

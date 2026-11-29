@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ready_file: handshake.join("ready"),
         start_delay: Duration::ZERO,
         final_hold: Duration::ZERO,
+        done_file: None,
         start_monotonic_ns: None,
         end_monotonic_ns: None,
         endpoint_event_seq: None,

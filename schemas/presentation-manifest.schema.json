@@ -983,6 +983,18 @@
           },
           "type": "array"
         },
+        "native_frame_schedule": {
+          "description": "Settled raw native source frame shown by each output frame.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "output_frame_count": {
           "description": "Total output frames after retiming and holds.",
           "format": "uint64",

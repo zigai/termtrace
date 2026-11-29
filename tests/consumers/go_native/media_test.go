@@ -783,7 +783,9 @@ func TestSemanticPreviewAndEveryFormatRender(t *testing.T) {
 		{"webm", "vp9"},
 	} {
 		out := filepath.Join(output, "edited."+format.extension)
-		render, err := client.VideoRender(ctx, session, edit, out, semanticOptions(fixture))
+		options := semanticOptions(fixture)
+		options.Sidecar = true
+		render, err := client.VideoRender(ctx, session, edit, out, options)
 		fatal(t, err)
 
 		if string(render.Output) != out {
@@ -794,7 +796,11 @@ func TestSemanticPreviewAndEveryFormatRender(t *testing.T) {
 			t.Errorf("%s: codec = %s", format.extension, codec)
 		}
 
-		manifest := readJSON(t, filepath.Join(string(render.Sidecar), "manifest.json"))
+		if render.Sidecar == nil {
+			t.Fatalf("%s: no sidecar", format.extension)
+		}
+
+		manifest := readJSON(t, filepath.Join(string(*render.Sidecar), "manifest.json"))
 
 		if format.extension == "mp4" {
 			if render.Artifact != nil || manifest["source_truth_layer"] != "semantic_rendering" {
@@ -829,6 +835,32 @@ func TestSemanticPreviewAndEveryFormatRender(t *testing.T) {
 
 	if string(after) != string(before) {
 		t.Error("the existing file changed")
+	}
+
+	plain := filepath.Join(output, "plain.gif")
+	render, err := client.VideoRender(ctx, session, edit, plain, semanticOptions(fixture))
+	fatal(t, err)
+
+	if render.Sidecar != nil || render.Artifact != nil {
+		t.Errorf("default render kept sidecar %v, artifact %+v", render.Sidecar, render.Artifact)
+	}
+
+	if _, err := os.Stat(plain + ".termtrace"); !os.IsNotExist(err) {
+		t.Errorf("default render sidecar stat = %v", err)
+	}
+
+	fatal(t, os.WriteFile(plain, []byte("stale"), 0o600))
+
+	overwrite := semanticOptions(fixture)
+	overwrite.Overwrite = true
+	_, err = client.VideoRender(ctx, session, edit, plain, overwrite)
+	fatal(t, err)
+
+	if replaced, err := os.ReadFile(
+		plain,
+	); err != nil ||
+		!strings.HasPrefix(string(replaced), "GIF89a") {
+		t.Errorf("overwritten gif = %.6q, %v", replaced, err)
 	}
 }
 
@@ -1124,6 +1156,7 @@ func TestTheNativeRendererReplaysTheSessionIntoANativeVideo(t *testing.T) {
 	render, err := replay.client.VideoRender(ctx, replay.session, edit, out, termtrace.VideoOptions{
 		Renderer: termtrace.VideoRendererNative,
 		FPS:      new(24),
+		Sidecar:  true,
 	})
 	fatal(t, err)
 

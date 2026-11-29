@@ -40,6 +40,7 @@ pub(in crate::cli) fn millis_or(value: Option<u64>, default: Duration) -> Durati
 ))]
 // Require the group so another predicate's conflict cannot waive the idle requirement.
 #[command(group(ArgGroup::new("idle_selection").args(["idle"])))]
+#[command(group(ArgGroup::new("text_selection").args(["screen", "screen_absent"])))]
 #[command(override_usage = "termtrace wait [OPTIONS] <SESSION>")]
 #[expect(
     clippy::struct_excessive_bools,
@@ -68,6 +69,10 @@ pub(in crate::cli) struct WaitArgs {
     /// Exact UTF-8 text required to be absent from the presented viewport.
     #[arg(long)]
     pub(in crate::cli) screen_absent: Option<String>,
+    /// Match `--screen` or `--screen-absent` text across soft wraps and application row breaks,
+    /// where a row break and its indentation read as one space.
+    #[arg(long, requires = "text_selection")]
+    pub(in crate::cli) unwrap: bool,
     /// Bounded linear-time regular expression required in the viewport.
     #[arg(long, value_parser = parse_bounded_screen_regex)]
     pub(in crate::cli) screen_regex: Option<String>,

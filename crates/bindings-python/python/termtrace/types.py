@@ -562,6 +562,102 @@ class CommandMark(TypedDict):
 CommandOutcome: TypeAlias = "ControlOutcome | PointerOutcome"
 
 
+CompareCrop: TypeAlias = "Literal['none', 'changed']"
+
+
+CompareLayout: TypeAlias = "Literal['side', 'stack', 'auto']"
+
+
+class CompareOutcome(TypedDict):
+    "Result of comparing two native captures."
+
+    byte_count: int
+    crop: CompareCrop
+    input_kind: str
+    layout: CompareLayout
+    output: ExactPath
+    renderer: str
+    settings: CompareSettings
+
+
+class CompareSettings(TypedDict):
+    "Everything that controls one before/after comparison."
+
+    after_title: str
+    before_title: str
+    collapse_blank: int | None
+    context: int
+    crop: CompareCrop
+    frame: FrameSettings
+    gap_points: float
+    layout: CompareLayout
+    match_height: bool
+    max_width: int
+    trim_columns: bool
+
+
+class CompareSettingsInput(TypedDict):
+    "Everything that controls one before/after comparison."
+
+    after_title: NotRequired[str]
+    before_title: NotRequired[str]
+    collapse_blank: NotRequired[int | None]
+    context: NotRequired[int]
+    crop: NotRequired[CompareCrop]
+    frame: NotRequired[FrameSettingsInput]
+    gap_points: NotRequired[float]
+    layout: NotRequired[CompareLayout]
+    match_height: NotRequired[bool]
+    max_width: NotRequired[int]
+    trim_columns: NotRequired[bool]
+
+
+class CompareVideoMarkers(TypedDict):
+    "Session markers selecting each video pane's time range."
+
+    a_from: str | None
+    a_to: str | None
+    b_from: str | None
+    b_to: str | None
+    fps: int | None
+    gif_loop: GifLoop | None
+    hold_end_ms: int | None
+    hold_start_ms: int | None
+    preview_frames_dir: ExactPath | None
+
+
+class CompareVideoMarkersInput(TypedDict):
+    "Session markers selecting each video pane's time range."
+
+    a_from: NotRequired[str | None]
+    a_to: NotRequired[str | None]
+    b_from: NotRequired[str | None]
+    b_to: NotRequired[str | None]
+    fps: NotRequired[int | None]
+    gif_loop: NotRequired[GifLoop | None]
+    hold_end_ms: NotRequired[int | None]
+    hold_start_ms: NotRequired[int | None]
+    preview_frames_dir: NotRequired[ExactPath | None]
+
+
+class CompareVideoOutcome(TypedDict):
+    "Result of comparing two native captures as one video."
+
+    a_from: str | None
+    a_to: str | None
+    after_frames: int
+    b_from: str | None
+    b_to: str | None
+    before_frames: int
+    fps: int
+    frames: int
+    height: int
+    input_kind: str
+    output: ExactPath
+    renderer: str
+    width: int
+
+
 ConditionSpec: TypeAlias = "ConditionSpecNone | ConditionSpecIdle | ConditionSpecScreen"
 
 
@@ -1270,7 +1366,270 @@ class FinalizationReport(TypedDict):
 FindingConfidence: TypeAlias = "Literal['high', 'medium']"
 
 
+class FrameAspect(TypedDict):
+    "Canvas aspect ratio in whole units."
+
+    height: int
+    width: int
+
+
+FrameBackground: TypeAlias = (
+    "FrameBackgroundTransparent | FrameBackgroundColor | FrameBackgroundGradient"
+)
+
+
+class FrameBackgroundColor(TypedDict):
+    "Solid `#RRGGBB` or `#RRGGBBAA` color."
+
+    kind: Literal["color"]
+    value: str
+
+
+class FrameBackgroundGradient(TypedDict):
+    "Vertical gradient."
+
+    kind: Literal["gradient"]
+    value: FrameGradient
+
+
+class FrameBackgroundTransparent(TypedDict):
+    "Leave the canvas transparent."
+
+    kind: Literal["transparent"]
+
+
+FrameCanvas: TypeAlias = "FrameCanvasAuto | FrameCanvasAspect | FrameCanvasWidth"
+
+
+class FrameCanvasAspect(TypedDict):
+    "Window plus padding, expanded to this aspect ratio."
+
+    kind: Literal["aspect"]
+    value: FrameAspect
+
+
+class FrameCanvasAuto(TypedDict):
+    "Window plus padding on every side."
+
+    kind: Literal["auto"]
+
+
+class FrameCanvasWidth(TypedDict):
+    "Fixed canvas width in pixels."
+
+    kind: Literal["width"]
+    value: int
+
+
+class FrameCrop(TypedDict):
+    "Recording grid cropped before framing."
+
+    balance: bool
+    collapse_blank: int | None
+    rows: FrameRowRange | None
+    trim: bool
+
+
+class FrameCropInput(TypedDict):
+    "Recording grid cropped before framing."
+
+    balance: NotRequired[bool]
+    collapse_blank: NotRequired[int | None]
+    rows: NotRequired[FrameRowRange | None]
+    trim: NotRequired[bool]
+
+
 FrameDetail: TypeAlias = "Literal['none', 'text', 'spans', 'cells']"
+
+
+class FrameEdge(TypedDict):
+    "Thin highlight drawn inside the window edge."
+
+    color: str | None
+    width_px: float | None
+
+
+class FrameEdgeInput(TypedDict):
+    "Thin highlight drawn inside the window edge."
+
+    color: NotRequired[str | None]
+    width_px: NotRequired[float | None]
+
+
+class FrameGradient(TypedDict):
+    "Vertical two-color background gradient."
+
+    bottom: str
+    top: str
+
+
+class FrameOutcome(TypedDict):
+    "Result of framing one native capture PNG."
+
+    at: str | None
+    byte_count: int
+    input_kind: str
+    output: ExactPath
+    renderer: str
+    settings: FrameSettings
+
+
+FramePosition: TypeAlias = (
+    "Literal['center', 'top-left', 'top-right', 'bottom-left', 'bottom-right']"
+)
+
+
+FramePreset: TypeAlias = "Literal['macos', 'macos-rings', 'none']"
+
+
+class FrameRowRange(TypedDict):
+    "Half-open inclusive-start, exclusive-end row range."
+
+    end: int
+    start: int
+
+
+class FrameSettings(TypedDict):
+    "Everything that controls one framed capture."
+
+    background: FrameBackground | None
+    canvas: FrameCanvas | None
+    crop: FrameCrop | None
+    dpi: int | None
+    edge: FrameEdge | None
+    padding_points: float | None
+    position: FramePosition | None
+    preset: FramePreset
+    radius_points: float | None
+    shadow: FrameShadow | None
+    title: str | None
+    title_font: FrameTitleFont | None
+    titlebar_color: str | None
+    window: FrameWindow | None
+
+
+class FrameSettingsInput(TypedDict):
+    "Everything that controls one framed capture."
+
+    background: NotRequired[FrameBackground | None]
+    canvas: NotRequired[FrameCanvas | None]
+    crop: NotRequired[FrameCropInput | None]
+    dpi: NotRequired[int | None]
+    edge: NotRequired[FrameEdgeInput | None]
+    padding_points: NotRequired[float | None]
+    position: NotRequired[FramePosition | None]
+    preset: NotRequired[FramePreset]
+    radius_points: NotRequired[float | None]
+    shadow: NotRequired[FrameShadow | None]
+    title: NotRequired[str | None]
+    title_font: NotRequired[FrameTitleFontInput | None]
+    titlebar_color: NotRequired[str | None]
+    window: NotRequired[FrameWindow | None]
+
+
+FrameShadow: TypeAlias = (
+    "FrameShadowNone | FrameShadowSoft | FrameShadowStrong | FrameShadowCustom"
+)
+
+
+class FrameShadowCustom(TypedDict):
+    "One explicit layer."
+
+    kind: Literal["custom"]
+    value: FrameShadowLayer
+
+
+class FrameShadowLayer(TypedDict):
+    "One custom shadow layer."
+
+    blur_points: float
+    offset_y_points: float
+    opacity: float
+
+
+class FrameShadowNone(TypedDict):
+    "No shadow."
+
+    kind: Literal["none"]
+
+
+class FrameShadowSoft(TypedDict):
+    "Wide, soft shadow with a tight second layer."
+
+    kind: Literal["soft"]
+
+
+class FrameShadowStrong(TypedDict):
+    "Wider and darker shadow with a tight second layer."
+
+    kind: Literal["strong"]
+
+
+class FrameTitleFont(TypedDict):
+    "Title text font."
+
+    color: str | None
+    family: str | None
+    size_points: float | None
+    weight: int | None
+
+
+class FrameTitleFontInput(TypedDict):
+    "Title text font."
+
+    color: NotRequired[str | None]
+    family: NotRequired[str | None]
+    size_points: NotRequired[float | None]
+    weight: NotRequired[int | None]
+
+
+FrameVideoOptions = TypedDict(
+    "FrameVideoOptions",
+    {
+        "fps": "int | None",
+        "from": "str | None",
+        "gif_loop": "GifLoop | None",
+        "hold_end_ms": "int | None",
+        "hold_start_ms": "int | None",
+        "preview_frames_dir": "ExactPath | None",
+        "to": "str | None",
+        "trim_idle": "bool",
+    },
+)
+
+
+FrameVideoOptionsInput = TypedDict(
+    "FrameVideoOptionsInput",
+    {
+        "fps": "NotRequired[int | None]",
+        "from": "NotRequired[str | None]",
+        "gif_loop": "NotRequired[GifLoop | None]",
+        "hold_end_ms": "NotRequired[int | None]",
+        "hold_start_ms": "NotRequired[int | None]",
+        "preview_frames_dir": "NotRequired[ExactPath | None]",
+        "to": "NotRequired[str | None]",
+        "trim_idle": "NotRequired[bool]",
+    },
+)
+
+
+FrameVideoOutcome = TypedDict(
+    "FrameVideoOutcome",
+    {
+        "fps": "int",
+        "frames": "int",
+        "from": "str | None",
+        "height": "int",
+        "input_kind": "str",
+        "output": "ExactPath",
+        "renderer": "str",
+        "to": "str | None",
+        "width": "int",
+    },
+)
+
+
+FrameWindow: TypeAlias = "Literal['macos', 'macos-rings', 'none']"
 
 
 class GarbageCollectionCandidate(TypedDict):
@@ -1736,6 +2095,9 @@ class NativeCorrelation(TypedDict):
 NativeEvidenceLevel: TypeAlias = "Literal['presentation_eligible', 'scheduled_for_frame', 'post_endpoint_stable_capture', 'frame_observed']"
 
 
+NativeProfileBase: TypeAlias = "Literal['default', 'user']"
+
+
 class NativeProfileReport(TypedDict):
     "Native facts observed while resolving a native profile."
 
@@ -1753,7 +2115,9 @@ class NativeVisualProfile(TypedDict):
     "Native Ghostty settings. Absent fields keep the base configuration's value."
 
     background: NotRequired[str | None]
+    base: NotRequired[NativeProfileBase]
     config: NotRequired[str | None]
+    config_lines: NotRequired[list[str]]
     dpi: NotRequired[int | None]
     font_family: NotRequired[str | None]
     font_size_points: NotRequired[str | None]
@@ -2300,6 +2664,7 @@ class PresentationPlan(TypedDict):
     fps: int
     layout: PresentationLayout
     markers: list[MarkerRecord]
+    native_frame_schedule: NotRequired[list[int] | None]
     output_frame_count: int
     output_height: int
     output_width: int
@@ -3076,6 +3441,7 @@ class ScreenPredicateAbsent(TypedDict):
 
     predicate: Literal["absent"]
     text: str
+    unwrap: NotRequired[bool]
 
 
 class ScreenPredicateAll(TypedDict):
@@ -3097,6 +3463,7 @@ class ScreenPredicateContains(TypedDict):
 
     predicate: Literal["contains"]
     text: str
+    unwrap: NotRequired[bool]
 
 
 class ScreenPredicateCursor(TypedDict):
@@ -3124,6 +3491,7 @@ class ScreenPredicateInputAbsent(TypedDict):
 
     predicate: Literal["absent"]
     text: str
+    unwrap: NotRequired[bool]
 
 
 class ScreenPredicateInputAll(TypedDict):
@@ -3145,6 +3513,7 @@ class ScreenPredicateInputContains(TypedDict):
 
     predicate: Literal["contains"]
     text: str
+    unwrap: NotRequired[bool]
 
 
 class ScreenPredicateInputCursor(TypedDict):
@@ -4686,11 +5055,13 @@ class VideoOptions(TypedDict):
     "SDK options for a video of an explicit edit."
 
     fps: int | None
+    frame: FrameSettings | None
     gif_loop: GifLoop | None
     overwrite: bool
     preview: PreviewOptions | None
     renderer: VideoRenderer
     semantic_raster_profile: SemanticRasterProfile | None
+    sidecar: bool
 
 
 class VideoPreview(TypedDict):
@@ -4703,12 +5074,12 @@ class VideoPreview(TypedDict):
 
 
 class VideoRender(TypedDict):
-    "A published video, its plan, and its manifested sidecar."
+    "A published video, its plan, and its manifested sidecar when one was kept."
 
     artifact: MediaArtifactResult | None
     output: ExactPath
     plan: PresentationPlan
-    sidecar: ExactPath
+    sidecar: ExactPath | None
 
 
 class VideoRenderConfig(TypedDict):

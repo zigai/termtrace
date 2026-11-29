@@ -11,6 +11,7 @@ pub use derivative::{
 mod mapping;
 mod pipeline;
 mod planning;
+mod settled;
 #[cfg(test)]
 mod tests;
 mod validation;

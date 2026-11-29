@@ -320,6 +320,7 @@ fn parse_action_atom(atom: &str) -> Result<AtomAction> {
     if let Some(text) = atom.strip_prefix("wait:") {
         return Ok(AtomAction::Wait(ScreenPredicate::Contains {
             text: text.to_owned(),
+            unwrap: false,
         }));
     }
     return Ok(AtomAction::Input);
@@ -706,7 +707,12 @@ fn write_trailing_postcondition(
             let predicate = arguments
                 .until_screen
                 .as_ref()
-                .map(|text| return ScreenPredicate::Contains { text: text.clone() })
+                .map(|text| {
+                    return ScreenPredicate::Contains {
+                        text: text.clone(),
+                        unwrap: false,
+                    };
+                })
                 .or_else(|| {
                     return arguments.until_screen_regex.as_ref().map(|pattern| {
                         return ScreenPredicate::MatchesRegex {
@@ -910,7 +916,10 @@ pub(super) fn condition(arguments: &SendArgs) -> ActionCondition {
 
     if let Some(text) = &arguments.until_screen {
         return ActionCondition::Screen {
-            predicate: ScreenPredicate::Contains { text: text.clone() },
+            predicate: ScreenPredicate::Contains {
+                text: text.clone(),
+                unwrap: false,
+            },
             timeout,
             settle: arguments.settle.unwrap_or_default(),
         };
@@ -918,7 +927,10 @@ pub(super) fn condition(arguments: &SendArgs) -> ActionCondition {
 
     if let Some(text) = &arguments.until_screen_absent {
         return ActionCondition::Screen {
-            predicate: ScreenPredicate::Absent { text: text.clone() },
+            predicate: ScreenPredicate::Absent {
+                text: text.clone(),
+                unwrap: false,
+            },
             timeout,
             settle: arguments.settle.unwrap_or_default(),
         };

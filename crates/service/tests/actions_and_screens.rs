@@ -31,6 +31,7 @@ fn act_request_builds_a_composite_sequence() {
         .until_screen(
             ScreenPredicate::Contains {
                 text: "hello".to_owned(),
+                unwrap: false,
             },
             Duration::from_secs(5),
         )
@@ -53,7 +54,8 @@ fn act_request_builds_a_composite_sequence() {
         request.postcondition,
         ActionCondition::Screen {
             predicate: ScreenPredicate::Contains {
-                text: "hello".to_owned()
+                text: "hello".to_owned(),
+                unwrap: false,
             },
             timeout: Duration::from_secs(5),
             settle: Duration::ZERO,

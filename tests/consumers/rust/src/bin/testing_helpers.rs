@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let action = session.act(ActRequest::new().text("rust\n").until_screen(
             termtrace_sdk::screen::ScreenPredicate::Contains {
                 text: "INPUT:<rust>".to_owned(),
+                unwrap: false,
             },
             Duration::from_secs(5),
         ))?;

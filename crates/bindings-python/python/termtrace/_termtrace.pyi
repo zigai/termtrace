@@ -185,10 +185,16 @@ class ActionBuilder:
         (`invalid_operation`) once sealed.
         """
     def until_screen(
-        self, pattern: builtins.str, timeout_secs: builtins.float | None = None
+        self,
+        pattern: builtins.str,
+        timeout_secs: builtins.float | None = None,
+        *,
+        unwrap: builtins.bool = False,
     ) -> ActionBuilder:
         r"""
         Wait until the screen contains the specified pattern after applying input.
+
+        With `unwrap`, the pattern also matches text wrapped across rows.
 
         # Errors
 
@@ -1766,10 +1772,17 @@ class Screen:
         cannot be captured.
         """
     def wait_for_text(
-        self, pattern: builtins.str, timeout_secs: builtins.float | None = None
+        self,
+        pattern: builtins.str,
+        timeout_secs: builtins.float | None = None,
+        *,
+        unwrap: builtins.bool = False,
     ) -> ResolvedState:
         r"""
         Wait until the presented screen contains the specified text pattern.
+
+        With `unwrap`, the text also matches across terminal soft wraps and across row breaks an
+        application inserted, where a row break and its indentation read as one space.
 
         # Errors
 
@@ -2449,16 +2462,93 @@ class Termtrace:
         fps: builtins.int | None = None,
         semantic_raster_profile: types.SemanticRasterProfile | None = None,
         gif_loop: types.GifLoop | None = None,
+        frame: types.FrameSettingsInput | None = None,
+        sidecar: builtins.bool = False,
         overwrite: builtins.bool = False,
     ) -> types.VideoRender:
         r"""
         Render `edit` to `out`, whose lowercase `.mp4`, `.gif`, or `.webm` extension selects
-        the format, keeping a manifested `.termtrace` sidecar beside it. An existing output
-        fails unless `overwrite` is set for an MP4; GIF and `WebM` are never replaced.
+        the format. `frame` adds window chrome, `sidecar` keeps the manifested render
+        directory as `<out>.termtrace`, and `overwrite` replaces an existing output and sidecar.
 
         # Errors
 
         Raises like `video_plan`, and when the output exists or rendering fails.
+        """
+    def frame(
+        self,
+        input: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.FrameSettingsInput,
+        *,
+        at: builtins.str | None = None,
+    ) -> types.FrameOutcome:
+        r"""
+        Frame one native capture PNG, or one state of a completed session, into `output`.
+        `settings` are the frame settings, with the `macos` preset applied first. `at` selects a
+        session marker or `end` and requires a session input.
+
+        # Errors
+
+        Raises `TermtraceError` when the input cannot be read or captured, the session is
+        incomplete, the settings are invalid, the title font family is missing, rendering fails,
+        or the output cannot be written.
+        """
+    def compare(
+        self,
+        a: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        b: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.CompareSettingsInput,
+        *,
+        a_at: builtins.str | None = None,
+        b_at: builtins.str | None = None,
+    ) -> types.CompareOutcome:
+        r"""
+        Compare two native captures, each a PNG path or a completed session path, into `output`.
+        `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
+        frame settings. `a_at` and `b_at` select session markers or `end` and require sessions.
+
+        # Errors
+
+        Raises `TermtraceError` when the inputs mix PNGs and sessions, a state selector is used
+        with a PNG, `crop: changed` has no session grids, a session is incomplete, a capture
+        fails, the settings are invalid, rendering fails, or the output cannot be written.
+        """
+    def compare_video(
+        self,
+        a: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        b: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.CompareSettingsInput,
+        markers: types.CompareVideoMarkersInput | None = None,
+    ) -> types.CompareVideoOutcome:
+        r"""
+        Compare two completed sessions as one framed, side-by-side `.mp4`, `.gif`, or `.webm`
+        video. `markers` bound each pane and set the frame rate, holds, GIF loop, and
+        `preview_frames_dir`; the shorter pane holds its final frame.
+
+        # Errors
+
+        Raises `TermtraceError` for PNG inputs, a crop or column trim, an unsupported extension or frame rate,
+        unequal session DPIs, incomplete sessions, or failed capture, encoding, or publication.
+        """
+    def frame_video(
+        self,
+        session: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.FrameSettingsInput,
+        options: types.FrameVideoOptionsInput | None = None,
+    ) -> types.FrameVideoOutcome:
+        r"""
+        Frame one completed session as an `.mp4`, `.gif`, or `.webm` video. `settings` are the
+        frame settings without a crop; `options` set the markers, frame rate, holds, idle trim,
+        GIF loop, and `preview_frames_dir`. An existing `output` is replaced.
+
+        # Errors
+
+        Raises `TermtraceError` for a PNG input, a frame crop, an unsupported extension or frame rate, an
+        incomplete session, or failed capture, encoding, or publication.
         """
     def launch(
         self,

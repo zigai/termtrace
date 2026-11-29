@@ -7,22 +7,26 @@ use crate::{
     Error, Result,
 };
 use std::{
+    collections::{HashMap, HashSet},
     env::temp_dir,
     ffi::OsStr,
     fs::File,
     io::Read as _,
-    os::unix::ffi::OsStrExt as _,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     result::Result as StdResult,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard, OnceLock, PoisonError,
+    },
     time::{Duration, Instant},
 };
 use termtrace_evidence::artifact::{create_private_directory, write_secure};
 use termtrace_model::{
     execution::event::TerminalColors,
     execution::session::{GhosttyVisualOverrides, GhosttyVisualProvenance},
-    execution::visual_profile::{VisualProfile, VisualProfileFailure},
+    execution::visual_profile::{NativeProfileBase, VisualProfile, VisualProfileFailure},
     value::ByteString,
 };
 use termtrace_process::{find_executable, poll_until, SupervisedChild};
@@ -34,12 +38,77 @@ const GHOSTTY_QUERY_POLL: Duration = Duration::from_millis(10);
 const MAX_QUERY_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPORTED_DIAGNOSTICS: usize = 8;
 
+// Ghostty's answers for a given executable and isolated config are pure, so a process that
+// captures many scenes reuses them instead of respawning Ghostty for each one.
+static EXECUTABLE_REPORTS: OnceLock<Mutex<HashMap<ExecutableIdentity, ExecutableReport>>> =
+    OnceLock::new();
+
+static ISOLATED_CONFIGS: OnceLock<Mutex<HashMap<IsolatedConfig, Vec<u8>>>> = OnceLock::new();
+static VERIFIED_FONTS: OnceLock<Mutex<HashSet<VerifiedFonts>>> = OnceLock::new();
+
 const FONT_FAMILY_KEYS: [&str; 4] = [
     "font-family",
     "font-family-bold",
     "font-family-italic",
     "font-family-bold-italic",
 ];
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ExecutableIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ExecutableIdentity {
+    fn of(path: &Path) -> Result<Self> {
+        let metadata = fs_err::metadata(path).map_err(|source| {
+            return visual_error(
+                VisualProfileFailure::NativeProfileUnavailable,
+                format!("inspect Ghostty executable: {source}"),
+            );
+        })?;
+
+        return Ok(Self {
+            path: path.to_path_buf(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ExecutableReport {
+    blake3: String,
+    version: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct IsolatedConfig {
+    executable: ExecutableIdentity,
+    config: blake3::Hash,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct VerifiedFonts {
+    executable: ExecutableIdentity,
+    replay_config: blake3::Hash,
+    effective_config: blake3::Hash,
+}
+
+fn cache<T: Default>(cell: &'static OnceLock<Mutex<T>>) -> MutexGuard<'static, T> {
+    // Every cached value is inserted whole, so a panic elsewhere cannot leave one half-written.
+    return cell
+        .get_or_init(|| return Mutex::new(T::default()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+}
 
 /// A native visual profile resolved by the installed Ghostty and checked for exact fonts.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,11 +128,12 @@ pub struct NativeProfileResolution {
 /// Validate a visual profile and resolve its native section, when one is selected.
 ///
 /// A semantic-only profile is validated without running any native program. A native profile
-/// starts from the supplied config or an isolated Ghostty-default base that never reads the
-/// user's config, applies its focused fields last, and must pass `ghostty +validate-config`
-/// for both the source and the resolved bytes. Every font family named by the effective
-/// configuration must be installed under its exact name; no substitute is accepted. Setting
-/// `cancelled` stops the running Ghostty query and starts no further one.
+/// starts from an isolated Ghostty-default base, the user's effective config, or a supplied
+/// config that replaces either base; its config lines are applied next, its focused fields last,
+/// and it must pass `ghostty +validate-config` for both the source and the resolved bytes. Every
+/// font family named by the effective configuration must be installed under its exact name; no
+/// substitute is accepted. Setting `cancelled` stops the running Ghostty query and starts no
+/// further one.
 ///
 /// # Errors
 ///
@@ -86,40 +156,46 @@ pub fn resolve_visual_profile(
     };
 
     let executable = ghostty_executable()?;
-    let executable_bytes = fs_err::read(&executable).map_err(|source| {
-        return visual_error(
-            VisualProfileFailure::NativeProfileUnavailable,
-            format!("read Ghostty executable: {source}"),
-        );
-    })?;
+    let ExecutableReport {
+        blake3: ghostty_executable_blake3,
+        version: ghostty_version,
+    } = executable_report(&executable, cancelled)?;
 
-    let ghostty_executable_blake3 = blake3::hash(&executable_bytes).to_hex().to_string();
-    let version = native_query(
-        Command::new(&executable).arg("+version"),
-        "query Ghostty version",
-        cancelled,
-    )?;
+    let (mut base, source_config) = match (native.base, &native.config) {
+        (NativeProfileBase::User, Some(_)) => {
+            return Err(visual_error(
+                VisualProfileFailure::InvalidVisualProfile,
+                "native config replaces the base and cannot be combined with base \"user\"",
+            ));
+        }
+        (_, Some(config)) => {
+            let path = Path::new(config);
+            validate_config_file(&executable, path, cancelled)?;
 
-    let ghostty_version = String::from_utf8_lossy(&version)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+            let wrapper = format!("config-file = \"{}\"\n", escape_config_string(config));
 
-    let (base, source_config) = if let Some(config) = &native.config {
-        let path = Path::new(config);
-        validate_config_file(&executable, path, cancelled)?;
-
-        let wrapper = format!("config-file = \"{}\"\n", escape_config_string(config));
-
-        (
-            query_isolated_config(wrapper.as_bytes(), cancelled).map_err(native_failure)?,
-            Some(ByteString::from(path.as_os_str().as_bytes())),
-        )
-    } else {
-        (Vec::new(), None)
+            (
+                query_isolated_config(wrapper.as_bytes(), cancelled).map_err(native_failure)?,
+                Some(ByteString::from(path.as_os_str().as_bytes())),
+            )
+        }
+        (NativeProfileBase::User, None) => (
+            query_default_config(cancelled).map_err(native_failure)?,
+            None,
+        ),
+        (NativeProfileBase::Default, None) => (Vec::new(), None),
     };
+
+    if !native.config_lines.is_empty() {
+        append_config_lines(&mut base, &native.config_lines);
+        with_isolated_config(&base, |root| {
+            return validate_config_file(
+                &executable,
+                &root.join("ghostty").join("config.ghostty"),
+                cancelled,
+            );
+        })?;
+    }
 
     let resolved = resolve(&base, source_config, native.overrides(), |config| {
         return query_isolated_config(config, cancelled);
@@ -152,20 +228,34 @@ pub fn resolve_visual_profile(
 }
 
 /// Require every font family named by a recorded effective configuration to be installed under
-/// its exact name, so native output never renders a profile with substituted fonts.
+/// its exact name, so native output never renders a profile with substituted fonts. A success is
+/// reused for the rest of the process while the Ghostty executable and both configurations stay
+/// unchanged.
 ///
 /// # Errors
 ///
 /// Returns [`Error::VisualProfile`] with `font_unavailable` for a missing family, or
 /// `native_profile_unavailable` when Ghostty cannot be found or queried.
 pub fn verify_profile_fonts(replay_config: &[u8], effective_config: &[u8]) -> Result<()> {
+    let executable = ghostty_executable()?;
+    let verified = VerifiedFonts {
+        executable: ExecutableIdentity::of(&executable)?,
+        replay_config: blake3::hash(replay_config),
+        effective_config: blake3::hash(effective_config),
+    };
+
+    if cache(&VERIFIED_FONTS).contains(&verified) {
+        return Ok(());
+    }
+
     require_font_families(
-        &ghostty_executable()?,
+        &executable,
         replay_config,
         &requested_font_families(effective_config),
         &NOT_CANCELLED,
     )?;
 
+    cache(&VERIFIED_FONTS).insert(verified);
     return Ok(());
 }
 
@@ -201,7 +291,7 @@ pub fn resolve_ghostty_profile(
             Some(ByteString::from(canonical.as_os_str().as_bytes())),
         )
     } else {
-        (query_default_config()?, None)
+        (query_default_config(&NOT_CANCELLED)?, None)
     };
 
     return resolve(&base, source_config, overrides, |config| {
@@ -220,7 +310,21 @@ pub fn restore_ghostty_profile(
     provenance: GhosttyVisualProvenance,
 ) -> Result<ResolvedGhosttyProfile> {
     return restore(replay_config, provenance, |config| {
-        return query_isolated_config(config, &NOT_CANCELLED);
+        let Some(executable) = find_executable("ghostty") else {
+            return query_isolated_config(config, &NOT_CANCELLED);
+        };
+        let key = IsolatedConfig {
+            executable: ExecutableIdentity::of(&executable)?,
+            config: blake3::hash(config),
+        };
+
+        if let Some(effective) = cache(&ISOLATED_CONFIGS).get(&key) {
+            return Ok(effective.clone());
+        }
+
+        let effective = query_isolated_config(config, &NOT_CANCELLED)?;
+        cache(&ISOLATED_CONFIGS).insert(key, effective.clone());
+        return Ok(effective);
     });
 }
 
@@ -249,6 +353,17 @@ pub fn resolved_terminal_colors() -> Result<TerminalColors> {
     return terminal_colors_from_config(&output.stdout);
 }
 
+fn append_config_lines(config: &mut Vec<u8>, lines: &[String]) {
+    if !config.is_empty() && !config.ends_with(b"\n") {
+        config.push(b'\n');
+    }
+
+    for line in lines {
+        config.extend_from_slice(line.as_bytes());
+        config.push(b'\n');
+    }
+}
+
 fn materialize(root: &Path, config: &[u8]) -> Result<PathBuf> {
     create_private_directory(root)?;
     let ghostty = root.join("ghostty");
@@ -258,8 +373,8 @@ fn materialize(root: &Path, config: &[u8]) -> Result<PathBuf> {
     return Ok(root.to_path_buf());
 }
 
-fn query_default_config() -> Result<Vec<u8>> {
-    let output = run_bounded(Command::new("ghostty").arg("+show-config"), &NOT_CANCELLED)
+fn query_default_config(cancelled: &AtomicBool) -> Result<Vec<u8>> {
+    let output = run_bounded(Command::new("ghostty").arg("+show-config"), cancelled)
         .map_err(|error| return profile_error(format!("run Ghostty config query: {error}")))?;
     return checked_config_output(output, "query default Ghostty config");
 }
@@ -291,6 +406,39 @@ fn with_isolated_config<T>(config: &[u8], run: impl FnOnce(&Path) -> Result<T>) 
     };
 
     return finish_with_cleanup(result, cleanup);
+}
+
+fn executable_report(executable: &Path, cancelled: &AtomicBool) -> Result<ExecutableReport> {
+    let identity = ExecutableIdentity::of(executable)?;
+    if let Some(report) = cache(&EXECUTABLE_REPORTS).get(&identity) {
+        return Ok(report.clone());
+    }
+
+    let executable_bytes = fs_err::read(executable).map_err(|source| {
+        return visual_error(
+            VisualProfileFailure::NativeProfileUnavailable,
+            format!("read Ghostty executable: {source}"),
+        );
+    })?;
+
+    let version = native_query(
+        Command::new(executable).arg("+version"),
+        "query Ghostty version",
+        cancelled,
+    )?;
+
+    let report = ExecutableReport {
+        blake3: blake3::hash(&executable_bytes).to_hex().to_string(),
+        version: String::from_utf8_lossy(&version)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    };
+
+    cache(&EXECUTABLE_REPORTS).insert(identity, report.clone());
+    return Ok(report);
 }
 
 fn ghostty_executable() -> Result<PathBuf> {
@@ -561,6 +709,28 @@ fn profile_error(reason: impl Into<String>) -> Error {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn config_lines_follow_the_base_and_keep_one_line_each() {
+        let mut config = b"background = #000000".to_vec();
+        append_config_lines(
+            &mut config,
+            &[
+                "cursor-style-blink = false".to_owned(),
+                "font-feature = +ss01".to_owned(),
+            ],
+        );
+
+        assert_eq!(
+            config,
+            b"background = #000000\ncursor-style-blink = false\nfont-feature = +ss01\n"
+        );
+
+        let mut empty = Vec::new();
+        append_config_lines(&mut empty, &["theme = Example".to_owned()]);
+
+        assert_eq!(empty, b"theme = Example\n");
+    }
 
     #[test]
     fn requested_families_cover_every_explicit_style_once() {

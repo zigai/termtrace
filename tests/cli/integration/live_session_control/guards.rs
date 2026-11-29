@@ -179,6 +179,7 @@ fn rejected_control_requests_do_not_terminate_the_recorder_actor() {
             ControlCommand::WaitScreen {
                 predicate: ScreenPredicate::Contains {
                     text: "never".to_owned(),
+                    unwrap: false,
                 },
                 stable_for_ns: 1,
                 timeout_ns: 0,

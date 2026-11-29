@@ -177,6 +177,10 @@ struct WaitForTextParams {
     /// Bound on the wait; the default wait timeout when absent.
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// Also match across soft wraps and application row breaks, where a row break and its
+    /// indentation read as one space.
+    #[serde(default)]
+    unwrap: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -327,6 +331,7 @@ fn text(call: &Call<'_>, params: TextParams) -> Result<String, Failure> {
 fn wait_for_text(call: &Call<'_>, params: WaitForTextParams) -> Result<ResolvedState, Failure> {
     let predicate = ScreenPredicate::Contains {
         text: params.pattern.clone(),
+        unwrap: params.unwrap,
     };
     let outcome = params
         .session

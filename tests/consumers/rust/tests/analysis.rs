@@ -21,6 +21,7 @@ fn act(session: &Session, text: &str, expect: &str) -> ActOutcome {
         .act(ActRequest::new().text(text).key(enter()).until_screen(
             ScreenPredicate::Contains {
                 text: expect.to_owned(),
+                unwrap: false,
             },
             TIMEOUT,
         ))

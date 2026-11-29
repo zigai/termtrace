@@ -33,6 +33,18 @@ pub(super) fn resolve_session_path(target: PathBuf) -> Result<PathBuf> {
         .into_diagnostic();
 }
 
+/// Resolve a PNG file path unchanged, or a session reference to its canonical directory.
+pub(super) fn resolve_png_or_session(input: PathBuf) -> Result<PathBuf> {
+    if input.is_file()
+        || input
+            .extension()
+            .is_some_and(|extension| return extension.eq_ignore_ascii_case("png"))
+    {
+        return Ok(input);
+    }
+    return resolve_session_path(input);
+}
+
 /// Attach to a located session through this executable.
 pub(super) fn attach_session(path: &Path) -> Result<Session> {
     return Session::attach(path, env::current_exe().into_diagnostic()?).into_diagnostic();

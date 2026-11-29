@@ -123,6 +123,7 @@ fn oversized_action_projection_is_cached_without_replaying_input() {
         postcondition: ActionCondition::Screen {
             predicate: ScreenPredicate::Contains {
                 text: "COUNT:1:once".to_owned(),
+                unwrap: false,
             },
             timeout: Duration::from_secs(5),
             settle: Duration::ZERO,
@@ -238,6 +239,7 @@ fn send_applies_mixed_steps_once_and_replays_them_on_retry() {
         postcondition: ActionCondition::Screen {
             predicate: ScreenPredicate::Contains {
                 text: "COUNT:2:second".to_owned(),
+                unwrap: false,
             },
             timeout: Duration::from_secs(5),
             settle: Duration::ZERO,
@@ -505,6 +507,7 @@ fn send_reports_screen_changes_for_input_and_command_endings() {
                 postcondition: ActionCondition::Screen {
                     predicate: ScreenPredicate::Contains {
                         text: "DONE:go".to_owned(),
+                        unwrap: false,
                     },
                     timeout: Duration::from_secs(5),
                     settle: Duration::ZERO,
@@ -568,6 +571,7 @@ fn action_termination_frame_remains_live_actor_evidence() {
             postcondition: ActionCondition::Screen {
                 predicate: ScreenPredicate::Contains {
                     text: "never-matches".to_owned(),
+                    unwrap: false,
                 },
                 timeout: Duration::from_secs(5),
                 settle: Duration::ZERO,
@@ -864,6 +868,7 @@ fn wait_for_frame_text(session: &termtrace_sdk::Session, text: &str) -> ScreenFr
         .wait_screen(
             ScreenPredicate::Contains {
                 text: text.to_owned(),
+                unwrap: false,
             },
             Duration::ZERO,
             Duration::from_secs(5),
@@ -938,6 +943,7 @@ fn interaction_failures_report_the_shared_fixture_facts_without_side_effects() {
             postcondition: ActionCondition::Screen {
                 predicate: ScreenPredicate::Contains {
                     text: "NEVER".to_owned(),
+                    unwrap: false,
                 },
                 timeout: Duration::from_millis(200),
                 settle: Duration::ZERO,

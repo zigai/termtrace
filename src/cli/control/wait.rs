@@ -267,11 +267,17 @@ fn parse_screen_predicate(arguments: &WaitArgs) -> Result<ScreenPredicate> {
     };
 
     if let Some(text) = &arguments.screen {
-        set(Ok(ScreenPredicate::Contains { text: text.clone() }))?;
+        set(Ok(ScreenPredicate::Contains {
+            text: text.clone(),
+            unwrap: arguments.unwrap,
+        }))?;
     }
 
     if let Some(text) = &arguments.screen_absent {
-        set(Ok(ScreenPredicate::Absent { text: text.clone() }))?;
+        set(Ok(ScreenPredicate::Absent {
+            text: text.clone(),
+            unwrap: arguments.unwrap,
+        }))?;
     }
 
     if let Some(pattern) = &arguments.screen_regex {

@@ -54,6 +54,7 @@ fn line(session: &Session, text: &str) {
         .act(ActRequest::new().text(text).key(enter()).until_screen(
             ScreenPredicate::Contains {
                 text: format!("GOT:{text}"),
+                unwrap: false,
             },
             TIMEOUT,
         ))
@@ -191,10 +192,11 @@ fn send_applies_steps_in_order_and_reports_the_failed_step() {
         postcondition: ActionCondition::Screen {
             predicate: ScreenPredicate::Contains {
                 text: "GOT:second".to_owned(),
+                unwrap: false,
             },
             timeout: TIMEOUT,
-        settle: Duration::ZERO,
-},
+            settle: Duration::ZERO,
+        },
         ..SendRequest::default()
     };
 
@@ -307,6 +309,7 @@ fn an_abandoned_act_keeps_its_admitted_input_and_a_retry_reports_it() {
         ..ActRequest::new().text("slow").key(enter()).until_screen(
             ScreenPredicate::Contains {
                 text: "NEVER".to_owned(),
+                unwrap: false,
             },
             Duration::from_millis(800),
         )

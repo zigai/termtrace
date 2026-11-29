@@ -459,6 +459,9 @@ pub(in crate::cli) struct PlaybackArgs {
     /// Final-frame hold duration.
     #[arg(long = helper_protocol::playback::FINAL_HOLD_MS)]
     pub(in crate::cli) final_hold_ms: u64,
+    /// Capture-completion path that ends the final-frame hold early.
+    #[arg(long = helper_protocol::playback::DONE_FILE)]
+    pub(in crate::cli) done_file: Option<PathBuf>,
     /// Inclusive source offset used by ranged native capture.
     #[arg(long = helper_protocol::playback::FROM_NS)]
     pub(in crate::cli) from_ns: Option<u64>,

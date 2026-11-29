@@ -1,7 +1,5 @@
 use super::{
-    capture_io::{
-        command_output, command_output_in_profile, outcome, secure_permissions, unix_now_ns,
-    },
+    capture_io::{outcome, secure_permissions, unix_now_ns},
     geometry::validate_capture,
     index::{
         validate_acquisition_frames, validate_replay_manifest, write_video_map, StateIndexSource,
@@ -11,7 +9,7 @@ use super::{
         spawn_video_ffmpeg,
     },
     process::{
-        ghostty_overrides, spawn_ghostty, spawn_xvfb, stop_ffmpeg, wait_for_file,
+        ghostty_overrides, probe_output, spawn_ghostty, spawn_xvfb, stop_ffmpeg, wait_for_file,
         wait_for_playback_handshake, wait_for_success, wait_for_x_socket, DisplayLease,
         GhosttyEnvironment, PlaybackFiles,
     },
@@ -20,7 +18,15 @@ use super::{
 };
 use crate::error::finish_with_cleanup;
 use std::{
-    env, fs, path::Path, process::Command, str, sync::atomic::AtomicBool, thread, time::Duration,
+    collections::HashMap,
+    env, fs,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    process::Command,
+    str,
+    sync::{atomic::AtomicBool, Mutex, MutexGuard, OnceLock, PoisonError},
+    thread,
+    time::Duration,
 };
 use termtrace_control::read_completed;
 use termtrace_engine::{
@@ -30,7 +36,7 @@ use termtrace_engine::{
 use termtrace_evidence::{
     artifact::{
         append_artifact_root, collect_artifact_members, commit_directory, create_private_directory,
-        sync_directory, verify_artifact_members, write_secure,
+        sync_directory, verify_artifact_members, write_secure, write_secure_unsynced,
     },
     event_log::EventLogSummary,
     session::{read_manifest, validate_completion_summary_candidate},
@@ -47,6 +53,117 @@ use termtrace_model::{
     execution::session::{CaptureTarget, GeometrySource, SessionManifest},
     terminal::replay::{SourceRange, StateSelection},
 };
+use termtrace_process::find_executable;
+
+// Answers from an unchanged executable are reused for the rest of the process, so repeated
+// captures do not respawn the same queries. Only successful answers are kept.
+static TOOL_QUERIES: OnceLock<Mutex<HashMap<ToolQuery, Vec<u8>>>> = OnceLock::new();
+static EXECUTABLE_HASHES: OnceLock<Mutex<HashMap<ExecutableIdentity, String>>> = OnceLock::new();
+
+/// An installed executable, identified by its resolved path and file metadata so a replaced or
+/// modified binary never reuses answers recorded for the previous one.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ExecutableIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ExecutableIdentity {
+    pub(super) fn resolve(program: &str) -> Result<Self> {
+        let path = find_executable(program).ok_or_else(|| return unavailable(program))?;
+        let metadata = fs::metadata(&path).map_err(|source| {
+            return Error::Filesystem {
+                path: path.clone(),
+                source,
+            };
+        })?;
+
+        return Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        });
+    }
+
+    pub(super) fn blake3(&self) -> Result<String> {
+        if let Some(hash) = lock(&EXECUTABLE_HASHES).get(self) {
+            return Ok(hash.clone());
+        }
+
+        let bytes = fs::read(&self.path).map_err(|source| {
+            return Error::Filesystem {
+                path: self.path.clone(),
+                source,
+            };
+        })?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        lock(&EXECUTABLE_HASHES).insert(self.clone(), hash.clone());
+        return Ok(hash);
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ToolQuery {
+    executable: ExecutableIdentity,
+    arguments: &'static [&'static str],
+    replay_config: Option<blake3::Hash>,
+}
+
+pub(super) fn lock<T: Default>(cell: &'static OnceLock<Mutex<T>>) -> MutexGuard<'static, T> {
+    // Values are inserted whole, so a panic elsewhere cannot leave one half-written.
+    return cell
+        .get_or_init(|| return Mutex::new(T::default()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+}
+
+/// Run a tool query, optionally against an isolated Ghostty replay profile, reusing an earlier
+/// answer when the executable and the profile bytes are unchanged. A query of the user's ambient
+/// Ghostty configuration is never reused, because that configuration can change between captures.
+fn tool_query(
+    program: &'static str,
+    arguments: &'static [&'static str],
+    profile: Option<(&Path, &[u8])>,
+    ambient: bool,
+) -> Result<Vec<u8>> {
+    let executable = ExecutableIdentity::resolve(program)?;
+    let key = (!ambient).then(|| {
+        return ToolQuery {
+            executable: executable.clone(),
+            arguments,
+            replay_config: profile.map(|(_, replay)| return blake3::hash(replay)),
+        };
+    });
+
+    if let Some(output) = key
+        .as_ref()
+        .and_then(|key| return lock(&TOOL_QUERIES).get(key).cloned())
+    {
+        return Ok(output);
+    }
+
+    let mut command = Command::new(&executable.path);
+    command.args(arguments);
+
+    if let Some((root, _)) = profile {
+        command.env("XDG_CONFIG_HOME", root);
+    }
+
+    let output = probe_output(program, &mut command, Duration::from_secs(15))?;
+
+    if let Some(key) = key {
+        lock(&TOOL_QUERIES).insert(key, output.clone());
+    }
+
+    return Ok(output);
+}
 
 /// Capture a completed session in a private display and atomically publish its visual artifacts.
 ///
@@ -336,8 +453,12 @@ fn capture_staged(
         .map(|replay| return materialize(&staging.join("ghostty-profile"), replay))
         .transpose()?;
 
-    let effective_config =
-        command_output_in_profile("ghostty", &["+show-config"], profile_root.as_deref())?;
+    let effective_config = tool_query(
+        "ghostty",
+        &["+show-config"],
+        profile_root.as_deref().zip(replay.as_deref()),
+        profile_root.is_none(),
+    )?;
     let effective_hash = blake3::hash(&effective_config).to_hex().to_string();
 
     write_secure(
@@ -372,11 +493,11 @@ fn capture_staged(
     }
 
     let ghostty_version =
-        String::from_utf8_lossy(&command_output("ghostty", &["+version"])?).into_owned();
+        String::from_utf8_lossy(&tool_query("ghostty", &["+version"], None, false)?).into_owned();
 
     let ffmpeg_version = if matches!(&options.kind, CaptureKind::Video) {
         Some(
-            String::from_utf8_lossy(&command_output("ffmpeg", &["-version"])?)
+            String::from_utf8_lossy(&tool_query("ffmpeg", &["-version"], None, false)?)
                 .lines()
                 .next()
                 .unwrap_or_default()
@@ -524,6 +645,8 @@ fn capture_staged(
         CaptureKind::Screenshot { .. } => {
             wait_for_file(&files.ready, &mut ghostty, Duration::from_secs(25))?;
             let samples = capture_stable_x11_frame(staging, &display, &screenshot)?;
+            write_secure_unsynced(&files.done, b"done\n")?;
+
             wait_for_success(&mut ghostty, Duration::from_secs(10), staging)?;
             (None, samples)
         }
@@ -534,7 +657,12 @@ fn capture_staged(
     secure_permissions(&screenshot)?;
     let screenshot_probe = probe_screenshot(&screenshot, options.width, options.height)?;
 
-    for transient in [&files.timing, &files.ready] {
+    let mut transients = vec![&files.timing, &files.ready];
+    if matches!(&options.kind, CaptureKind::Screenshot { .. }) {
+        transients.push(&files.done);
+    }
+
+    for transient in transients {
         fs::remove_file(transient).map_err(|source| {
             return Error::Filesystem {
                 path: transient.clone(),
@@ -657,22 +785,10 @@ pub(super) fn require_native_tools(kind: &CaptureKind) -> Result<()> {
         return which("import");
     }
 
-    which("ffmpeg")?;
-
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .map_err(|error| {
-            return Error::ExternalCommand {
-                operation: "ffmpeg".to_owned(),
-                reason: error.to_string(),
-            };
-        })?;
-
-    if !output.status.success()
-        || !String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .any(|value| return value == "libx264rgb")
+    let encoders = tool_query("ffmpeg", &["-hide_banner", "-encoders"], None, false)?;
+    if !String::from_utf8_lossy(&encoders)
+        .split_whitespace()
+        .any(|value| return value == "libx264rgb")
     {
         return Err(Error::ExternalCommand {
             operation: "ffmpeg".to_owned(),
@@ -684,29 +800,18 @@ pub(super) fn require_native_tools(kind: &CaptureKind) -> Result<()> {
 }
 
 fn which(program: &str) -> Result<()> {
-    let status = Command::new("sh")
-        .args([
-            "-c",
-            "command -v \"$1\" >/dev/null 2>&1",
-            "termtrace-probe",
-            program,
-        ])
-        .status()
-        .map_err(|error| {
-            return Error::ExternalCommand {
-                operation: program.to_owned(),
-                reason: error.to_string(),
-            };
-        })?;
-
-    if !status.success() {
-        return Err(Error::ExternalCommand {
-            operation: program.to_owned(),
-            reason: "required native capture capability is unavailable; no fallback is permitted"
-                .to_owned(),
-        });
+    if find_executable(program).is_none() {
+        return Err(unavailable(program));
     }
     return Ok(());
+}
+
+fn unavailable(program: &str) -> Error {
+    return Error::ExternalCommand {
+        operation: program.to_owned(),
+        reason: "required native capture capability is unavailable; no fallback is permitted"
+            .to_owned(),
+    };
 }
 
 pub(super) fn preserve_failed(parent: &Path, staging: &Path, error: Error) -> Error {

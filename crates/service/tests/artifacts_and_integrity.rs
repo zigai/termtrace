@@ -98,6 +98,7 @@ fn native_edit_render_captures_native_pixels_without_a_semantic_fallback() {
     let options = VideoOptions {
         renderer: VideoRenderer::Native,
         fps: Some(30),
+        sidecar: true,
         ..VideoOptions::default()
     };
     let request = options
@@ -131,7 +132,14 @@ fn native_edit_render_captures_native_pixels_without_a_semantic_fallback() {
     ));
 
     let manifest: serde_json::Value = serde_json::from_slice(
-        &fs_err::read(render.sidecar.join("manifest.json")).expect("sidecar manifest"),
+        &fs_err::read(
+            render
+                .sidecar
+                .as_ref()
+                .expect("requested sidecar")
+                .join("manifest.json"),
+        )
+        .expect("sidecar manifest"),
     )
     .expect("manifest JSON");
 

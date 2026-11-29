@@ -19,7 +19,9 @@ pub(super) fn write_presentation_map(
     let mut mask_cursor = 0usize;
     for (clip_index, clip) in plan.clips.iter().enumerate() {
         for output_frame in clip.output_start_frame..clip.output_end_frame {
-            let (source_frame, operation) = mapped_source_frame(clip, output_frame);
+            let (source_frame, operation) = plan_source_frame(plan, clip, output_frame)
+                .ok_or_else(|| return super::plan_error("settled frame schedule is short"))?;
+
             while semantic_spans
                 .get(span_cursor)
                 .is_some_and(|span| return span.end_frame <= source_frame)
@@ -138,9 +140,8 @@ pub(super) fn semantic_change_states_at(plan: &PresentationPlan, output_frame: u
         .collect();
 }
 
-/// Clip, source frame, and operation behind output frame `output_frame`, or `None` past the
-/// end. Retimed frames map back with `floor(offset * numerator / denominator)`; hold frames
-/// repeat the clip's last source frame.
+/// Clip, settled source frame, and operation behind output frame `output_frame`, or `None`
+/// past the end. Retimed and hold frames use the plan's native schedule when present.
 #[must_use]
 pub fn source_for_output_frame(
     plan: &PresentationPlan,
@@ -150,7 +151,7 @@ pub fn source_for_output_frame(
         return clip.output_start_frame <= output_frame && output_frame < clip.output_end_frame;
     })?;
     let clip = plan.clips.get(clip_index)?;
-    let (source_frame, operation) = mapped_source_frame(clip, output_frame);
+    let (source_frame, operation) = plan_source_frame(plan, clip, output_frame)?;
 
     return Some(OutputFrameSource {
         clip_index,
@@ -165,11 +166,53 @@ pub fn output_frames_for_source_frame(
     plan: &PresentationPlan,
     source_frame: u64,
 ) -> Vec<Range<u64>> {
-    return output_spans_for_source_frames(
-        &plan.clips,
-        source_frame,
-        source_frame.saturating_add(1),
-    );
+    return output_spans_for_plan(plan, source_frame, source_frame.saturating_add(1));
+}
+
+fn plan_source_frame(
+    plan: &PresentationPlan,
+    clip: &NormalizedClip,
+    output_frame: u64,
+) -> Option<(u64, &'static str)> {
+    let (nominal, operation) = mapped_source_frame(clip, output_frame);
+    let source_frame = match &plan.native_frame_schedule {
+        Some(schedule) => *schedule.get(usize::try_from(output_frame).ok()?)?,
+        None => nominal,
+    };
+    return Some((source_frame, operation));
+}
+
+fn output_spans_for_plan(
+    plan: &PresentationPlan,
+    source_start_frame: u64,
+    source_end_frame: u64,
+) -> Vec<Range<u64>> {
+    let mut spans = Vec::new();
+    for clip in &plan.clips {
+        let mut open = None;
+
+        for output_frame in clip.output_start_frame..clip.output_end_frame {
+            let Some((source_frame, _)) = plan_source_frame(plan, clip, output_frame) else {
+                continue;
+            };
+            let selected = source_start_frame <= source_frame && source_frame < source_end_frame;
+
+            match (open, selected) {
+                (None, true) => open = Some(output_frame),
+                (Some(start), false) => {
+                    spans.push(start..output_frame);
+                    open = None;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(start) = open {
+            spans.push(start..clip.output_end_frame);
+        }
+    }
+
+    return spans;
 }
 
 pub(super) fn output_spans_for_source_frames(

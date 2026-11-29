@@ -399,8 +399,14 @@ fn execute_step(
     let state_hash = match step {
         ScenarioStep::WaitScreen(wait) => {
             let predicate = match (&wait.contains, &wait.absent) {
-                (Some(text), None) => ScreenPredicate::Contains { text: text.clone() },
-                (None, Some(text)) => ScreenPredicate::Absent { text: text.clone() },
+                (Some(text), None) => ScreenPredicate::Contains {
+                    text: text.clone(),
+                    unwrap: false,
+                },
+                (None, Some(text)) => ScreenPredicate::Absent {
+                    text: text.clone(),
+                    unwrap: false,
+                },
                 _ => {
                     return Err(step_failure(
                         index,

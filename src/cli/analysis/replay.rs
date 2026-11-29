@@ -155,6 +155,7 @@ pub(in crate::cli) fn run_playback(arguments: PlaybackArgs) -> Result<ExitCode> 
         ready_file: arguments.ready_file,
         start_delay: Duration::from_millis(arguments.start_delay_ms),
         final_hold: Duration::from_millis(arguments.final_hold_ms),
+        done_file: arguments.done_file,
         start_monotonic_ns: arguments.from_ns,
         end_monotonic_ns: arguments.to_ns,
         endpoint_event_seq: arguments.endpoint_event_seq,

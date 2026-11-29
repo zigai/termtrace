@@ -105,7 +105,11 @@ test("the native renderer replays the session into a native video", async (t) =>
     const out = path.join(directory, "native.webm");
     const edit = new Edit().clip(select.marker("start"), select.marker("end"));
 
-    const render = await client.videoRender(session, edit, out, { renderer: "native", fps: 24 });
+    const render = await client.videoRender(session, edit, out, {
+        renderer: "native",
+        fps: 24,
+        sidecar: true,
+    });
 
     assert.equal(render.artifact.provenance.source_kind, "native_replay");
     assert.equal(render.plan.source.kind, "native");

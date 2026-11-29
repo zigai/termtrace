@@ -21,6 +21,8 @@ use termtrace_model::{
     terminal::replay::SourceRange,
 };
 
+const DONE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Configuration for replaying canonical events into a native terminal.
 #[derive(Clone, Debug)]
 pub struct PlaybackOptions {
@@ -38,6 +40,8 @@ pub struct PlaybackOptions {
     pub start_delay: Duration,
     /// Time to keep the final frame visible before returning.
     pub final_hold: Duration,
+    /// File whose creation by the capturing parent ends the final hold before `final_hold`.
+    pub done_file: Option<PathBuf>,
     /// Inclusive lower monotonic timestamp for a time-range replay.
     pub start_monotonic_ns: Option<u64>,
     /// Exclusive upper monotonic timestamp for a time-range replay.
@@ -205,8 +209,27 @@ fn playback_events(options: &PlaybackOptions, terminal: &mut ReplayTerminal) -> 
     query()?;
 
     write_secure_unsynced(&options.ready_file, b"ready\n")?;
-    thread::sleep(options.final_hold);
+    hold_final_frame(options.final_hold, options.done_file.as_deref());
     return Ok(());
+}
+
+fn hold_final_frame(hold: Duration, done: Option<&Path>) {
+    let Some(done) = done else {
+        thread::sleep(hold);
+
+        return;
+    };
+
+    let deadline = Instant::now() + hold;
+
+    while !done.exists() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+
+        thread::sleep(remaining.min(DONE_POLL_INTERVAL));
+    }
 }
 
 fn timed_playback(

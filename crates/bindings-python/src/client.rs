@@ -15,14 +15,18 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use termtrace_model::artifact::bundle::{BundleProfile, BundleVerificationPolicy};
+use termtrace_model::artifact::compare::CompareSettings;
+use termtrace_model::artifact::frame::FrameSettings;
 use termtrace_model::execution::event_log::RecoveryReport;
 use termtrace_model::execution::session::{VerificationLevel, VerificationReport};
 use termtrace_model::protocol::capability::CapabilityReport;
 use termtrace_model::registry::{GarbageCollectionReport, RegistryEntry, RegistryListEntry};
 use termtrace_model::scenario::ScenarioSuiteReport;
 use termtrace_sdk::artifacts::{
-    ArtifactService, GifLoop, PresentationPlan, PreviewOptions, SemanticRasterProfile, VideoMode,
-    VideoOptions, VideoOutcome, VideoPreview, VideoRender, VideoRenderer,
+    ArtifactService, CompareOutcome, CompareVideoMarkers, CompareVideoOutcome, FrameOutcome,
+    FrameVideoOptions, FrameVideoOutcome, GifLoop, PresentationPlan, PreviewOptions,
+    SemanticRasterProfile, VideoMode, VideoOptions, VideoOutcome, VideoPreview, VideoRender,
+    VideoRenderer,
 };
 use termtrace_sdk::client::Terminal;
 use termtrace_sdk::contracts::LaunchOptions;
@@ -339,13 +343,13 @@ impl PyTermtrace {
     }
 
     /// Render `edit` to `out`, whose lowercase `.mp4`, `.gif`, or `.webm` extension selects
-    /// the format, keeping a manifested `.termtrace` sidecar beside it. An existing output
-    /// fails unless `overwrite` is set for an MP4; GIF and `WebM` are never replaced.
+    /// the format. `frame` adds window chrome, `sidecar` keeps the manifested render
+    /// directory as `<out>.termtrace`, and `overwrite` replaces an existing output and sidecar.
     ///
     /// # Errors
     ///
     /// Raises like `video_plan`, and when the output exists or rendering fails.
-    #[pyo3(signature = (session, edit, out, *, renderer, fps = None, semantic_raster_profile = None, gif_loop = None, overwrite = false))]
+    #[pyo3(signature = (session, edit, out, *, renderer, fps = None, semantic_raster_profile = None, gif_loop = None, frame = None, sidecar = false, overwrite = false))]
     #[expect(clippy::too_many_arguments, reason = "Python keyword arguments")]
     pub fn video_render(
         &self,
@@ -357,6 +361,8 @@ impl PyTermtrace {
         fps: Option<u16>,
         semantic_raster_profile: Option<Arg<SemanticRasterProfile>>,
         gif_loop: Option<Arg<GifLoop>>,
+        frame: Option<Arg<FrameSettings>>,
+        sidecar: bool,
         overwrite: bool,
     ) -> PyResult<Model<VideoRender>> {
         let binary = self.terminal.binary().to_path_buf();
@@ -365,6 +371,8 @@ impl PyTermtrace {
             fps,
             semantic_raster_profile: semantic_raster_profile.map(|profile| return profile.0),
             gif_loop: gif_loop.map(|policy| return policy.0),
+            frame: frame.map(|frame| return frame.0),
+            sidecar,
             overwrite,
             ..VideoOptions::default()
         };
@@ -383,6 +391,144 @@ impl PyTermtrace {
 
             return Ok(Model(*render));
         })
+    }
+
+    /// Frame one native capture PNG, or one state of a completed session, into `output`.
+    /// `settings` are the frame settings, with the `macos` preset applied first. `at` selects a
+    /// session marker or `end` and requires a session input.
+    ///
+    /// # Errors
+    ///
+    /// Raises `TermtraceError` when the input cannot be read or captured, the session is
+    /// incomplete, the settings are invalid, the title font family is missing, rendering fails,
+    /// or the output cannot be written.
+    #[pyo3(signature = (input, output, settings, *, at = None))]
+    pub fn frame(
+        &self,
+        py: Python<'_>,
+        input: PathArg,
+        output: PathArg,
+        settings: Arg<FrameSettings>,
+        at: Option<String>,
+    ) -> PyResult<Model<FrameOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        return py.detach(move || {
+            return ArtifactService::frame(
+                &binary,
+                &input.0,
+                &output.0,
+                &settings.0,
+                at.as_deref(),
+            )
+            .map(Model)
+            .map_err(to_py_err);
+        });
+    }
+
+    /// Compare two native captures, each a PNG path or a completed session path, into `output`.
+    /// `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
+    /// frame settings. `a_at` and `b_at` select session markers or `end` and require sessions.
+    ///
+    /// # Errors
+    ///
+    /// Raises `TermtraceError` when the inputs mix PNGs and sessions, a state selector is used
+    /// with a PNG, `crop: changed` has no session grids, a session is incomplete, a capture
+    /// fails, the settings are invalid, rendering fails, or the output cannot be written.
+    #[pyo3(signature = (a, b, output, settings, *, a_at = None, b_at = None))]
+    pub fn compare(
+        &self,
+        py: Python<'_>,
+        a: PathArg,
+        b: PathArg,
+        output: PathArg,
+        settings: Arg<CompareSettings>,
+        a_at: Option<String>,
+        b_at: Option<String>,
+    ) -> PyResult<Model<CompareOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        return py.detach(move || {
+            return ArtifactService::compare(
+                &binary,
+                &a.0,
+                &b.0,
+                &output.0,
+                &settings.0,
+                a_at.as_deref(),
+                b_at.as_deref(),
+            )
+            .map(Model)
+            .map_err(to_py_err);
+        });
+    }
+
+    /// Compare two completed sessions as one framed, side-by-side `.mp4`, `.gif`, or `.webm`
+    /// video. `markers` bound each pane and set the frame rate, holds, GIF loop, and
+    /// `preview_frames_dir`; the shorter pane holds its final frame.
+    ///
+    /// # Errors
+    ///
+    /// Raises `TermtraceError` for PNG inputs, a crop or column trim, an unsupported extension or frame rate,
+    /// unequal session DPIs, incomplete sessions, or failed capture, encoding, or publication.
+    #[pyo3(signature = (a, b, output, settings, markers = None))]
+    pub fn compare_video(
+        &self,
+        py: Python<'_>,
+        a: PathArg,
+        b: PathArg,
+        output: PathArg,
+        settings: Arg<CompareSettings>,
+        markers: Option<Arg<CompareVideoMarkers>>,
+    ) -> PyResult<Model<CompareVideoOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        return py.detach(move || {
+            let markers =
+                markers.map_or_else(CompareVideoMarkers::default, |markers| return markers.0);
+            return ArtifactService::compare_video(
+                &binary,
+                &a.0,
+                &b.0,
+                &output.0,
+                &settings.0,
+                &markers,
+                &mut |_| {},
+            )
+            .map(Model)
+            .map_err(to_py_err);
+        });
+    }
+
+    /// Frame one completed session as an `.mp4`, `.gif`, or `.webm` video. `settings` are the
+    /// frame settings without a crop; `options` set the markers, frame rate, holds, idle trim,
+    /// GIF loop, and `preview_frames_dir`. An existing `output` is replaced.
+    ///
+    /// # Errors
+    ///
+    /// Raises `TermtraceError` for a PNG input, a frame crop, an unsupported extension or frame rate, an
+    /// incomplete session, or failed capture, encoding, or publication.
+    #[pyo3(signature = (session, output, settings, options = None))]
+    pub fn frame_video(
+        &self,
+        py: Python<'_>,
+        session: PathArg,
+        output: PathArg,
+        settings: Arg<FrameSettings>,
+        options: Option<Arg<FrameVideoOptions>>,
+    ) -> PyResult<Model<FrameVideoOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        return py.detach(move || {
+            let options =
+                options.map_or_else(FrameVideoOptions::default, |options| return options.0);
+            return ArtifactService::frame_video(
+                &binary,
+                &session.0,
+                &output.0,
+                &settings.0,
+                &options,
+                &mut |_| {},
+            )
+            .map(Model)
+            .map_err(to_py_err);
+        });
     }
 
     /// Launch a recorded command with typed options: `rows`, `cols`, `cwd`, `environment`

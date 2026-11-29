@@ -22,6 +22,8 @@ pub mod playback {
     pub const START_DELAY_MS: &str = "start-delay-ms";
     /// Final-frame hold duration, in milliseconds.
     pub const FINAL_HOLD_MS: &str = "final-hold-ms";
+    /// Capture-completion path whose creation ends the final-frame hold early.
+    pub const DONE_FILE: &str = "done-file";
     /// Inclusive source offset of a ranged capture.
     pub const FROM_NS: &str = "from-ns";
     /// Exclusive source offset of a ranged capture.

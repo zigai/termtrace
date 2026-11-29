@@ -5,13 +5,33 @@ use crate::{to_napi_err, Termtrace};
 use napi_derive::napi;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use termtrace_model::artifact::compare::CompareSettings;
+use termtrace_model::artifact::frame::FrameSettings;
 use termtrace_model::value::ExactPath;
 use termtrace_sdk::artifacts::{
     output_frames_for_source_frame as output_frames, source_for_output_frame as output_source,
-    ArtifactService, EditSource, NormalizedEdit, OutputFrameSource, PresentationPlan,
-    PreviewOptions, VideoMode, VideoOptions, VideoOutcome, VideoPreview, VideoRender,
+    ArtifactService, CompareOutcome, CompareVideoMarkers, CompareVideoOutcome, EditSource,
+    FrameOutcome, FrameVideoOptions, FrameVideoOutcome, NormalizedEdit, OutputFrameSource,
+    PresentationPlan, PreviewOptions, VideoMode, VideoOptions, VideoOutcome, VideoPreview,
+    VideoRender,
 };
 use termtrace_sdk::system::SystemService;
+
+/// Options of one framed capture.
+#[napi(object, object_to_js = false, js_name = "FrameOptions")]
+pub struct JsFrameOptions {
+    /// Session state marker, or `end` for the latest presented state; session inputs only.
+    pub at: Option<String>,
+}
+
+/// Options of one before/after comparison.
+#[napi(object, object_to_js = false, js_name = "CompareOptions")]
+pub struct JsCompareOptions {
+    /// First session's state marker, or `end`; session inputs only.
+    pub a_at: Option<String>,
+    /// Second session's state marker, or `end`; session inputs only.
+    pub b_at: Option<String>,
+}
 
 async fn video(
     binary: PathBuf,
@@ -90,8 +110,9 @@ impl Termtrace {
     }
 
     /// Render `edit` to `out`, whose lowercase `.mp4`, `.gif`, or `.webm` extension selects
-    /// the format, keeping a manifested `.termtrace` sidecar beside it. An existing output
-    /// fails unless `options.overwrite` is set for an MP4; GIF and `WebM` are never replaced.
+    /// the format. `options.frame` adds window chrome, `options.sidecar` keeps the manifested
+    /// render directory as `<out>.termtrace`, and `options.overwrite` replaces an existing
+    /// output and sidecar.
     ///
     /// # Errors
     ///
@@ -112,6 +133,151 @@ impl Termtrace {
         };
 
         return Ok(Model(*render));
+    }
+
+    /// Frame one native capture PNG, or one state of a completed session, into `output`.
+    /// `settings` are the frame settings, with the `macos` preset applied first. `options.at`
+    /// selects a session marker or `end` and requires a session input.
+    ///
+    /// # Errors
+    ///
+    /// Rejects when the input cannot be read or captured, the session is incomplete, the
+    /// settings are invalid, the title font family is missing, rendering fails, or the output
+    /// cannot be written.
+    #[napi]
+    pub async fn frame(
+        &self,
+        input: Arg<ExactPath>,
+        output: Arg<ExactPath>,
+        settings: Arg<FrameSettings>,
+        options: Option<JsFrameOptions>,
+    ) -> napi::Result<Model<FrameOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        let at = options.and_then(|options| return options.at);
+        return tokio::task::spawn_blocking(move || {
+            return ArtifactService::frame(
+                &binary,
+                &input.0 .0,
+                &output.0 .0,
+                &settings.0,
+                at.as_deref(),
+            )
+            .map(Model)
+            .map_err(to_napi_err);
+        })
+        .await
+        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+    }
+
+    /// Compare two native captures, each a PNG path or a completed session path, into `output`.
+    /// `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
+    /// frame settings. `options.a_at` and `options.b_at` select session markers or `end`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects when the inputs mix PNGs and sessions, a state selector is used with a PNG,
+    /// `crop: changed` has no session grids, a session is incomplete, a capture fails, the
+    /// settings are invalid, rendering fails, or the output cannot be written.
+    #[napi]
+    pub async fn compare(
+        &self,
+        a: Arg<ExactPath>,
+        b: Arg<ExactPath>,
+        output: Arg<ExactPath>,
+        settings: Arg<CompareSettings>,
+        options: Option<JsCompareOptions>,
+    ) -> napi::Result<Model<CompareOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        let (a_at, b_at) = options.map_or((None, None), |options| {
+            return (options.a_at, options.b_at);
+        });
+        return tokio::task::spawn_blocking(move || {
+            return ArtifactService::compare(
+                &binary,
+                &a.0 .0,
+                &b.0 .0,
+                &output.0 .0,
+                &settings.0,
+                a_at.as_deref(),
+                b_at.as_deref(),
+            )
+            .map(Model)
+            .map_err(to_napi_err);
+        })
+        .await
+        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+    }
+
+    /// Compare two completed sessions as one framed, side-by-side `.mp4`, `.gif`, or `.webm`
+    /// video. `markers` bound each pane and set the frame rate, holds, GIF loop, and
+    /// `preview_frames_dir`; the shorter pane holds its final frame.
+    ///
+    /// # Errors
+    ///
+    /// Rejects for PNG inputs, a crop or column trim, an unsupported extension or frame rate,
+    /// unequal session DPIs, incomplete sessions, or failed capture, encoding, or publication.
+    #[napi]
+    pub async fn compare_video(
+        &self,
+        a: Arg<ExactPath>,
+        b: Arg<ExactPath>,
+        output: Arg<ExactPath>,
+        settings: Arg<CompareSettings>,
+        markers: Option<Arg<CompareVideoMarkers>>,
+    ) -> napi::Result<Model<CompareVideoOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            let markers =
+                markers.map_or_else(CompareVideoMarkers::default, |markers| return markers.0);
+            return ArtifactService::compare_video(
+                &binary,
+                &a.0 .0,
+                &b.0 .0,
+                &output.0 .0,
+                &settings.0,
+                &markers,
+                &mut |_| {},
+            )
+            .map(Model)
+            .map_err(to_napi_err);
+        })
+        .await
+        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+    }
+
+    /// Frame one completed session as an `.mp4`, `.gif`, or `.webm` video. `settings` are the
+    /// frame settings without a crop; `options` set the markers, frame rate, holds, idle trim,
+    /// GIF loop, and `preview_frames_dir`. An existing `output` is replaced.
+    ///
+    /// # Errors
+    ///
+    /// Rejects for a PNG input, a frame crop, an unsupported extension or frame rate, an
+    /// incomplete session, or failed capture, encoding, or publication.
+    #[napi]
+    pub async fn frame_video(
+        &self,
+        session: Arg<ExactPath>,
+        output: Arg<ExactPath>,
+        settings: Arg<FrameSettings>,
+        options: Option<Arg<FrameVideoOptions>>,
+    ) -> napi::Result<Model<FrameVideoOutcome>> {
+        let binary = self.terminal.binary().to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            let options =
+                options.map_or_else(FrameVideoOptions::default, |options| return options.0);
+            return ArtifactService::frame_video(
+                &binary,
+                &session.0 .0,
+                &output.0 .0,
+                &settings.0,
+                &options,
+                &mut |_| {},
+            )
+            .map(Model)
+            .map_err(to_napi_err);
+        })
+        .await
+        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
     }
 }
 

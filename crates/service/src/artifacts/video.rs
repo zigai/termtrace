@@ -1,12 +1,18 @@
 //! Presentation videos of completed sessions: plan, preview, or render.
 
-use super::ArtifactService;
+use super::{
+    frame::{session_dpi, Scratch},
+    frame_video::{frame_pane, output_scratch, Encoding, Pane},
+    ArtifactService,
+};
 use crate::{error::Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     io::{self, ErrorKind as IoErrorKind},
+    iter,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -16,7 +22,8 @@ use termtrace_engine::{
     Error as EngineError,
 };
 use termtrace_evidence::{
-    artifact::open_regular_file_nofollow, event_log::EventLogSummary,
+    artifact::{commit_directory, open_regular_file_nofollow},
+    event_log::EventLogSummary,
     session::validate_completed_session,
 };
 use termtrace_media::{
@@ -36,6 +43,7 @@ use termtrace_media::{
 use termtrace_model::{
     artifact::{
         derivative::{DerivativeExportOptions, DerivativeFormat, GifLoop},
+        frame::FrameSettings,
         save::SemanticRasterProfile,
         sdk::{ArtifactSourceKind, MediaArtifactResult},
         visual::VisualManifest,
@@ -46,6 +54,7 @@ use termtrace_model::{
         NATIVE_VIDEO_CAPABILITY, PRESENTATION_CAPABILITY, SEMANTIC_VIDEO_CAPABILITY,
     },
     terminal::replay::StateSelection,
+    value::ByteString,
 };
 
 const VIDEO_IDLE_THRESHOLD_NS: u64 = 2_000_000_000;
@@ -115,8 +124,9 @@ pub enum VideoMode {
         /// Storyboard and review-video settings.
         options: PreviewOptions,
     },
-    /// Render MP4, GIF, or VP9 `WebM`, retaining a `.termtrace` sidecar. Only an MP4 with
-    /// [`VideoRequest::overwrite`] may replace an existing file.
+    /// Render MP4, GIF, or VP9 `WebM`. [`VideoRequest::sidecar`] keeps the manifested render
+    /// directory beside it, and [`VideoRequest::overwrite`] lets the render replace existing
+    /// paths.
     Render {
         /// Lowercase `.mp4`, `.gif`, or `.webm` output path.
         out: PathBuf,
@@ -180,7 +190,13 @@ pub struct VideoRequest {
     pub cursor_style: CursorStyle,
     /// GIF loop policy; None defaults to infinite. Invalid for other outputs.
     pub gif_loop: Option<GifLoop>,
-    /// Let an MP4 render replace an existing file; GIF and `WebM` are never replaced.
+    /// Frame the rendered terminal in window chrome; render only, without a crop or the
+    /// lossless preset.
+    pub frame: Option<FrameSettings>,
+    /// Keep the manifested render directory as `<out>.termtrace`; render only. With `frame`, it
+    /// holds the unframed render.
+    pub sidecar: bool,
+    /// Let a render replace an existing output and, with `sidecar`, an existing sidecar.
     pub overwrite: bool,
 }
 
@@ -204,13 +220,15 @@ impl VideoRequest {
             hold_end: None,
             cursor_style: CursorStyle::default(),
             gif_loop: None,
+            frame: None,
+            sidecar: false,
             overwrite: false,
         };
     }
 }
 
 /// SDK options for a video of an explicit edit.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VideoOptions {
     /// Pixel source; native never falls back to semantic.
@@ -227,7 +245,13 @@ pub struct VideoOptions {
     /// GIF loop policy; GIF render only.
     #[serde(default)]
     pub gif_loop: Option<GifLoop>,
-    /// Let an MP4 render replace an existing file; render only.
+    /// Frame the rendered terminal in window chrome; render only.
+    #[serde(default)]
+    pub frame: Option<FrameSettings>,
+    /// Keep the manifested render directory as `<out>.termtrace`; render only.
+    #[serde(default)]
+    pub sidecar: bool,
+    /// Let a render replace an existing output and sidecar; render only.
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -254,9 +278,12 @@ impl VideoOptions {
             other => other,
         };
 
-        if !matches!(mode, VideoMode::Render { .. }) && (self.gif_loop.is_some() || self.overwrite)
+        if !matches!(mode, VideoMode::Render { .. })
+            && (self.gif_loop.is_some() || self.frame.is_some() || self.sidecar || self.overwrite)
         {
-            return Err(invalid("gif_loop and overwrite apply only to a render"));
+            return Err(invalid(
+                "gif_loop, frame, sidecar, and overwrite apply only to a render",
+            ));
         }
         return Ok(VideoRequest {
             edit: Some(edit),
@@ -264,6 +291,8 @@ impl VideoOptions {
             renderer: self.renderer,
             semantic_raster_profile: self.semantic_raster_profile,
             gif_loop: self.gif_loop,
+            frame: self.frame.clone(),
+            sidecar: self.sidecar,
             overwrite: self.overwrite,
             ..VideoRequest::new(session, mode)
         });
@@ -290,7 +319,7 @@ pub struct VideoPreview {
     pub video: PathBuf,
 }
 
-/// A published video, its plan, and its manifested sidecar.
+/// A published video, its plan, and its manifested sidecar when one was kept.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VideoRender {
@@ -300,11 +329,12 @@ pub struct VideoRender {
     #[serde(with = "termtrace_model::value::exact_path")]
     #[schemars(with = "termtrace_model::value::ExactPath")]
     pub output: PathBuf,
-    /// Manifested render directory kept next to the output.
-    #[serde(with = "termtrace_model::value::exact_path")]
-    #[schemars(with = "termtrace_model::value::ExactPath")]
-    pub sidecar: PathBuf,
-    /// Shared artifact envelope of the sidecar; present for GIF and `WebM`.
+    /// Manifested render directory kept next to the output, when requested.
+    #[serde(default, with = "termtrace_model::value::exact_path::option")]
+    #[schemars(with = "Option<termtrace_model::value::ExactPath>")]
+    pub sidecar: Option<PathBuf>,
+    /// Shared artifact envelope of the sidecar; present for an unframed GIF or `WebM` with a
+    /// sidecar.
     pub artifact: Option<MediaArtifactResult>,
 }
 
@@ -373,29 +403,28 @@ impl ArtifactService {
             ));
         }
 
-        let sidecar = match &request.mode {
-            VideoMode::Render { out } => {
-                let sidecar = video_sidecar_path(out);
-                if format.is_some() {
-                    for path in [out, &sidecar] {
-                        if fs_err::symlink_metadata(path).is_ok() {
-                            return Err(invalid(format!(
-                                "derivative destination already exists: {}",
-                                path.display()
-                            )));
-                        }
-                    }
-                } else if !request.overwrite && fs_err::symlink_metadata(out).is_ok() {
-                    return Err(invalid(format!(
-                        "video output already exists: {}; pass overwrite to replace it",
-                        out.display()
-                    )));
-                }
+        let rendering = matches!(request.mode, VideoMode::Render { .. });
+        if !rendering && (request.frame.is_some() || request.sidecar || request.overwrite) {
+            return Err(invalid(
+                "frame, sidecar, and overwrite apply only to a render",
+            ));
+        }
 
-                Some(sidecar)
+        if let Some(frame) = &request.frame {
+            if request.preset == VideoPreset::Lossless {
+                return Err(invalid(
+                    "a framed video re-encodes its composed frames; the lossless preset is not supported",
+                ));
             }
-            _ => None,
-        };
+
+            if frame.crop.is_some() {
+                return Err(invalid("video framing does not support crop"));
+            }
+        }
+
+        if let VideoMode::Render { out } = &request.mode {
+            check_destinations(out, request.sidecar, request.overwrite)?;
+        }
 
         if request.renderer != VideoRenderer::Semantic && request.semantic_raster_profile.is_some()
         {
@@ -466,9 +495,9 @@ impl ArtifactService {
             )));
         }
 
-        let (out, sidecar) = match (&request.mode, sidecar) {
-            (VideoMode::Plan, _) => return Ok(VideoOutcome::Planned(Box::new(plan))),
-            (VideoMode::Preview { directory, options }, _) => {
+        let out = match &request.mode {
+            VideoMode::Plan => return Ok(VideoOutcome::Planned(Box::new(plan))),
+            VideoMode::Preview { directory, options } => {
                 require_render_capabilities(source, require)?;
 
                 let preview = preview_presentation(&plan, directory, source_kind, *options)?;
@@ -480,13 +509,10 @@ impl ArtifactService {
                     video: preview.video,
                 })));
             }
-            (VideoMode::Render { out }, Some(sidecar)) => (out, sidecar),
-            (VideoMode::Render { .. }, None) => {
-                return Err(invalid("video export sidecar is missing"));
-            }
+            VideoMode::Render { out } => out,
         };
 
-        if format.is_none() {
+        if format.is_none() || request.frame.is_some() {
             require_render_capabilities(source, require)?;
         }
 
@@ -497,50 +523,75 @@ impl ArtifactService {
             source_name(&plan.source),
         ));
 
-        if let Some(format) = format {
-            let artifact = export_derivatives(
-                &plan,
-                session,
-                &sidecar,
-                &DerivativeExportOptions {
-                    formats: vec![format],
-                    source_kind,
-                },
-            )?;
+        let staging = Staging::beside(out);
+        let mut artifact = None;
+        let mut framing = None;
+        let rendered = match (&request.frame, format) {
+            (Some(frame), _) => {
+                let outcome = export_presentation(&plan, &staging.0, source_kind)?;
+                let scratch = Scratch(output_scratch(out, "termtrace-frame-video")?);
+                let pane = Pane::probed(
+                    outcome.video,
+                    &staging.0.join("output-probe.json"),
+                    &plan,
+                    session_dpi(session, frame.dpi)?,
+                )?;
 
-            let video = sidecar.join(format.filename());
-            publish_no_replace(&video, out).map_err(|error| {
-                return invalid(format!(
-                    "external publication failed: {error}; valid sidecar retained at {}",
-                    sidecar.display()
+                let encoding = Encoding::same_rate(out, plan.fps, request.gif_loop)?;
+                let result = scratch
+                    .0
+                    .join(format!("framed.{}", encoding.format.extension()));
+
+                progress(format_args!(
+                    "Framing {} frames...",
+                    plan.output_frame_count
                 ));
-            })?;
 
-            return Ok(VideoOutcome::Rendered(Box::new(VideoRender {
-                plan,
-                output: out.clone(),
-                sidecar,
-                artifact: Some(artifact),
-            })));
+                frame_pane(&pane, frame, &encoding, &result, out)?;
+                framing = Some(scratch);
+                result
+            }
+            (None, Some(format)) => {
+                artifact = Some(export_derivatives(
+                    &plan,
+                    session,
+                    &staging.0,
+                    &DerivativeExportOptions {
+                        formats: vec![format],
+                        source_kind,
+                    },
+                )?);
+
+                staging.0.join(format.filename())
+            }
+            (None, None) => export_presentation(&plan, &staging.0, source_kind)?.video,
+        };
+
+        let sidecar = publish_render(&rendered, out, staging, request.sidecar, request.overwrite)?;
+
+        drop(framing);
+
+        match (&sidecar, artifact.as_mut()) {
+            (Some(sidecar), Some(artifact)) => {
+                artifact.directory_bytes = ByteString::from(sidecar.as_os_str().as_bytes());
+            }
+            (None, _) => artifact = None,
+            (Some(_), None) => {}
         }
 
-        let outcome = export_presentation(&plan, &sidecar, source_kind)?;
-
-        if request.overwrite {
-            publish(&outcome.video, out)?;
+        if sidecar.is_some() {
+            progress(format_args!(
+                "Published video and manifested render configuration."
+            ));
         } else {
-            publish_no_replace(&outcome.video, out)?;
+            progress(format_args!("Published video."));
         }
-
-        progress(format_args!(
-            "Published video and manifested render configuration."
-        ));
 
         return Ok(VideoOutcome::Rendered(Box::new(VideoRender {
             plan,
             output: out.clone(),
             sidecar,
-            artifact: None,
+            artifact,
         })));
     }
 }
@@ -1003,6 +1054,79 @@ fn publish_no_replace(video: &Path, out: &Path) -> Result<()> {
     }
 }
 
+fn check_destinations(out: &Path, sidecar: bool, overwrite: bool) -> Result<()> {
+    if overwrite {
+        return Ok(());
+    }
+
+    let sidecar = sidecar.then(|| return video_sidecar_path(out));
+    for path in iter::once(out).chain(sidecar.as_deref()) {
+        if fs_err::symlink_metadata(path).is_ok() {
+            return Err(invalid(format!(
+                "video output already exists: {}; pass overwrite to replace it",
+                path.display()
+            )));
+        }
+    }
+
+    return Ok(());
+}
+
+/// Render directory beside the output, removed on drop unless it became the sidecar.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn beside(out: &Path) -> Self {
+        let parent = out
+            .parent()
+            .filter(|parent| return !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| return Path::new("."));
+        return Self(parent.join(format!(".termtrace-video-{}.tmp", uuid::Uuid::now_v7())));
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let removed = match fs_err::symlink_metadata(&self.0) {
+            Ok(metadata) if metadata.is_dir() => fs_err::remove_dir_all(&self.0),
+            Ok(_) => fs_err::remove_file(&self.0),
+            Err(_) => return,
+        };
+
+        if let Err(error) = removed {
+            tracing::debug!(path = %self.0.display(), %error, "remove video render staging");
+        }
+    }
+}
+
+/// Publish `rendered` to `out` and either install `staging` as the sidecar or remove it.
+fn publish_render(
+    rendered: &Path,
+    out: &Path,
+    staging: Staging,
+    sidecar: bool,
+    overwrite: bool,
+) -> Result<Option<PathBuf>> {
+    if overwrite {
+        publish(rendered, out)?;
+    } else {
+        publish_no_replace(rendered, out)?;
+    }
+
+    if !sidecar {
+        return Ok(None);
+    }
+
+    let path = video_sidecar_path(out);
+    let parent = path
+        .parent()
+        .ok_or_else(|| return invalid("video sidecar has no parent"))?;
+
+    // Replacement swaps the directories, leaving the previous sidecar at the staging path.
+    commit_directory(parent, &staging.0, &path, overwrite)?;
+    return Ok(Some(path));
+}
+
 fn duration_millis(duration: Duration, flag: &str) -> Result<u64> {
     return u64::try_from(duration.as_millis())
         .map_err(|_error| return invalid(format!("{flag} is too large")));
@@ -1205,5 +1329,122 @@ mod derivative_publication_tests {
             .file_name()
             .as_encoded_bytes()
             .starts_with(b".video-")));
+    }
+}
+
+#[cfg(test)]
+mod render_publication_tests {
+    use super::*;
+
+    /// Failure cases these tests cover:
+    ///
+    /// A render without a sidecar leaves its staging directory or a `.termtrace` directory
+    /// behind, a failed publication leaves staging behind, overwrite still refuses an existing
+    /// GIF or `WebM`, a refused overwrite damages the previous output, sidecar replacement keeps
+    /// stale files or the previous directory, or an existing sidecar blocks a render that did
+    /// not ask for one.
+    fn staged(out: &Path, contents: &[u8]) -> (Staging, PathBuf) {
+        let staging = Staging::beside(out);
+        fs_err::create_dir(&staging.0).expect("staging directory");
+        let video = staging.0.join("presentation.video");
+        fs_err::write(&video, contents).expect("staged video");
+
+        fs_err::write(staging.0.join("manifest.json"), b"{}").expect("staged manifest");
+        return (staging, video);
+    }
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs_err::read_dir(directory)
+            .expect("read test directory")
+            .map(|entry| {
+                return entry
+                    .expect("test directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned();
+            })
+            .collect();
+        names.sort();
+        return names;
+    }
+
+    #[test]
+    fn render_without_a_sidecar_leaves_only_the_output() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let out = temporary.path().join("out.gif");
+        let (staging, video) = staged(&out, b"new");
+        let sidecar = publish_render(&video, &out, staging, false, false).expect("publish");
+        assert_eq!(sidecar, None);
+        assert_eq!(entries(temporary.path()), ["out.gif"]);
+        assert_eq!(fs_err::read(&out).expect("output"), b"new");
+    }
+
+    #[test]
+    fn failed_publication_removes_the_staging_directory() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let out = temporary.path().join("out.webm");
+        let (staging, video) = staged(&out, b"new");
+        fs_err::remove_file(&video).expect("lose the rendered video");
+
+        assert!(publish_render(&video, &out, staging, true, false).is_err());
+        assert!(entries(temporary.path()).is_empty());
+    }
+
+    #[test]
+    fn overwrite_replaces_an_existing_gif_or_webm() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        for name in ["out.gif", "out.webm", "out.mp4"] {
+            let out = temporary.path().join(name);
+            fs_err::write(&out, b"old").expect("previous output");
+            assert!(check_destinations(&out, false, false).is_err());
+            let (staging, video) = staged(&out, b"refused");
+            assert!(publish_render(&video, &out, staging, false, false).is_err());
+            assert_eq!(fs_err::read(&out).expect("kept output"), b"old");
+            check_destinations(&out, false, true).expect("overwrite allows replacement");
+            let (staging, video) = staged(&out, b"new");
+            publish_render(&video, &out, staging, false, true).expect("replace output");
+            assert_eq!(fs_err::read(&out).expect("replaced output"), b"new");
+        }
+
+        assert_eq!(
+            entries(temporary.path()),
+            ["out.gif", "out.mp4", "out.webm"]
+        );
+    }
+
+    #[test]
+    fn overwrite_swaps_in_a_fresh_sidecar() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let out = temporary.path().join("out.webm");
+        let previous = video_sidecar_path(&out);
+        fs_err::write(&out, b"old").expect("previous output");
+
+        fs_err::create_dir(&previous).expect("previous sidecar");
+        fs_err::write(previous.join("stale.txt"), b"stale").expect("stale sidecar file");
+
+        assert!(check_destinations(&out, true, false).is_err());
+
+        let (staging, video) = staged(&out, b"new");
+        let sidecar = publish_render(&video, &out, staging, true, true)
+            .expect("replace output and sidecar")
+            .expect("requested sidecar");
+        assert_eq!(sidecar, previous);
+        assert_eq!(entries(&sidecar), ["manifest.json", "presentation.video"]);
+        assert_eq!(
+            entries(temporary.path()),
+            ["out.webm", "out.webm.termtrace"]
+        );
+        assert_eq!(fs_err::read(&out).expect("replaced output"), b"new");
+    }
+
+    #[test]
+    fn an_unrequested_sidecar_does_not_block_a_render() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let out = temporary.path().join("out.gif");
+        fs_err::create_dir(video_sidecar_path(&out)).expect("unrelated sidecar");
+
+        check_destinations(&out, false, false).expect("sidecar not requested");
+        let error = check_destinations(&out, true, false).expect_err("requested sidecar exists");
+        assert!(error.to_string().contains("pass overwrite"), "{error}");
     }
 }

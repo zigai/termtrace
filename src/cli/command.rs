@@ -1,7 +1,9 @@
 use crate::cli::{
     analysis::args::{AnalyzeArgs, InspectFacadeArgs, PlaybackArgs, PlaybackWorkerArgs},
     artifacts::args::{ArtifactArgs, BundleArgs, ScreenshotArgs, VideoFacadeArgs},
+    compare::args::CompareArgs,
     control::args::{ScreenArgs, ScreenEncoding, SendArgs, StatusArgs, StopArgs, WaitArgs},
+    frame::args::FrameArgs,
     integrity::args::IntegrityArgs,
     owned::OwnedProcessArgs,
     recording::args::{
@@ -64,6 +66,10 @@ pub(super) enum Command {
     Analyze(AnalyzeArgs),
     /// Capture a rendered PNG/SVG screenshot of a session.
     Screenshot(ScreenshotArgs),
+    /// Draw a window frame around a native terminal capture or session video.
+    Frame(FrameArgs),
+    /// Compare two native terminal captures or session videos side by side.
+    Compare(CompareArgs),
     /// Export a presentation MP4, GIF, or VP9 `WebM` from a completed session.
     Video(VideoFacadeArgs),
     /// Create an evidence bundle (supports --profile debug and --screenshot).
@@ -282,6 +288,7 @@ mod tests {
                     "ready-file",
                     "start-delay-ms",
                     "final-hold-ms",
+                    "done-file",
                     "from-ns",
                     "to-ns",
                     "endpoint-event-seq",

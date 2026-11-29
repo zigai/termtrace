@@ -41,9 +41,15 @@ pub struct VisualProfile {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NativeVisualProfile {
-    /// Absolute Ghostty config file replacing the isolated Ghostty-default base.
+    /// Absolute Ghostty config file replacing the selected base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
+    /// Base configuration the profile starts from; absent means `default`.
+    #[serde(default, skip_serializing_if = "NativeProfileBase::is_default")]
+    pub base: NativeProfileBase,
+    /// Ghostty config lines applied after the base and before the focused fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_lines: Vec<String>,
     /// Exact installed font family; no substitute is accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
@@ -62,6 +68,23 @@ pub struct NativeVisualProfile {
     /// Display DPI used by every native probe, launch, and replay; 96 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpi: Option<u32>,
+}
+
+/// Base configuration a native profile starts from.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeProfileBase {
+    /// Isolated Ghostty defaults that never read the user's configuration.
+    #[default]
+    Default,
+    /// The user's effective Ghostty configuration, as the CLI reads it without `--ghostty-config`.
+    User,
+}
+
+impl NativeProfileBase {
+    fn is_default(&self) -> bool {
+        return *self == Self::Default;
+    }
 }
 
 /// Symmetric window padding in points per side.
@@ -99,6 +122,8 @@ impl VisualProfile {
             version: VISUAL_PROFILE_VERSION,
             native: Some(NativeVisualProfile {
                 config: None,
+                base: NativeProfileBase::Default,
+                config_lines: Vec::new(),
                 font_family: Some("JetBrains Mono".to_owned()),
                 font_size_points: Some("15".to_owned()),
                 padding_points: Some(PaddingPoints { x: 8, y: 8 }),
@@ -185,10 +210,30 @@ impl VisualProfile {
 
 impl NativeVisualProfile {
     fn normalized(&self) -> Result<Self, ModelValidationError> {
+        if self.base == NativeProfileBase::User && self.config.is_some() {
+            return Err(invalid(
+                "native config replaces the base and cannot be combined with base \"user\"; choose one",
+            ));
+        }
+
         if let Some(config) = &self.config {
             text("config", config)?;
             if !config.starts_with('/') {
                 return Err(invalid("native config must be an absolute path"));
+            }
+        }
+
+        for (index, line) in self.config_lines.iter().enumerate() {
+            text(&format!("config_lines[{index}]"), line)?;
+
+            let name = line
+                .split_once('=')
+                .map_or_else(|| return line.trim(), |(name, _)| return name.trim());
+
+            if name == "config-file" || name == "config-default-files" {
+                return Err(invalid(format!(
+                    "config_lines[{index}] must not set `{name}`; config lines cannot load other config files"
+                )));
             }
         }
 
@@ -221,6 +266,8 @@ impl NativeVisualProfile {
         }
         return Ok(Self {
             config: self.config.clone(),
+            base: self.base,
+            config_lines: self.config_lines.clone(),
             font_family: self.font_family.clone(),
             font_size_points: self.font_size_points.clone(),
             padding_points: self.padding_points,
@@ -622,6 +669,78 @@ mod tests {
                 vector["name"]
             );
         }
+    }
+
+    #[test]
+    fn base_defaults_to_isolated_and_user_decodes_explicitly() {
+        let absent = native(json!({"font_size_points": "15"})).expect("default base");
+        let section = absent.native.clone().expect("native section");
+        assert_eq!(section.base, NativeProfileBase::Default);
+        assert!(section.config_lines.is_empty());
+
+        let encoded = serde_json::to_value(&absent).expect("serialize");
+        assert!(encoded["native"].get("base").is_none());
+        assert!(encoded["native"].get("config_lines").is_none());
+
+        let user = native(json!({"base": "user"})).expect("user base");
+        let encoded = serde_json::to_value(user).expect("serialize");
+
+        assert_eq!(encoded["native"]["base"], "user");
+        assert!(serde_json::from_value::<VisualProfile>(
+            json!({"version": 1, "native": {"base": "ambient"}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn user_base_cannot_combine_with_a_config_file() {
+        let error = native(json!({"base": "user", "config": "/configs/a"}))
+            .expect_err("conflicting bases must fail");
+        assert!(error.contains("base \"user\""), "{error}");
+    }
+
+    #[test]
+    fn config_lines_are_single_valid_lines() {
+        assert!(native(json!({
+            "config_lines": ["cursor-style-blink = false", "font-feature = +ss01"]
+        }))
+        .is_ok());
+
+        for line in [
+            "",
+            "background = #000000\nforeground = #ffffff",
+            "background = #000000\r",
+            "background\t= #000000",
+            "config-file = /configs/a",
+            "config-default-files = true",
+        ] {
+            assert!(native(json!({"config_lines": [line]})).is_err(), "{line:?}");
+        }
+
+        let oversized = "font-feature = ".to_owned() + &"a".repeat(MAX_TEXT_BYTES);
+        assert!(native(json!({"config_lines": [oversized]})).is_err());
+    }
+
+    #[test]
+    fn config_lines_and_user_base_change_identity_but_empty_values_do_not() {
+        let plain = native(json!({"font_size_points": "15"})).expect("plain profile");
+        let empty = native(json!({"font_size_points": "15", "config_lines": []}))
+            .expect("empty config lines");
+        assert_eq!(plain.identity().unwrap(), empty.identity().unwrap());
+
+        let explicit = native(json!({"font_size_points": "15", "base": "default"}))
+            .expect("explicit default base");
+        assert_eq!(plain.identity().unwrap(), explicit.identity().unwrap());
+
+        let lines = native(json!({
+            "font_size_points": "15",
+            "config_lines": ["cursor-style-blink = false"]
+        }))
+        .expect("config lines");
+        assert_ne!(plain.identity().unwrap(), lines.identity().unwrap());
+
+        let user = native(json!({"font_size_points": "15", "base": "user"})).expect("user base");
+        assert_ne!(plain.identity().unwrap(), user.identity().unwrap());
     }
 
     #[test]

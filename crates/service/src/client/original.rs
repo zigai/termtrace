@@ -2,8 +2,8 @@
 //! are acquired while the canonical session records it.
 
 use super::{
-    await_ready, client_error, launch::validate_visual_profile, Readiness, Session, SessionTarget,
-    StopRequest,
+    await_ready, client_error, launch::validate_visual_profile, terminal::check_binary_version,
+    Readiness, Session, SessionTarget, StopRequest,
 };
 use crate::{
     defaults,
@@ -696,6 +696,7 @@ impl super::Terminal {
         cancelled: &AtomicBool,
     ) -> Result<OriginalSession> {
         spec.validate()?;
+        check_binary_version(self.binary(), env!("CARGO_PKG_VERSION"))?;
 
         prepare_original(spec, cancelled)?;
 

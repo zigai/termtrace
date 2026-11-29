@@ -287,10 +287,19 @@ fn start_postcondition(
         &synchronization.until_screen_absent,
         &synchronization.until_screen_regex,
     ) {
-        (Some(text), _, _) => ("screen", ScreenPredicate::Contains { text: text.clone() }),
+        (Some(text), _, _) => (
+            "screen",
+            ScreenPredicate::Contains {
+                text: text.clone(),
+                unwrap: false,
+            },
+        ),
         (_, Some(text), _) => (
             "screen_absent",
-            ScreenPredicate::Absent { text: text.clone() },
+            ScreenPredicate::Absent {
+                text: text.clone(),
+                unwrap: false,
+            },
         ),
         (_, _, Some(pattern)) => (
             "screen_regex",

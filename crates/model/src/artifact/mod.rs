@@ -2,7 +2,9 @@
 
 pub mod bug_report;
 pub mod bundle;
+pub mod compare;
 pub mod derivative;
+pub mod frame;
 pub mod metadata;
 pub mod original;
 pub mod playback;

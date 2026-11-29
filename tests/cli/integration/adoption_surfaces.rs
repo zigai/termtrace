@@ -25,6 +25,7 @@ fn framework_neutral_terminal_fixtures_cover_input_modes_and_queries() {
     line.wait_screen(
         ScreenPredicate::Contains {
             text: "LINE_READY".to_owned(),
+            unwrap: false,
         },
         Duration::ZERO,
         Duration::from_secs(5),
@@ -67,6 +68,7 @@ fn framework_neutral_terminal_fixtures_cover_input_modes_and_queries() {
                     predicates: vec![
                         ScreenPredicate::Contains {
                             text: "missing".to_owned(),
+                            unwrap: false,
                         },
                         ScreenPredicate::ExcludesRegex {
                             pattern: "BUSY$".to_owned(),
@@ -117,6 +119,7 @@ fn framework_neutral_terminal_fixtures_cover_input_modes_and_queries() {
         .wait_screen(
             ScreenPredicate::Contains {
                 text: "ALTERNATE_READY".to_owned(),
+                unwrap: false,
             },
             Duration::ZERO,
             Duration::from_secs(5),
@@ -148,6 +151,7 @@ fn framework_neutral_terminal_fixtures_cover_input_modes_and_queries() {
         .wait_screen(
             ScreenPredicate::Contains {
                 text: "FINAL_READY".to_owned(),
+                unwrap: false,
             },
             Duration::ZERO,
             Duration::from_secs(5),
@@ -209,6 +213,7 @@ fn screen_wait_on_a_running_child_settles_when_the_child_completes() {
     let request = ControlRequest::new(ControlCommand::WaitScreen {
         predicate: ScreenPredicate::Contains {
             text: "FINAL_READY".to_owned(),
+            unwrap: false,
         },
         stable_for_ns: 3_600_000_000_000,
         timeout_ns: 3_600_000_000_000,
@@ -284,6 +289,7 @@ fn blocking_rust_facade_launches_drives_and_completes_evidence() {
         .wait_screen(
             ScreenPredicate::Contains {
                 text: "READY".to_owned(),
+                unwrap: false,
             },
             Duration::ZERO,
             Duration::from_secs(5),

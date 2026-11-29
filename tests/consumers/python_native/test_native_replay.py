@@ -102,7 +102,9 @@ def test_native_renderer_replays_the_session_into_a_native_video(
     out = tmp_path / "native.webm"
     edit = Edit().clip(Select.marker("start"), Select.marker("end"))
 
-    render = tt.video_render(session, edit, out, renderer="native", fps=24)
+    render = tt.video_render(
+        session, edit, out, renderer="native", fps=24, sidecar=True
+    )
 
     artifact = render["artifact"]
     assert artifact is not None

@@ -607,6 +607,108 @@ export interface CommandMark {
 /** Outcome of one control command step. */
 export type CommandOutcome = ControlOutcome | PointerOutcome
 
+/** Crop applied to both capture grids. */
+export type CompareCrop = "none" | "changed"
+
+/** Arrangement of the two compared windows. */
+export type CompareLayout = "side" | "stack" | "auto"
+
+/** Result of comparing two native captures. */
+export interface CompareOutcome {
+  /** Written PNG size in bytes. */
+  byte_count: bigint
+  /** Shared grid crop. */
+  crop: CompareCrop
+  /** Input kind: `png` or `session`. */
+  input_kind: string
+  /** Window arrangement. */
+  layout: CompareLayout
+  /** Written PNG path. */
+  output: ExactPath
+  /** Stable comparison renderer identity. */
+  renderer: string
+  /** Settings used to render. */
+  settings: CompareSettings
+}
+
+/** Everything that controls one before/after comparison. */
+export interface CompareSettings {
+  /** Title above the second window. */
+  after_title?: string
+  /** Title above the first window. */
+  before_title?: string
+  /** Collapse empty-row runs longer than this many rows. */
+  collapse_blank?: number | null
+  /** Rows with content kept above and below changed rows. */
+  context?: number
+  /** Shared grid crop. */
+  crop?: CompareCrop
+  /** Frame chrome shared by both windows. */
+  frame?: FrameSettings
+  /** Empty space between the two window cards in points. */
+  gap_points?: number
+  /** Window arrangement. */
+  layout?: CompareLayout
+  /** Pad the shorter window with its own terminal background. */
+  match_height?: boolean
+  /** Canvas width above which `auto` switches to stacked windows. */
+  max_width?: number
+  /** Drop trailing columns that are empty in both recording grids. */
+  trim_columns?: boolean
+}
+
+/** Session markers selecting each video pane's time range. */
+export interface CompareVideoMarkers {
+  /** First session video start marker. */
+  a_from?: string | null
+  /** First session video end marker. */
+  a_to?: string | null
+  /** Second session video start marker. */
+  b_from?: string | null
+  /** Second session video end marker. */
+  b_to?: string | null
+  /** Output frame rate; defaults to 15 for GIF and 30 otherwise. */
+  fps?: number | null
+  /** GIF loop policy; GIF output only. Defaults to infinite. */
+  gif_loop?: GifLoop | null
+  /** Final-frame hold of each pane in milliseconds; defaults to none. */
+  hold_end_ms?: bigint | null
+  /** First-frame hold of each pane in milliseconds; defaults to none. */
+  hold_start_ms?: bigint | null
+  /** Directory that receives the first, middle, and last composed frames as PNGs. */
+  preview_frames_dir?: ExactPath | null
+}
+
+/** Result of comparing two native captures as one video. */
+export interface CompareVideoOutcome {
+  /** First pane start marker. */
+  a_from?: string | null
+  /** First pane end marker. */
+  a_to?: string | null
+  /** Frames rendered for the second pane at its source rate. */
+  after_frames: bigint
+  /** Second pane start marker. */
+  b_from?: string | null
+  /** Second pane end marker. */
+  b_to?: string | null
+  /** Frames rendered for the first pane at its source rate. */
+  before_frames: bigint
+  /** Output frame rate. */
+  fps: number
+  /** Composed frame count. */
+  frames: bigint
+  /** Composed height in pixels. */
+  height: number
+  /** Input kind: always `session`. */
+  input_kind: string
+  /** Written MP4, GIF, or `WebM` path. */
+  output: ExactPath
+  /** Stable comparison renderer identity. */
+  renderer: string
+  /** Composed width in pixels. */
+  width: number
+}
+
 /** Condition checked after input, in host millisecond units. */
 export type ConditionSpec = ConditionSpecNone | ConditionSpecIdle | ConditionSpecScreen
 
@@ -1374,8 +1476,237 @@ export interface FinalizationReport {
 /** Conservative confidence label for a derived finding. */
 export type FindingConfidence = "high" | "medium"
 
+/** Canvas aspect ratio in whole units. */
+export interface FrameAspect {
+  /** Aspect height. */
+  height: number
+  /** Aspect width. */
+  width: number
+}
+
+/** Canvas fill around the window. Input also accepts the bare string `"transparent"` or a `#RRGGBB`/`#RRGGBBAA` color. */
+export type FrameBackground = FrameBackgroundTransparent | FrameBackgroundColor | FrameBackgroundGradient
+
+/** Solid `#RRGGBB` or `#RRGGBBAA` color. */
+export interface FrameBackgroundColor {
+  kind: "color"
+  value: string
+}
+
+/** Vertical gradient. */
+export interface FrameBackgroundGradient {
+  kind: "gradient"
+  value: FrameGradient
+}
+
+/** Leave the canvas transparent. */
+export interface FrameBackgroundTransparent {
+  kind: "transparent"
+}
+
+/** Canvas sizing rule. Input also accepts `"auto"`, a `"W:H"` aspect ratio, or a pixel width as an integer or a decimal string. */
+export type FrameCanvas = FrameCanvasAuto | FrameCanvasAspect | FrameCanvasWidth
+
+/** Window plus padding, expanded to this aspect ratio. */
+export interface FrameCanvasAspect {
+  kind: "aspect"
+  value: FrameAspect
+}
+
+/** Window plus padding on every side. */
+export interface FrameCanvasAuto {
+  kind: "auto"
+}
+
+/** Fixed canvas width in pixels. */
+export interface FrameCanvasWidth {
+  kind: "width"
+  value: number
+}
+
+/** Recording grid cropped before framing. */
+export interface FrameCrop {
+  /** Crop the larger empty margin on each axis to the smaller one. */
+  balance?: boolean
+  /** Keep at most this many rows from a run of empty rows. */
+  collapse_blank?: number | null
+  /** Restrict the frame to this recorded row range. */
+  rows?: FrameRowRange | null
+  /** Drop empty rows and columns at all four edges. */
+  trim?: boolean
+}
+
 /** Requested rich-screen representation. */
 export type FrameDetail = "none" | "text" | "spans" | "cells"
+
+/** Thin highlight drawn inside the window edge. */
+export interface FrameEdge {
+  /** `#RRGGBB` or `#RRGGBBAA` edge color. */
+  color?: string | null
+  /** Edge width in pixels; zero disables the edge. */
+  width_px?: number | null
+}
+
+/** Vertical two-color background gradient. */
+export interface FrameGradient {
+  /** Bottom `#RRGGBB` or `#RRGGBBAA` color. */
+  bottom: string
+  /** Top `#RRGGBB` or `#RRGGBBAA` color. */
+  top: string
+}
+
+/** Result of framing one native capture PNG. */
+export interface FrameOutcome {
+  /** Session state selector, or null for a PNG input. */
+  at?: string | null
+  /** Written PNG size in bytes. */
+  byte_count: bigint
+  /** Input kind: `png` or `session`. */
+  input_kind: string
+  /** Written PNG path. */
+  output: ExactPath
+  /** Stable framed PNG renderer identity. */
+  renderer: string
+  /** Settings used to render. */
+  settings: FrameSettings
+}
+
+/** Window placement on a canvas larger than the window. */
+export type FramePosition = "center" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
+
+/** Preset that supplies the default frame chrome, colors, and spacing. */
+export type FramePreset = "macos" | "macos-rings" | "none"
+
+/** Half-open inclusive-start, exclusive-end row range. */
+export interface FrameRowRange {
+  /** First dropped row. */
+  end: number
+  /** First kept row. */
+  start: number
+}
+
+/** Everything that controls one framed capture. */
+export interface FrameSettings {
+  /** Canvas fill. */
+  background?: FrameBackground | null
+  /** Canvas sizing rule. */
+  canvas?: FrameCanvas | null
+  /** Recording grid crop. */
+  crop?: FrameCrop | null
+  /** Capture DPI used to turn points into pixels. */
+  dpi?: number | null
+  /** Inside edge highlight. */
+  edge?: FrameEdge | null
+  /** Empty canvas margin in points. */
+  padding_points?: number | null
+  /** Window placement on a fixed canvas. */
+  position?: FramePosition | null
+  /** Preset applied before every explicit setting. */
+  preset?: FramePreset
+  /** Window corner radius in points. */
+  radius_points?: number | null
+  /** Shadow under the window. */
+  shadow?: FrameShadow | null
+  /** Title text; omitted draws no title. */
+  title?: string | null
+  /** Title font, overriding the preset's font. */
+  title_font?: FrameTitleFont | null
+  /** Title bar fill; omitted samples the capture background. */
+  titlebar_color?: string | null
+  /** Window chrome, overriding the preset's chrome. */
+  window?: FrameWindow | null
+}
+
+/** Shadow cast by the window. Input also accepts the bare strings `"none"`, `"soft"`, and `"strong"`. */
+export type FrameShadow = FrameShadowNone | FrameShadowSoft | FrameShadowStrong | FrameShadowCustom
+
+/** One explicit layer. */
+export interface FrameShadowCustom {
+  kind: "custom"
+  value: FrameShadowLayer
+}
+
+/** One custom shadow layer. */
+export interface FrameShadowLayer {
+  /** Gaussian blur radius in points. */
+  blur_points: number
+  /** Downward offset in points. */
+  offset_y_points: number
+  /** Black shadow opacity from 0 through 1. */
+  opacity: number
+}
+
+/** No shadow. */
+export interface FrameShadowNone {
+  kind: "none"
+}
+
+/** Wide, soft shadow with a tight second layer. */
+export interface FrameShadowSoft {
+  kind: "soft"
+}
+
+/** Wider and darker shadow with a tight second layer. */
+export interface FrameShadowStrong {
+  kind: "strong"
+}
+
+/** Title text font. */
+export interface FrameTitleFont {
+  /** `#RRGGBB` or `#RRGGBBAA` text color. */
+  color?: string | null
+  /** Installed font family; the renderer fails when it is missing. */
+  family?: string | null
+  /** Font size in points. */
+  size_points?: number | null
+  /** CSS font weight from 1 through 1000. */
+  weight?: number | null
+}
+
+/** Time range, timing, and delivery options of a framed session video. */
+export interface FrameVideoOptions {
+  /** Output frame rate; defaults to 15 for GIF and 30 otherwise. */
+  fps?: number | null
+  /** Video start marker. */
+  from?: string | null
+  /** GIF loop policy; GIF output only. Defaults to infinite. */
+  gif_loop?: GifLoop | null
+  /** Final-frame hold in milliseconds; defaults to none. */
+  hold_end_ms?: bigint | null
+  /** First-frame hold in milliseconds; defaults to none. */
+  hold_start_ms?: bigint | null
+  /** Directory that receives the first, middle, and last composed frames as PNGs. */
+  preview_frames_dir?: ExactPath | null
+  /** Video end marker. */
+  to?: string | null
+  /** Remove child-output gaps longer than two seconds. */
+  trim_idle?: boolean
+}
+
+/** Result of framing one session recording as a video. */
+export interface FrameVideoOutcome {
+  /** Output frame rate. */
+  fps: number
+  /** Composed frame count. */
+  frames: bigint
+  /** Start marker. */
+  from?: string | null
+  /** Composed height in pixels. */
+  height: number
+  /** Input kind: always `session`. */
+  input_kind: string
+  /** Written MP4, GIF, or `WebM` path. */
+  output: ExactPath
+  /** Stable framed video renderer identity. */
+  renderer: string
+  /** End marker. */
+  to?: string | null
+  /** Composed width in pixels. */
+  width: number
+}
+
+/** Window chrome drawn around one capture. */
+export type FrameWindow = "macos" | "macos-rings" | "none"
 
 /** One completed, unregistered state-root recording eligible for explicit deletion. */
 export interface GarbageCollectionCandidate {
@@ -1954,6 +2285,9 @@ export interface NativeCorrelation {
 /** Strength of evidence relating a semantic finding to native presentation. */
 export type NativeEvidenceLevel = "presentation_eligible" | "scheduled_for_frame" | "post_endpoint_stable_capture" | "frame_observed"
 
+/** Base configuration a native profile starts from. */
+export type NativeProfileBase = "default" | "user"
+
 /** Native facts observed while resolving a native profile. */
 export interface NativeProfileReport {
   /** Requested families Ghostty discovered under their exact names. */
@@ -1978,8 +2312,12 @@ export interface NativeProfileReport {
 export interface NativeVisualProfile {
   /** Default background as `#rrggbb`. */
   background?: string | null
-  /** Absolute Ghostty config file replacing the isolated Ghostty-default base. */
+  /** Base configuration the profile starts from; absent means `default`. */
+  base?: NativeProfileBase
+  /** Absolute Ghostty config file replacing the selected base. */
   config?: string | null
+  /** Ghostty config lines applied after the base and before the focused fields. */
+  config_lines?: Array<string>
   /** Display DPI used by every native probe, launch, and replay; 96 when absent. */
   dpi?: number | null
   /** Exact installed font family; no substitute is accepted. */
@@ -2597,6 +2935,8 @@ export interface PresentationPlan {
   layout: PresentationLayout
   /** Canonical markers mapped onto native source frames. */
   markers: Array<MarkerRecord>
+  /** Settled raw native source frame shown by each output frame. */
+  native_frame_schedule?: Array<bigint> | null
   /** Total output frames after retiming and holds. */
   output_frame_count: bigint
   /** Final presentation canvas height after footer and transforms. */
@@ -3494,6 +3834,8 @@ export interface ScreenPredicateAbsent {
   predicate: "absent"
   /** Exact UTF-8 substring. */
   text: string
+  /** Match against unwrapped logical lines: soft wraps join directly and each hard row break with its surrounding indentation reads as one space. */
+  unwrap?: boolean
 }
 
 /** Every nested predicate must match. */
@@ -3515,6 +3857,8 @@ export interface ScreenPredicateContains {
   predicate: "contains"
   /** Exact UTF-8 substring. */
   text: string
+  /** Match against unwrapped logical lines: soft wraps join directly and each hard row break with its surrounding indentation reads as one space. */
+  unwrap?: boolean
 }
 
 /** Cursor properties all equal the supplied values. */
@@ -5254,9 +5598,11 @@ export interface Versions {
 export interface VideoOptions {
   /** Exact output frame rate; a native capture must match. Defaults to 30. */
   fps?: number | null
+  /** Frame the rendered terminal in window chrome; render only. */
+  frame?: FrameSettings | null
   /** GIF loop policy; GIF render only. */
   gif_loop?: GifLoop | null
-  /** Let an MP4 render replace an existing file; render only. */
+  /** Let a render replace an existing output and sidecar; render only. */
   overwrite?: boolean
   /** Storyboard and review-video settings; preview only. */
   preview?: PreviewOptions | null
@@ -5264,6 +5610,8 @@ export interface VideoOptions {
   renderer: VideoRenderer
   /** Semantic rasterization quality; semantic renderer only. */
   semantic_raster_profile?: SemanticRasterProfile | null
+  /** Keep the manifested render directory as `<out>.termtrace`; render only. */
+  sidecar?: boolean
 }
 
 /** A rendered preview and its plan. */
@@ -5278,16 +5626,16 @@ export interface VideoPreview {
   video: ExactPath
 }
 
-/** A published video, its plan, and its manifested sidecar. */
+/** A published video, its plan, and its manifested sidecar when one was kept. */
 export interface VideoRender {
-  /** Shared artifact envelope of the sidecar; present for GIF and `WebM`. */
+  /** Shared artifact envelope of the sidecar; present for an unframed GIF or `WebM` with a sidecar. */
   artifact?: MediaArtifactResult | null
   /** Published MP4, GIF, or `WebM`. */
   output: ExactPath
   /** Rendered plan. */
   plan: PresentationPlan
-  /** Manifested render directory kept next to the output. */
-  sidecar: ExactPath
+  /** Manifested render directory kept next to the output, when requested. */
+  sidecar?: ExactPath | null
 }
 
 /** Effective user-facing video facade settings. */

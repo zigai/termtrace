@@ -919,7 +919,8 @@ mod tests {
             request.postcondition,
             ActionCondition::Screen {
                 predicate: ScreenPredicate::Contains {
-                    text: "x".to_owned()
+                    text: "x".to_owned(),
+                    unwrap: false,
                 },
                 timeout: Duration::from_millis(1250),
                 settle: Duration::ZERO,

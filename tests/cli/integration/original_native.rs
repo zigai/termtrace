@@ -871,6 +871,70 @@ fn visual_profile_native_replay_rejects_a_host_that_substitutes_the_font() {
 }
 
 #[test]
+#[ignore = "requires Ghostty, Xvfb, dbus-run-session and ImageMagick"]
+fn visual_profile_user_base_snapshots_config_and_replays_after_it_breaks() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let home = temporary.path().join("user-config");
+    fs::create_dir_all(home.join("ghostty")).expect("user config directory");
+    fs::write(
+        home.join("ghostty/config"),
+        "background = #123456\nforeground = #fedcba\nfont-size = 9\n",
+    )
+    .expect("user config");
+
+    let profile = native_profile(
+        r#"{"base":"user","config_lines":["cursor-style-blink = false"],"font_size_points":"13.5"}"#,
+    );
+
+    let session = temporary.path().join("session");
+    Command::cargo_bin("termtrace")
+        .expect("binary")
+        .args([
+            "record",
+            "--no-input",
+            "--visual-profile",
+            &profile,
+            "--out",
+        ])
+        .arg(&session)
+        .args(["--", "/bin/sh", "-c", "echo profiled"])
+        .env("XDG_CONFIG_HOME", &home)
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .success();
+
+    let manifest = read_manifest(&session).expect("profiled manifest");
+    let provenance = manifest.ghostty_visual.expect("native provenance");
+    let replay =
+        fs::read_to_string(session.join(&provenance.replay_profile)).expect("replay profile");
+    assert!(replay.contains("background = #123456\n"), "{replay}");
+    assert!(replay.contains("foreground = #fedcba\n"), "{replay}");
+    assert!(replay.contains("cursor-style-blink = false\n"), "{replay}");
+
+    let base_font_size = replay.find("font-size = 9\n").expect("user font size");
+    let focused_font_size = replay
+        .rfind("font-size = 13.5\n")
+        .expect("focused font size");
+    assert!(
+        focused_font_size > base_font_size,
+        "focused font size must come last: {replay}"
+    );
+
+    fs::write(home.join("ghostty/config"), "not-a-ghostty-key = 1\n").expect("broken user config");
+
+    Command::cargo_bin("termtrace")
+        .expect("binary")
+        .arg("screenshot")
+        .arg(&session)
+        .args(["--renderer", "native", "--out"])
+        .arg(temporary.path().join("replay"))
+        .env("XDG_CONFIG_HOME", &home)
+        .timeout(Duration::from_secs(120))
+        .assert()
+        .success();
+}
+
+#[test]
 #[ignore = "requires Ghostty"]
 fn visual_profile_native_standard_base_ignores_ambient_user_config() {
     let temporary = TempDir::new().expect("temporary directory");

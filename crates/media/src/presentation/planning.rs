@@ -1,6 +1,6 @@
 use super::{
     mapping::{mapped_source_frame, output_spans_for_source_frames},
-    plan_error,
+    plan_error, settled,
     validation::{edit_error, validate_edit_plan},
     NANOS_PER_SECOND,
 };
@@ -424,6 +424,18 @@ pub fn plan_with_capture_directory(
             "canonical source changed during presentation planning",
         ));
     }
+
+    let native_frame_schedule = match &source {
+        PresentationSource::Native { video, .. }
+            if !edit.change_visualization.as_ref().is_some_and(|change| {
+                return change.source == ChangeSource::EncodedPixels;
+            }) =>
+        {
+            settled::schedule_for_capture(video, &clips, output_frame_count, fps)?
+        }
+        _ => None,
+    };
+
     return Ok(PresentationPlan {
         version: PRESENTATION_FORMAT_VERSION,
         edit_plan_hash,
@@ -436,6 +448,7 @@ pub fn plan_with_capture_directory(
         output_height,
         render_config: edit.render_config.clone(),
         clips,
+        native_frame_schedule,
         markers: marker_records(session, fps, capture_start)?,
         annotations,
         subtitles: edit
@@ -825,25 +838,22 @@ fn normalize_clips(
             );
         });
 
+        // The output timeline is fixed by the clip range and FPS. Native capture pre-roll
+        // must not change how many output frames the range produces.
+        let duration_ns = range
+            .end_monotonic_ns
+            .saturating_sub(range.start_monotonic_ns);
+        let duration_frames =
+            u64::try_from((u128::from(duration_ns) * u128::from(fps)).div_ceil(1_000_000_000))
+                .map_err(|_error| return plan_error("clip frame count overflow"))?;
+
         let source_end_frame = clip.to.native_frame.unwrap_or_else(|| {
-            return semantic_final_frame.map_or_else(
-                || {
-                    return frame_ceil_ns(
-                        source_elapsed_ns(range.end_monotonic_ns, capture_start_ns),
-                        fps,
-                    );
-                },
-                |(semantic_end, final_frame)| {
-                    return if range.end_monotonic_ns == semantic_end {
-                        final_frame
-                    } else {
-                        frame_ceil_ns(
-                            source_elapsed_ns(range.end_monotonic_ns, capture_start_ns),
-                            fps,
-                        )
-                    };
-                },
-            );
+            if let Some((semantic_end, final_frame)) = semantic_final_frame
+                && range.end_monotonic_ns == semantic_end
+            {
+                return final_frame;
+            }
+            return source_start_frame.saturating_add(duration_frames);
         });
 
         if native_frame_count.is_some_and(|count| return source_end_frame > count) {

@@ -8,6 +8,7 @@ use super::{
     mapping::{read_semantic_frame_spans, write_presentation_map},
     plan_error,
     planning::{materialize_planned_source, validate_planned_source},
+    settled::materialize_settled_native,
     validation::{
         presentation_source_identity_hash, presentation_source_truth_layer,
         validate_preview_options,
@@ -351,22 +352,44 @@ pub(super) fn compose_pixels(
     }
 
     validate_normalized_frames(plan)?;
-    let source_video = materialize_planned_source(plan, staging)?;
+    let settled = if matches!(plan.source, PresentationSource::Native { .. })
+        && !plan.change_visualization.as_ref().is_some_and(|change| {
+            return change.source == ChangeSource::EncodedPixels;
+        }) {
+        materialize_settled_native(plan, staging)?
+    } else {
+        None
+    };
+
+    let source_video = match &settled {
+        Some(settled) => settled.video.clone(),
+        None => materialize_planned_source(plan, staging)?,
+    };
+
+    let aligned = settled.is_some();
     let filter_path = staging.join("filter.txt");
     let mut filters = Vec::new();
     let captioned = plan.layout.caption != CaptionLayout::None
         && plan.clips.iter().any(|clip| return clip.caption.is_some());
 
     for (index, clip) in plan.clips.iter().enumerate() {
-        // Integer source-frame mapping is the same floor(offset*num/den) used by
-        // presentation-map.jsonl. Round input boundaries upward, so each output
-        // uses the last source frame whose exact rational boundary has arrived.
-        filters.push(format!(
-            "[0:v]trim=start_frame={}:end_frame={},settb=expr=1/({}*{}),setpts=N*{},fps=fps={}:start_time=0:round=up,tpad=stop_mode=clone:stop={},trim=end_frame={},setpts=N/({}*TB)[retimed{index}]",
-            clip.source_start_frame, clip.source_end_frame, plan.fps, clip.speed.numerator,
-            clip.speed.denominator, plan.fps, clip.retimed_frame_count, clip.retimed_frame_count, plan.fps,
-        ));
-        let mut filter = if clip.hold_frame_count > 0 {
+        if aligned {
+            filters.push(format!(
+                "[0:v]trim=start_frame={}:end_frame={},settb=expr=1/{},setpts=N/({}*TB)[retimed{index}]",
+                clip.output_start_frame, clip.output_end_frame, plan.fps, plan.fps,
+            ));
+        } else {
+            // Integer source-frame mapping is the same floor(offset*num/den) used by
+            // presentation-map.jsonl. Round input boundaries upward, so each output
+            // uses the last source frame whose exact rational boundary has arrived.
+            filters.push(format!(
+                "[0:v]trim=start_frame={}:end_frame={},settb=expr=1/({}*{}),setpts=N*{},fps=fps={}:start_time=0:round=up,tpad=stop_mode=clone:stop={},trim=end_frame={},setpts=N/({}*TB)[retimed{index}]",
+                clip.source_start_frame, clip.source_end_frame, plan.fps, clip.speed.numerator,
+                clip.speed.denominator, plan.fps, clip.retimed_frame_count, clip.retimed_frame_count, plan.fps,
+            ));
+        }
+
+        let mut filter = if !aligned && clip.hold_frame_count > 0 {
             filters.push(format!(
                 "[0:v]trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop={},trim=end_frame={},setpts=N/({}*TB)[hold{index}]",
                 clip.source_end_frame - 1, clip.source_end_frame, clip.hold_frame_count,
@@ -515,6 +538,15 @@ pub(super) fn compose_pixels(
         cancelled,
         Duration::from_secs(86_400),
     )?;
+
+    if let Some(settled) = &settled {
+        fs_err::remove_file(&settled.video).map_err(|source| {
+            return Error::Filesystem {
+                path: settled.video.clone(),
+                source,
+            };
+        })?;
+    }
 
     validate_planned_source(&plan.source)?;
 

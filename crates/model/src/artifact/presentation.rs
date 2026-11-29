@@ -689,6 +689,9 @@ pub struct PresentationPlan {
     pub render_config: Option<VideoRenderConfig>,
     /// Caller-ordered resolved clips.
     pub clips: Vec<NormalizedClip>,
+    /// Settled raw native source frame shown by each output frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_frame_schedule: Option<Vec<u64>>,
     /// Canonical markers mapped onto native source frames.
     pub markers: Vec<MarkerRecord>,
     /// Annotation tracks normalized onto the output frame timeline.

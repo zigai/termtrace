@@ -44,6 +44,66 @@ pub fn screen_match_text(state: &SemanticState) -> (String, Vec<(usize, u16)>) {
     return (text, starts);
 }
 
+/// Screen text as logical lines: soft wraps join directly, and each hard row break together with
+/// the horizontal whitespace around it becomes one space, so text a terminal or a TUI wrapped
+/// across rows reads as it was written.
+pub fn screen_unwrapped_text(state: &SemanticState) -> String {
+    return unwrap_hard_breaks(&screen_match_text(state).0, None);
+}
+
+/// Unwrap text from [`screen_match_text`], recording for every byte of the result, plus its end,
+/// the byte offset in `match_text` it came from.
+pub(crate) fn unwrap_match_text(match_text: &str) -> (String, Vec<usize>) {
+    let mut origins = Vec::with_capacity(match_text.len() + 1);
+    let unwrapped = unwrap_hard_breaks(match_text, Some(&mut origins));
+    origins.push(match_text.len());
+
+    return (unwrapped, origins);
+}
+
+fn unwrap_hard_breaks(match_text: &str, mut origins: Option<&mut Vec<usize>>) -> String {
+    let mut unwrapped = String::with_capacity(match_text.len());
+    let mut gap: Option<usize> = None;
+    let mut broken = false;
+    for (index, character) in match_text.char_indices() {
+        match character {
+            ' ' | '\t' => {
+                gap.get_or_insert(index);
+            }
+            '\n' => {
+                gap.get_or_insert(index);
+                broken = true;
+            }
+            _ => {
+                if let Some(start) = gap.take()
+                    && !unwrapped.is_empty()
+                {
+                    let separator =
+                        if broken { " " } else { match_text.get(start..index).unwrap_or_default() };
+                    unwrapped.push_str(separator);
+
+                    if let Some(origins) = origins.as_deref_mut() {
+                        if broken {
+                            origins.push(start);
+                        } else {
+                            origins.extend(start..index);
+                        }
+                    }
+                }
+
+                broken = false;
+                unwrapped.push(character);
+
+                if let Some(origins) = origins.as_deref_mut() {
+                    origins.extend(index..index + character.len_utf8());
+                }
+            }
+        }
+    }
+
+    return unwrapped;
+}
+
 /// Rich screen projection format version.
 pub const SCREEN_FRAME_VERSION: u32 = 2;
 /// Absolute runaway safety cap for malicious input (supporting dual-4K/ultrawide viewports).
@@ -519,15 +579,165 @@ impl fmt::Display for ScreenFrameError {
 
 impl StdError for ScreenFrameError {}
 
+/// A state whose rows hold `rows` text left-aligned in `cols` narrow cells, each row paired with
+/// whether it ends in a soft wrap.
+#[cfg(test)]
+pub(crate) fn text_state(cols: u16, rows: &[(&str, bool)]) -> SemanticState {
+    use crate::terminal::state::{
+        CellState, ColorSpec, CursorStyle, DirtyState, RowState, TerminalMetadata,
+    };
+
+    let style = CellStyle {
+        foreground: ColorSpec::None,
+        background: ColorSpec::None,
+        underline_color: ColorSpec::None,
+        bold: false,
+        italic: false,
+        faint: false,
+        blink: false,
+        inverse: false,
+        invisible: false,
+        strikethrough: false,
+        overline: false,
+        underline: 0,
+    };
+
+    let grid = rows
+        .iter()
+        .zip(0_u16..)
+        .map(|(&(text, soft_wrapped), row)| {
+            let mut graphemes = text.chars().map(String::from).collect::<Vec<_>>();
+            graphemes.resize(usize::from(cols), String::new());
+            let cells = graphemes
+                .into_iter()
+                .zip(0_u16..)
+                .map(|(grapheme, column)| {
+                    return CellState {
+                        column,
+                        grapheme: grapheme.into(),
+                        wide_kind: WideKind::Narrow,
+                        style: style.clone(),
+                        resolved_foreground: None,
+                        resolved_background: None,
+                        selected: false,
+                    };
+                })
+                .collect();
+
+            return RowState {
+                row,
+                soft_wrapped,
+                wrap_continuation: false,
+                dirty: false,
+                cells,
+            };
+        })
+        .collect::<Vec<_>>();
+
+    return SemanticState {
+        cols,
+        rows: u16::try_from(grid.len()).unwrap_or(u16::MAX),
+        dirty: DirtyState::Clean,
+        dirty_rows: Vec::new(),
+        cursor: CursorState {
+            visible: true,
+            blinking: false,
+            in_viewport: true,
+            column: Some(0),
+            row: Some(0),
+            wide_tail: None,
+            style: CursorStyle::Block,
+        },
+        modes: ModeState {
+            synchronized_output: false,
+            alternate_screen: false,
+            wraparound: true,
+            bracketed_paste: false,
+            values: Vec::new(),
+        },
+        colors: ColorState {
+            background: Rgb { r: 0, g: 0, b: 0 },
+            foreground: Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            cursor: None,
+            palette: Vec::new(),
+        },
+        active_style: style,
+        metadata: TerminalMetadata {
+            title: Vec::new().into(),
+            working_directory: Vec::new().into(),
+        },
+        grid,
+    };
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ScreenFrame, SDK_BYTE_FIELDS, SDK_WIDE_UNSIGNED_FIELDS};
+    use super::{
+        screen_unwrapped_text, text_state, unwrap_match_text, ScreenFrame, SDK_BYTE_FIELDS,
+        SDK_WIDE_UNSIGNED_FIELDS,
+    };
     use crate::{
         protocol::control::ScreenPredicate,
         terminal::observation::{Observation, StatePoint},
     };
     use serde_json::Value;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn unwrapped_text_joins_terminal_soft_wraps_without_a_space() {
+        let state = text_state(10, &[("retryAfter", true), ("Ms: 0", false)]);
+        assert_eq!(screen_unwrapped_text(&state), "retryAfterMs: 0");
+    }
+
+    #[test]
+    fn unwrapped_text_turns_indented_hard_breaks_into_one_space() {
+        let state = text_state(
+            16,
+            &[
+                ("retryAfterMs:", false),
+                ("    0", false),
+                ("", false),
+                ("Token bucket", false),
+                ("  rate limiter", false),
+            ],
+        );
+        assert_eq!(
+            screen_unwrapped_text(&state),
+            "retryAfterMs: 0 Token bucket rate limiter"
+        );
+    }
+
+    #[test]
+    fn unwrapped_text_keeps_row_spacing_and_separates_rows() {
+        let state = text_state(12, &[("a  b   c", false), ("foo", false), ("bar", false)]);
+        let unwrapped = screen_unwrapped_text(&state);
+        assert_eq!(unwrapped, "a  b   c foo bar");
+        assert!(!unwrapped.contains("foobar"));
+    }
+
+    #[test]
+    fn unwrapped_offsets_point_back_into_the_match_text() {
+        let match_text = "retry\n    é: 0\n";
+        let (unwrapped, origins) = unwrap_match_text(match_text);
+
+        assert_eq!(unwrapped, "retry é: 0");
+        assert_eq!(origins.len(), unwrapped.len() + 1);
+
+        for (index, byte) in unwrapped.bytes().enumerate() {
+            let origin = origins[index];
+            if byte == b' ' {
+                assert!(match_text.as_bytes()[origin].is_ascii_whitespace());
+            } else {
+                assert_eq!(match_text.as_bytes()[origin], byte);
+            }
+        }
+
+        assert_eq!(origins[unwrapped.len()], match_text.len());
+    }
 
     fn resolve<'schema>(root: &'schema Value, schema: &'schema Value) -> Vec<&'schema Value> {
         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {

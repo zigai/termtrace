@@ -1031,6 +1031,10 @@
             "text": {
               "description": "Exact UTF-8 substring.",
               "type": "string"
+            },
+            "unwrap": {
+              "description": "Match against unwrapped logical lines: soft wraps join directly and each hard row\nbreak with its surrounding indentation reads as one space.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -1050,6 +1054,10 @@
             "text": {
               "description": "Exact UTF-8 substring.",
               "type": "string"
+            },
+            "unwrap": {
+              "description": "Match against unwrapped logical lines: soft wraps join directly and each hard row\nbreak with its surrounding indentation reads as one space.",
+              "type": "boolean"
             }
           },
           "required": [

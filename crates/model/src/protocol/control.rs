@@ -137,11 +137,19 @@ pub enum ScreenPredicate {
     Contains {
         /// Exact UTF-8 substring.
         text: String,
+        /// Match against unwrapped logical lines: soft wraps join directly and each hard row
+        /// break with its surrounding indentation reads as one space.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unwrap: bool,
     },
     /// Viewport text excludes an exact UTF-8 substring.
     Absent {
         /// Exact UTF-8 substring.
         text: String,
+        /// Match against unwrapped logical lines: soft wraps join directly and each hard row
+        /// break with its surrounding indentation reads as one space.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unwrap: bool,
     },
     /// Viewport text matches a bounded linear-time regular expression.
     MatchesRegex {
@@ -570,6 +578,10 @@ impl ControlCommand {
             | Self::Stop => DEFAULT_CONTROL_RESPONSE_TIMEOUT,
         };
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    return !*value;
 }
 
 fn input_sequence_response_timeout(atoms: &[InputSequenceAtom], pace_ns: u64) -> Duration {
@@ -1174,6 +1186,7 @@ mod tests {
         let wait = ControlCommand::WaitScreen {
             predicate: ScreenPredicate::Contains {
                 text: "ready".to_owned(),
+                unwrap: false,
             },
             stable_for_ns: 0,
             timeout_ns: 5_000_000_000,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
 import logging
@@ -82,6 +83,20 @@ def test_screen_frame_and_text() -> None:
             assert "FRAME_TEST_LINE" in frame.text
             plain_text = screen.text()
             assert "FRAME_TEST_LINE" in plain_text
+
+
+def test_wait_for_text_unwrap_matches_text_across_a_soft_wrap() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tt = Termtrace(binary=TERMTRACE_BIN, evidence_root=tmpdir)
+        script = "printf 'WRAP_ABCDEFGHIJ'; sleep 30"
+        with tt.record(["/bin/sh", "-c", script], rows=4, cols=10) as rec:
+            screen = rec.screen()
+            state = screen.wait_for_text(
+                "WRAP_ABCDEFGHIJ", timeout_secs=5.0, unwrap=True
+            )
+            assert "WRAP_ABCDEFGHIJ" not in state.text
+            with pytest.raises(TimeoutError):
+                screen.wait_for_text("WRAP_ABCDEFGHIJ", timeout_secs=0.3)
 
 
 def test_action_builder_state_guarded_input() -> None:
@@ -1537,7 +1552,7 @@ async def test_semantic_preview_and_every_format_render_from_python(
     for extension, codec in [("mp4", "h264"), ("gif", "gif"), ("webm", "vp9")]:
         out = output / f"edited.{extension}"
         render = tt.video_render(
-            session, edit, out, renderer="semantic", fps=EDITING["fps"]
+            session, edit, out, renderer="semantic", fps=EDITING["fps"], sidecar=True
         )
         assert Path(render["output"]) == out
         probe = await asyncio.create_subprocess_exec(
@@ -1579,10 +1594,236 @@ async def test_semantic_preview_and_every_format_render_from_python(
             session, edit, existing, renderer="semantic", fps=EDITING["fps"]
         )
     assert existing.read_bytes() == before
-    with pytest.raises(TermtraceError, match="already exists"):
-        tt.video_render(
-            session, edit, output / "edited.gif", renderer="semantic", overwrite=True
+
+    plain = output / "plain.gif"
+    render = tt.video_render(session, edit, plain, renderer="semantic")
+    assert render["sidecar"] is None
+    assert render["artifact"] is None
+    assert not Path(f"{plain}.termtrace").exists()
+    plain.write_bytes(b"stale")
+    tt.video_render(session, edit, plain, renderer="semantic", overwrite=True)
+    assert plain.read_bytes().startswith(b"GIF89a")
+
+
+def test_frame_renders_a_png_and_rejects_invalid_settings(tmp_path: Path) -> None:
+    tt = Termtrace(binary=TERMTRACE_BIN, evidence_root=str(tmp_path / "evidence"))
+    source = tmp_path / "capture.png"
+    source.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg=="
         )
+    )
+
+    out = tmp_path / "framed" / "final.png"
+    outcome = tt.frame(
+        source,
+        out,
+        {"preset": "macos", "background": {"kind": "color", "value": "#102030"}},
+    )
+    assert Path(outcome["output"]) == out
+    assert outcome["renderer"] == "termtrace-frame-png-resvg-v1"
+    assert out.stat().st_size == outcome["byte_count"]
+    assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert outcome["settings"]["preset"] == "macos"
+    assert outcome["settings"]["background"] == {"kind": "color", "value": "#102030"}
+
+    shorthand = tt.frame(
+        source,
+        tmp_path / "framed" / "shorthand.png",
+        {"background": "#161b22", "shadow": "soft", "canvas": "16:9"},
+    )
+    assert shorthand["settings"]["background"] == {"kind": "color", "value": "#161b22"}
+    assert shorthand["settings"]["shadow"] == {"kind": "soft"}
+    assert shorthand["settings"]["canvas"] == {
+        "kind": "aspect",
+        "value": {"width": 16, "height": 9},
+    }
+    transparent = tt.frame(
+        source, tmp_path / "framed" / "transparent.png", {"background": "transparent"}
+    )
+    assert transparent["settings"]["background"] == {"kind": "transparent"}
+
+    missing_font = tmp_path / "missing-font.png"
+    with pytest.raises(TermtraceError, match="Example Missing Family 7c1d"):
+        tt.frame(
+            source,
+            missing_font,
+            {
+                "title": "Example",
+                "title_font": {"family": "Example Missing Family 7c1d"},
+            },
+        )
+    assert not missing_font.exists()
+
+    with pytest.raises(TermtraceError, match="recording screen grid"):
+        tt.frame(source, tmp_path / "cropped.png", {"crop": {"trim": True}})
+
+    with pytest.raises((TypeError, ValueError)):
+        tt.frame(source, tmp_path / "unknown-setting.png", {"unknown": True})
+
+
+def record_frame_session(tt: Termtrace, body: str) -> Path:
+    script = f"printf 'header\\nline one\\nline two\\n{body}\\nfooter\\n'; sleep 0.1"
+    with tt.record(["/bin/sh", "-c", script], rows=10, cols=40) as rec:
+        rec.wait_for_output("footer", timeout_secs=5)
+        rec.mark("snapshot")
+    return Path(rec.path)
+
+
+def test_frame_and_compare_accept_sessions_and_reject_mixed_inputs(
+    tmp_path: Path,
+) -> None:
+    tt = Termtrace(binary=TERMTRACE_BIN, evidence_root=str(tmp_path / "sessions"))
+    before = record_frame_session(tt, "line three")
+    after = record_frame_session(tt, "line three changed")
+
+    framed = tt.frame(
+        before,
+        tmp_path / "framed-session.png",
+        {"preset": "macos", "crop": {"rows": {"start": 0, "end": 6}}},
+        at="snapshot",
+    )
+    assert framed["input_kind"] == "session"
+    assert framed["at"] == "snapshot"
+    assert Path(framed["output"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    compared = tt.compare(
+        before,
+        after,
+        tmp_path / "compared.png",
+        {
+            "crop": "changed",
+            "context": 2,
+            "match_height": True,
+            "before_title": "Before",
+            "after_title": "After",
+        },
+        a_at="snapshot",
+        b_at="snapshot",
+    )
+    assert compared["input_kind"] == "session"
+    assert compared["crop"] == "changed"
+    assert Path(compared["output"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    png = tmp_path / "capture.png"
+    png.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg=="
+        )
+    )
+    with pytest.raises(TermtraceError, match="requires a session input"):
+        tt.frame(png, tmp_path / "png-at.png", {}, at="end")
+    with pytest.raises(TermtraceError, match="not one of each"):
+        tt.compare(png, before, tmp_path / "mixed.png", {})
+    with pytest.raises(TermtraceError, match="requires two session inputs"):
+        tt.compare(png, png, tmp_path / "png-changed.png", {"crop": "changed"})
+    with pytest.raises(TermtraceError):
+        tt.compare(before, after, tmp_path / "missing-marker.png", {}, a_at="missing")
+
+
+def record_video_session(tt: Termtrace, body: str) -> Path:
+    script = (
+        "printf 'header\\n'; sleep 0.2; "
+        "printf 'line one\\n'; sleep 0.2; "
+        f"printf '{body}\\n'; sleep 0.2"
+    )
+    with tt.record(["/bin/sh", "-c", script], rows=10, cols=40) as rec:
+        rec.wait_for_output("header", timeout_secs=5)
+        rec.mark("start")
+        rec.wait_for_output(body, timeout_secs=5)
+        rec.mark("end")
+    return Path(rec.path)
+
+
+def test_compare_video_renders_frames_and_rejects_invalid_settings(
+    tmp_path: Path,
+) -> None:
+    tt = Termtrace(binary=TERMTRACE_BIN, evidence_root=str(tmp_path / "sessions"))
+    before = record_video_session(tt, "last original")
+    after = record_video_session(tt, "last changed")
+
+    previews = tmp_path / "previews"
+    previews.mkdir()
+    video = tt.compare_video(
+        before,
+        after,
+        tmp_path / "compare.mp4",
+        {"match_height": True},
+        {
+            "a_from": "start",
+            "a_to": "end",
+            "b_from": "start",
+            "b_to": "end",
+            "preview_frames_dir": str(previews),
+        },
+    )
+    assert video["input_kind"] == "session"
+    assert video["fps"] == 30
+    assert video["frames"] == max(video["before_frames"], video["after_frames"])
+    assert Path(video["output"]).is_file()
+    for index in (0, video["frames"] // 2, video["frames"] - 1):
+        frame = previews / f"compare-frame-{index:03}.png"
+        assert frame.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert not list(tmp_path.glob("*.png"))
+
+    gif = tt.compare_video(
+        before, after, tmp_path / "compare.gif", {}, {"gif_loop": "once"}
+    )
+    assert gif["fps"] == 15
+    assert Path(gif["output"]).read_bytes().startswith(b"GIF89a")
+
+    png = tmp_path / "capture.png"
+    png.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg=="
+        )
+    )
+    with pytest.raises(TermtraceError, match="requires two session inputs"):
+        tt.compare_video(png, after, tmp_path / "png.mp4", {})
+    with pytest.raises(TermtraceError, match="does not support"):
+        tt.compare_video(before, after, tmp_path / "crop.mp4", {"crop": "changed"})
+    with pytest.raises(TermtraceError, match="does not support"):
+        tt.compare_video(before, after, tmp_path / "trim.mp4", {"trim_columns": True})
+
+
+def test_frame_video_frames_one_session_and_rejects_invalid_settings(
+    tmp_path: Path,
+) -> None:
+    tt = Termtrace(binary=TERMTRACE_BIN, evidence_root=str(tmp_path / "sessions"))
+    session = record_video_session(tt, "last framed")
+
+    out = tmp_path / "framed.gif"
+    video = tt.frame_video(
+        session,
+        out,
+        {"background": "#161b22", "shadow": "none"},
+        {"from": "start", "to": "end", "hold_end_ms": 200},
+    )
+    assert video["input_kind"] == "session"
+    assert video["fps"] == 15
+    assert video["from"] == "start"
+    assert video["to"] == "end"
+    assert video["width"] % 2 == 0
+    assert video["height"] % 2 == 0
+    assert video["frames"] > 0
+    assert out.read_bytes().startswith(b"GIF89a")
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "framed.gif",
+        "sessions",
+    ]
+
+    png = tmp_path / "capture.png"
+    png.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg=="
+        )
+    )
+    with pytest.raises(TermtraceError, match="requires a session input"):
+        tt.frame_video(png, tmp_path / "png.mp4", {})
+    with pytest.raises(TermtraceError, match="does not support crop"):
+        tt.frame_video(session, tmp_path / "crop.mp4", {"crop": {"trim": True}})
+    with pytest.raises(TermtraceError, match="lowercase"):
+        tt.frame_video(session, tmp_path / "framed.mov", {})
 
 
 TERMINAL_PROGRAMS = Path(__file__).resolve().parents[3] / "fixtures/programs/terminal"

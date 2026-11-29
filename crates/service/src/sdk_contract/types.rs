@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
     actions::ActOutcome,
-    artifacts::{EditSource, VideoOptions, VideoPreview, VideoRender},
+    artifacts::{
+        CompareOutcome, CompareVideoMarkers, CompareVideoOutcome, EditSource, FrameOutcome,
+        FrameVideoOptions, FrameVideoOutcome, VideoOptions, VideoPreview, VideoRender,
+    },
     assertions::{ExpectationMismatchError, MaskedSnapshotOptions},
     client::{
         ControlAcknowledgement, MarkOutcome, OriginalRecording, PointerOutcome, SessionStatus,
@@ -34,6 +37,8 @@ use serde_json::{Map, Value};
 use termtrace_model::{
     artifact::{
         bundle::{BundleManifest, BundleProfile},
+        compare::{CompareCrop, CompareLayout, CompareSettings},
+        frame::FrameSettings,
         original::OriginalCaptureStatus,
         presentation::{
             EditFailure, EditPlan, MarkerRecord, NormalizedEdit, OutputFrameSource,
@@ -140,6 +145,12 @@ catalog!(
     CaptureQuality,
     ColorState,
     CommandOutcome,
+    CompareCrop,
+    CompareLayout,
+    CompareOutcome,
+    CompareSettings,
+    CompareVideoMarkers,
+    CompareVideoOutcome,
     ControlAcknowledgement,
     ControlErrorDetails,
     CursorState,
@@ -155,6 +166,10 @@ catalog!(
     ExactPath,
     ExplainReport,
     FrameDetail,
+    FrameOutcome,
+    FrameSettings,
+    FrameVideoOptions,
+    FrameVideoOutcome,
     GarbageCollectionReport,
     LastActionAnalysis,
     LaunchOptions,

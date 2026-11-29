@@ -28,9 +28,9 @@ pub mod session {
         WindowResizeDecision, WindowResizeRecord,
     };
     pub use termtrace_model::execution::visual_profile::{
-        NativeProfileReport, NativeVisualProfile, PaddingPoints, RecordedVisualProfile,
-        SemanticPreset, SemanticVisualProfile, VisualProfile, VisualProfileFailure,
-        VisualProfileReport,
+        NativeProfileBase, NativeProfileReport, NativeVisualProfile, PaddingPoints,
+        RecordedVisualProfile, SemanticPreset, SemanticVisualProfile, VisualProfile,
+        VisualProfileFailure, VisualProfileReport,
     };
     pub use termtrace_service::client::{
         await_ready, original_capture_status, send_step_request_id, CommandPostcondition,
@@ -120,7 +120,13 @@ pub mod artifacts {
     pub use termtrace_model::artifact::bundle::{
         BundleManifest, BundleProfile, BundleVerificationPolicy,
     };
+    pub use termtrace_model::artifact::compare::{CompareCrop, CompareLayout, CompareSettings};
     pub use termtrace_model::artifact::derivative::{DerivativeFormat, GifLoop};
+    pub use termtrace_model::artifact::frame::{
+        FrameAspect, FrameBackground, FrameCanvas, FrameCrop, FrameEdge, FrameGradient,
+        FramePosition, FramePreset, FrameRowRange, FrameSettings, FrameShadow, FrameShadowLayer,
+        FrameTitleFont, FrameWindow,
+    };
     pub use termtrace_model::artifact::presentation::{
         AnnotationAnchor, AnnotationPosition, AnnotationScope, AnnotationStyle, CaptionLayout,
         ChangeMode, ChangeSource, ChangeVisualization, EditClip, EditFailure, EditFailureCode,
@@ -134,9 +140,10 @@ pub mod artifacts {
     };
     pub use termtrace_model::terminal::replay::StateSelection;
     pub use termtrace_service::artifacts::{
-        output_frames_for_source_frame, source_for_output_frame, ArtifactService, CursorStyle,
-        EditSource, VideoMode, VideoOptions, VideoOutcome, VideoPreset, VideoPreview, VideoRender,
-        VideoRenderer, VideoRequest,
+        output_frames_for_source_frame, source_for_output_frame, ArtifactService, CompareOutcome,
+        CompareVideoMarkers, CompareVideoOutcome, CursorStyle, EditSource, FrameOutcome,
+        FrameVideoOptions, FrameVideoOutcome, VideoMode, VideoOptions, VideoOutcome, VideoPreset,
+        VideoPreview, VideoRender, VideoRenderer, VideoRequest,
     };
     pub use termtrace_service::client::{Evidence, Native};
 }

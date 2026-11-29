@@ -53,6 +53,21 @@ test("screen frame geometry and text retrieval", async () => {
     }
 });
 
+test("waitForText with unwrap matches text across a soft wrap", async () => {
+    const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-unwrap-"));
+    try {
+        const tt = new Termtrace(TERMTRACE_BIN, tmpdir);
+        const rec = await tt.record(["/bin/sh", "-c", "printf 'WRAP_ABCDEFGHIJ'; sleep 30"], 4, 10);
+        const screen = rec.screen();
+        const state = await screen.waitForText("WRAP_ABCDEFGHIJ", 5000, true);
+        assert.ok(!state.text.includes("WRAP_ABCDEFGHIJ"));
+        await assert.rejects(screen.waitForText("WRAP_ABCDEFGHIJ", 300), /timed out/);
+        await rec.stop();
+    } finally {
+        fs.rmSync(tmpdir, { recursive: true, force: true });
+    }
+});
+
 test("action builder state-guarded input", async () => {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-actions-"));
     try {
@@ -1494,7 +1509,10 @@ test("semantic preview and every format render from TypeScript", async () => {
         ["webm", "vp9"],
     ]) {
         const out = path.join(output, `edited.${extension}`);
-        const render = await EDIT_TERMTRACE.videoRender(session, edit, out, options);
+        const render = await EDIT_TERMTRACE.videoRender(session, edit, out, {
+            ...options,
+            sidecar: true,
+        });
         assert.strictEqual(render.output, out);
         const probed = execFileSync(
             "ffprobe",
@@ -1534,6 +1552,15 @@ test("semantic preview and every format render from TypeScript", async () => {
         /already exists/,
     );
     assert.deepStrictEqual(fs.readFileSync(existing), before);
+
+    const plain = path.join(output, "plain.gif");
+    const render = await EDIT_TERMTRACE.videoRender(session, edit, plain, options);
+    assert.strictEqual(render.sidecar, null);
+    assert.strictEqual(render.artifact, null);
+    assert.strictEqual(fs.existsSync(`${plain}.termtrace`), false);
+    fs.writeFileSync(plain, "stale");
+    await EDIT_TERMTRACE.videoRender(session, edit, plain, { ...options, overwrite: true });
+    assert.strictEqual(fs.readFileSync(plain).subarray(0, 6).toString(), "GIF89a");
 });
 
 const TERMINAL_PROGRAMS = path.resolve(__dirname, "../../../../fixtures/programs/terminal");
@@ -1777,5 +1804,292 @@ test("discardCompleted removes only a completed session", async () => {
         assert.strictEqual(fs.existsSync(rec.path), false);
         await assert.rejects(tt.attach(rec.path));
         await assert.rejects(rec.discardCompleted());
+    });
+});
+
+test("frame writes a PNG and rejects invalid settings", async () => {
+    await withClient(async (tt, tmpdir) => {
+        const source = path.join(tmpdir, "capture.png");
+        fs.writeFileSync(
+            source,
+            Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg==",
+                "base64",
+            ),
+        );
+
+        const out = path.join(tmpdir, "framed", "final.png");
+        const outcome = await tt.frame(source, out, {
+            preset: "macos",
+            background: { kind: "color", value: "#102030" },
+        });
+        assert.strictEqual(outcome.output, out);
+        assert.strictEqual(outcome.renderer, "termtrace-frame-png-resvg-v1");
+        assert.strictEqual(fs.statSync(out).size, Number(outcome.byte_count));
+        assert.ok(
+            fs
+                .readFileSync(out)
+                .subarray(0, 8)
+                .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+        );
+        assert.strictEqual(outcome.settings.preset, "macos");
+        assert.deepStrictEqual(outcome.settings.background, { kind: "color", value: "#102030" });
+
+        const shorthand = await tt.frame(source, path.join(tmpdir, "framed", "shorthand.png"), {
+            background: "#161b22",
+            shadow: "soft",
+            canvas: "16:9",
+        });
+        assert.deepStrictEqual(shorthand.settings.background, { kind: "color", value: "#161b22" });
+        assert.deepStrictEqual(shorthand.settings.shadow, { kind: "soft" });
+        assert.deepStrictEqual(shorthand.settings.canvas, {
+            kind: "aspect",
+            value: { width: 16, height: 9 },
+        });
+        const transparent = await tt.frame(source, path.join(tmpdir, "framed", "clear.png"), {
+            background: "transparent",
+        });
+        assert.deepStrictEqual(transparent.settings.background, { kind: "transparent" });
+
+        const missingFont = path.join(tmpdir, "missing-font.png");
+        await assert.rejects(
+            tt.frame(source, missingFont, {
+                title: "Example",
+                title_font: { family: "Example Missing Family 7c1d" },
+            }),
+            /Example Missing Family 7c1d/,
+        );
+        assert.strictEqual(fs.existsSync(missingFont), false);
+
+        await assert.rejects(
+            tt.frame(source, path.join(tmpdir, "cropped.png"), { crop: { trim: true } }),
+            /recording screen grid/,
+        );
+        assert.throws(
+            () => tt.frame(source, path.join(tmpdir, "unknown-setting.png"), { unknown: true }),
+            /unknown field/,
+        );
+    });
+});
+
+async function recordFrameSession(tt, body) {
+    const script = `printf 'header\\nline one\\nline two\\n${body}\\nfooter\\n'; sleep 0.3`;
+    const rec = await tt.record(["/bin/sh", "-c", script], 10, 40);
+    await rec.screen().waitForText("footer", 5000);
+    await rec.mark("snapshot");
+    await rec.stop();
+    return rec.path;
+}
+
+test("frame and compare accept sessions and reject mixed inputs", async () => {
+    await withClient(async (tt, tmpdir) => {
+        const before = await recordFrameSession(tt, "line three");
+        const after = await recordFrameSession(tt, "line three changed");
+
+        const framedPath = path.join(tmpdir, "framed-session.png");
+        const framed = await tt.frame(
+            before,
+            framedPath,
+            { preset: "macos", crop: { rows: { start: 0, end: 6 } } },
+            { at: "snapshot" },
+        );
+        assert.strictEqual(framed.input_kind, "session");
+        assert.strictEqual(framed.at, "snapshot");
+        assert.ok(
+            fs
+                .readFileSync(framedPath)
+                .subarray(0, 8)
+                .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+        );
+
+        const comparedPath = path.join(tmpdir, "compared.png");
+        const compared = await tt.compare(
+            before,
+            after,
+            comparedPath,
+            {
+                crop: "changed",
+                context: 2,
+                match_height: true,
+                before_title: "Before",
+                after_title: "After",
+            },
+            { aAt: "snapshot", bAt: "snapshot" },
+        );
+        assert.strictEqual(compared.input_kind, "session");
+        assert.strictEqual(compared.crop, "changed");
+        assert.ok(
+            fs
+                .readFileSync(comparedPath)
+                .subarray(0, 8)
+                .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+        );
+
+        const png = path.join(tmpdir, "capture.png");
+        fs.writeFileSync(
+            png,
+            Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg==",
+                "base64",
+            ),
+        );
+        await assert.rejects(
+            tt.frame(png, path.join(tmpdir, "png-at.png"), {}, { at: "end" }),
+            /requires a session input/,
+        );
+        await assert.rejects(
+            tt.compare(png, before, path.join(tmpdir, "mixed.png"), {}),
+            /not one of each/,
+        );
+        await assert.rejects(
+            tt.compare(png, png, path.join(tmpdir, "png-changed.png"), { crop: "changed" }),
+            /requires two session inputs/,
+        );
+        await assert.rejects(
+            tt.compare(
+                before,
+                after,
+                path.join(tmpdir, "missing-marker.png"),
+                {},
+                {
+                    aAt: "missing",
+                },
+            ),
+        );
+    });
+});
+
+async function recordVideoSession(tt, body) {
+    const script = `printf 'header\\n'; sleep 0.2; printf 'line one\\n'; sleep 0.2; printf '${body}\\n'; sleep 0.2`;
+    const rec = await tt.record(["/bin/sh", "-c", script], 10, 40);
+    await rec.screen().waitForText("header", 5000);
+    await rec.mark("start");
+    await rec.screen().waitForText(body, 5000);
+    await rec.mark("end");
+    await rec.stop();
+    return rec.path;
+}
+
+test("compare video renders frames and rejects invalid settings", async () => {
+    await withClient(async (tt, tmpdir) => {
+        const before = await recordVideoSession(tt, "last original");
+        const after = await recordVideoSession(tt, "last changed");
+
+        const out = path.join(tmpdir, "compare.mp4");
+        const previews = path.join(tmpdir, "previews");
+        fs.mkdirSync(previews);
+        const video = await tt.compareVideo(
+            before,
+            after,
+            out,
+            { match_height: true },
+            {
+                a_from: "start",
+                a_to: "end",
+                b_from: "start",
+                b_to: "end",
+                preview_frames_dir: previews,
+            },
+        );
+        assert.strictEqual(video.input_kind, "session");
+        assert.strictEqual(video.fps, 30);
+        assert.strictEqual(
+            video.frames,
+            video.before_frames > video.after_frames ? video.before_frames : video.after_frames,
+        );
+        assert.ok(fs.existsSync(out));
+        for (const index of [0, Number(video.frames / 2n), Number(video.frames - 1n)]) {
+            const frame = path.join(
+                previews,
+                `compare-frame-${String(index).padStart(3, "0")}.png`,
+            );
+            assert.ok(
+                fs
+                    .readFileSync(frame)
+                    .subarray(0, 8)
+                    .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+            );
+        }
+        assert.deepStrictEqual(
+            fs.readdirSync(tmpdir).filter((name) => name.endsWith(".png")),
+            [],
+        );
+
+        const gif = await tt.compareVideo(
+            before,
+            after,
+            path.join(tmpdir, "compare.gif"),
+            {},
+            {
+                gif_loop: "once",
+            },
+        );
+        assert.strictEqual(gif.fps, 15);
+        assert.strictEqual(fs.readFileSync(gif.output).subarray(0, 6).toString(), "GIF89a");
+
+        const png = path.join(tmpdir, "capture.png");
+        fs.writeFileSync(
+            png,
+            Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg==",
+                "base64",
+            ),
+        );
+        await assert.rejects(
+            tt.compareVideo(png, after, path.join(tmpdir, "png.mp4"), {}),
+            /requires two session inputs/,
+        );
+        await assert.rejects(
+            tt.compareVideo(before, after, path.join(tmpdir, "crop.mp4"), { crop: "changed" }),
+            /does not support/,
+        );
+        await assert.rejects(
+            tt.compareVideo(before, after, path.join(tmpdir, "trim.mp4"), { trim_columns: true }),
+            /does not support/,
+        );
+    });
+});
+
+test("frame video frames one session and rejects invalid settings", async () => {
+    await withClient(async (tt, tmpdir) => {
+        const session = await recordVideoSession(tt, "last framed");
+
+        const out = path.join(tmpdir, "framed.gif");
+        const video = await tt.frameVideo(
+            session,
+            out,
+            { background: "#161b22", shadow: "none" },
+            { from: "start", to: "end", hold_end_ms: 200n },
+        );
+        assert.strictEqual(video.input_kind, "session");
+        assert.strictEqual(video.fps, 15);
+        assert.strictEqual(video.from, "start");
+        assert.strictEqual(video.to, "end");
+        assert.strictEqual(video.width % 2, 0);
+        assert.strictEqual(video.height % 2, 0);
+        assert.ok(video.frames > 0n);
+        assert.strictEqual(fs.readFileSync(out).subarray(0, 6).toString(), "GIF89a");
+        assert.deepStrictEqual(fs.readdirSync(tmpdir).sort(), ["framed.gif", "sessions"]);
+
+        const png = path.join(tmpdir, "capture.png");
+        fs.writeFileSync(
+            png,
+            Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12MUEBBgYGBgYmBgYGBgAAACagA0USDsBwAAAABJRU5ErkJggg==",
+                "base64",
+            ),
+        );
+        await assert.rejects(
+            tt.frameVideo(png, path.join(tmpdir, "png.mp4"), {}),
+            /requires a session input/,
+        );
+        await assert.rejects(
+            tt.frameVideo(session, path.join(tmpdir, "crop.mp4"), { crop: { trim: true } }),
+            /does not support crop/,
+        );
+        await assert.rejects(
+            tt.frameVideo(session, path.join(tmpdir, "framed.mov"), {}),
+            /lowercase/,
+        );
     });
 });

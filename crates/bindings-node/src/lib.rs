@@ -864,6 +864,9 @@ impl JsScreen {
 
     /// Wait until the presented screen contains the specified text pattern.
     ///
+    /// With `unwrap`, the text also matches across terminal soft wraps and across row breaks an
+    /// application inserted, where a row break and its indentation read as one space.
+    ///
     /// # Errors
     ///
     /// Fails when the session cannot be attached, the text is not presented before the timeout, or
@@ -873,6 +876,7 @@ impl JsScreen {
         &self,
         pattern: String,
         timeout_ms: Option<u32>,
+        unwrap: Option<bool>,
     ) -> napi::Result<JsResolvedState> {
         let terminal = self.terminal.clone();
         let path = self.session_path.clone();
@@ -881,6 +885,7 @@ impl JsScreen {
         return tokio::task::spawn_blocking(move || {
             let predicate = ScreenPredicate::Contains {
                 text: pattern.clone(),
+                unwrap: unwrap.unwrap_or_default(),
             };
             let outcome = terminal
                 .attach(path)

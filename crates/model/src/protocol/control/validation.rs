@@ -5,11 +5,14 @@ use super::{
     StateHashComparison,
 };
 use crate::terminal::{
-    screen::{screen_match_text, ScreenRegion},
+    screen::{screen_match_text, screen_unwrapped_text, unwrap_match_text, ScreenRegion},
     state::SemanticState,
 };
 use regex::{Regex, RegexBuilder};
-use std::{collections::BTreeMap, error::Error as StdError, fmt, ops::Range, time::Duration};
+use std::{
+    cell::OnceCell, collections::BTreeMap, error::Error as StdError, fmt, ops::Range,
+    time::Duration,
+};
 
 /// Longest server-side wait or postcondition timeout a control command may request.
 pub const MAX_CONTROL_WAIT: Duration = Duration::from_secs(3_600);
@@ -184,7 +187,9 @@ pub struct CompiledScreenPredicate {
 }
 
 impl CompiledScreenPredicate {
-    /// Byte ranges of literal or regex matches; `None` for non-text predicates.
+    /// Byte ranges of literal or regex matches in [`screen_match_text`] output; `None` for
+    /// non-text predicates. Unwrapping predicates search the unwrapped text but still report
+    /// ranges in `text`.
     pub fn text_matches(&self, text: &str) -> Option<Vec<Range<usize>>> {
         return text_matches(&self.predicate, &self.regexes, text);
     }
@@ -214,13 +219,13 @@ impl CompiledScreenPredicate {
 
     /// Evaluate against one semantic state, its viewport text, and its presented-state hash.
     pub fn matches(&self, state: &SemanticState, viewport_text: &str, state_hash: &str) -> bool {
-        return evaluate(
-            &self.predicate,
-            &self.regexes,
+        let screen = Screen {
             state,
             viewport_text,
             state_hash,
-        );
+            unwrapped: OnceCell::new(),
+        };
+        return evaluate(&self.predicate, &self.regexes, &screen);
     }
 }
 
@@ -424,8 +429,8 @@ fn check_predicate(
 
             check_predicate(predicate, depth + 1, nodes, regexes)?;
         }
-        ScreenPredicate::Contains { text }
-        | ScreenPredicate::Absent { text }
+        ScreenPredicate::Contains { text, .. }
+        | ScreenPredicate::Absent { text, .. }
         | ScreenPredicate::RowContains { text, .. }
         | ScreenPredicate::RowAbsent { text, .. } => check_text(text)?,
         ScreenPredicate::MatchesRegex { pattern } | ScreenPredicate::ExcludesRegex { pattern } => {
@@ -500,11 +505,30 @@ fn text_matches(
             matching: predicate,
             ..
         } => text_matches(predicate, regexes, text),
-        ScreenPredicate::Contains { text: needle } => Some(
+        ScreenPredicate::Contains {
+            text: needle,
+            unwrap: false,
+        } => Some(
             text.match_indices(needle)
                 .map(|(start, matched)| start..start + matched.len())
                 .collect(),
         ),
+        ScreenPredicate::Contains {
+            text: needle,
+            unwrap: true,
+        } => {
+            let (unwrapped, origins) = unwrap_match_text(text);
+            Some(
+                unwrapped
+                    .match_indices(needle.as_str())
+                    .filter_map(|(start, matched)| {
+                        let first = origins.get(start)?;
+                        let last = origins.get(start + matched.len() - 1)?;
+                        return Some(*first..*last + 1);
+                    })
+                    .collect(),
+            )
+        }
         ScreenPredicate::MatchesRegex { pattern } => regexes.get(pattern).map(|regex| {
             return regex
                 .find_iter(text)
@@ -517,9 +541,10 @@ fn text_matches(
 
 fn needs_viewport_text(predicate: &ScreenPredicate) -> bool {
     return match predicate {
-        ScreenPredicate::TextCount { .. } => true,
-        ScreenPredicate::Contains { .. }
-        | ScreenPredicate::Absent { .. }
+        ScreenPredicate::Contains { unwrap, .. } | ScreenPredicate::Absent { unwrap, .. } => {
+            !unwrap
+        }
+        ScreenPredicate::TextCount { .. }
         | ScreenPredicate::MatchesRegex { .. }
         | ScreenPredicate::ExcludesRegex { .. } => true,
         ScreenPredicate::All { predicates } | ScreenPredicate::Any { predicates } => {
@@ -535,21 +560,44 @@ fn needs_viewport_text(predicate: &ScreenPredicate) -> bool {
     };
 }
 
+struct Screen<'screen> {
+    state: &'screen SemanticState,
+    viewport_text: &'screen str,
+    state_hash: &'screen str,
+    unwrapped: OnceCell<String>,
+}
+
+impl Screen<'_> {
+    fn text(&self, unwrap: bool) -> &str {
+        if unwrap {
+            return self
+                .unwrapped
+                .get_or_init(|| return screen_unwrapped_text(self.state));
+        }
+        return self.viewport_text;
+    }
+}
+
 fn evaluate(
     predicate: &ScreenPredicate,
     regexes: &BTreeMap<String, Regex>,
-    state: &SemanticState,
-    viewport_text: &str,
-    state_hash: &str,
+    screen: &Screen<'_>,
 ) -> bool {
+    let Screen {
+        state,
+        viewport_text,
+        state_hash,
+        ..
+    } = *screen;
+
     return match predicate {
         ScreenPredicate::TextCount {
             matching: predicate,
             minimum,
         } => text_matches(predicate, regexes, &screen_match_text(state).0)
             .is_some_and(|matches| return matches.len() >= *minimum),
-        ScreenPredicate::Contains { text } => viewport_text.contains(text),
-        ScreenPredicate::Absent { text } => !viewport_text.contains(text),
+        ScreenPredicate::Contains { text, unwrap } => screen.text(*unwrap).contains(text),
+        ScreenPredicate::Absent { text, unwrap } => !screen.text(*unwrap).contains(text),
         ScreenPredicate::MatchesRegex { pattern } => regexes
             .get(pattern)
             .is_some_and(|regex| return regex.is_match(viewport_text)),
@@ -585,10 +633,10 @@ fn evaluate(
             StateHashComparison::Changed => state_hash != hash,
         },
         ScreenPredicate::All { predicates } => predicates.iter().all(|child| {
-            return evaluate(child, regexes, state, viewport_text, state_hash);
+            return evaluate(child, regexes, screen);
         }),
         ScreenPredicate::Any { predicates } => predicates.iter().any(|child| {
-            return evaluate(child, regexes, state, viewport_text, state_hash);
+            return evaluate(child, regexes, screen);
         }),
     };
 }
@@ -653,13 +701,17 @@ fn screen_mode(state: &SemanticState, mode: ScreenMode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{protocol::control::InputSequenceAtom, terminal::screen::ScreenProjectionRequest};
+    use crate::{
+        protocol::control::InputSequenceAtom,
+        terminal::screen::{text_state, ScreenProjectionRequest},
+    };
 
     const HOUR_NS: u64 = 3_600_000_000_000;
 
     fn contains(text: &str) -> ScreenPredicate {
         return ScreenPredicate::Contains {
             text: text.to_owned(),
+            unwrap: false,
         };
     }
 
@@ -916,5 +968,103 @@ mod tests {
             CommandError::MarkerLabel
         );
         assert_eq!(rejection(&mark("m".repeat(257))).code(), "invalid_marker");
+    }
+
+    fn unwrapped(predicate: &str, text: &str) -> ScreenPredicate {
+        return serde_json::from_value(serde_json::json!({
+            "predicate": predicate,
+            "text": text,
+            "unwrap": true,
+        }))
+        .expect("unwrapping predicate");
+    }
+
+    fn evaluate_on(predicate: &ScreenPredicate, state: &SemanticState) -> bool {
+        let compiled = predicate.compile().expect("valid predicate");
+        let viewport_text = state
+            .grid
+            .iter()
+            .map(|row| {
+                return row
+                    .cells
+                    .iter()
+                    .map(|cell| return cell.grapheme.as_str())
+                    .collect::<String>();
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return compiled.matches(state, &viewport_text, "");
+    }
+
+    #[test]
+    fn unwrap_defaults_to_false_and_is_omitted_when_false() {
+        for kind in ["contains", "absent"] {
+            let predicate: ScreenPredicate = serde_json::from_value(serde_json::json!({
+                "predicate": kind,
+                "text": "ready",
+            }))
+            .expect("predicate without unwrap");
+            let value = serde_json::to_value(&predicate).expect("predicate JSON");
+            assert_eq!(value.get("unwrap"), None, "{kind}");
+            assert!(!matches!(
+                predicate,
+                ScreenPredicate::Contains { unwrap: true, .. }
+                    | ScreenPredicate::Absent { unwrap: true, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn wrapped_text_matches_only_when_unwrapping() {
+        let soft = text_state(10, &[("retryAfter", true), ("Ms: 0", false)]);
+        let tui = text_state(16, &[("retryAfterMs:", false), ("    0", false)]);
+
+        for state in [&soft, &tui] {
+            assert!(!evaluate_on(&contains("retryAfterMs: 0"), state));
+            assert!(evaluate_on(
+                &unwrapped("contains", "retryAfterMs: 0"),
+                state
+            ));
+            assert!(!evaluate_on(&unwrapped("absent", "retryAfterMs: 0"), state));
+        }
+
+        let any = ScreenPredicate::Any {
+            predicates: vec![
+                contains("missing"),
+                unwrapped("contains", "retryAfterMs: 0"),
+            ],
+        };
+        assert!(evaluate_on(&any, &tui));
+    }
+
+    #[test]
+    fn unwrapped_text_counts_report_ranges_in_the_match_text() {
+        let state = text_state(
+            16,
+            &[
+                ("Token bucket", false),
+                ("  rate limiter", false),
+                ("then Token bucke", true),
+                ("t rate", false),
+                ("limiter", false),
+            ],
+        );
+        let (match_text, _starts) = screen_match_text(&state);
+        let count = ScreenPredicate::TextCount {
+            matching: Box::new(unwrapped("contains", "Token bucket rate limiter")),
+            minimum: 2,
+        }
+        .compile()
+        .expect("valid text count");
+
+        let ranges = count.text_matches(&match_text).expect("text predicate");
+        assert_eq!(ranges.len(), 2);
+        for range in ranges {
+            let original = match_text.get(range).expect("range inside the match text");
+            assert!(original.starts_with("Token"), "{original:?}");
+            assert!(original.ends_with("limiter"), "{original:?}");
+        }
+
+        assert!(evaluate_on(count.predicate(), &state));
     }
 }

@@ -15,6 +15,7 @@ termtrace-control = { version = "=0.1.2", path = "../control" }
 termtrace-evidence = { version = "=0.1.2", path = "../evidence" }
 termtrace-engine = { version = "=0.1.2", path = "../engine" }
 termtrace-media = { version = "=0.1.2", path = "../media" }
+termtrace-render = { version = "=0.1.2", path = "../render" }
 termtrace-export = { version = "=0.1.2", path = "../export" }
 termtrace-tmux = { version = "=0.1.2", path = "../tmux" }
 fs-err = "3.2.0"

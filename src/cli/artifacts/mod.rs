@@ -266,7 +266,9 @@ pub(super) fn run_video_facade(
         hold_end: arguments.hold_end,
         cursor_style: arguments.cursor_style.into(),
         gif_loop: arguments.gif_loop.map(Into::into),
-        overwrite: true,
+        frame: arguments.frame_settings,
+        sidecar: arguments.sidecar,
+        overwrite: arguments.overwrite,
         ..VideoRequest::new(resolved.path, mode)
     };
 
@@ -353,7 +355,7 @@ fn write_render(
             &serde_json::json!({
                 "kind": "video",
                 "output": path_value(output),
-                "manifest": sidecar.join("manifest.json"),
+                "manifest": sidecar.as_ref().map(|sidecar| return sidecar.join("manifest.json")),
                 "artifact_directory": sidecar,
                 "renderer": source_name(&plan.source),
                 "source_kind": match request.renderer {

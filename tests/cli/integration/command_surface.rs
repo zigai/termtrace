@@ -152,7 +152,7 @@ fn top_level_video_auto_captures_native_and_overwrites_output() {
         .arg(&session)
         .args(["-o"])
         .arg(&output)
-        .args(["--renderer", "native"])
+        .args(["--renderer", "native", "--sidecar"])
         .assert()
         .success();
 
@@ -175,14 +175,24 @@ fn top_level_video_auto_captures_native_and_overwrites_output() {
         "sidecar directory should be published"
     );
 
-    // Rerun on existing output file to verify clean overwrite without EEXIST
+    let mut refused = Command::cargo_bin("termtrace").expect("binary should build");
+    refused
+        .arg("video")
+        .arg(&session)
+        .args(["-o"])
+        .arg(&output)
+        .args(["--renderer", "native"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already exists"));
+
     let mut rerun = Command::cargo_bin("termtrace").expect("binary should build");
     rerun
         .arg("video")
         .arg(&session)
         .args(["-o"])
         .arg(&output)
-        .args(["--renderer", "native"])
+        .args(["--renderer", "native", "--overwrite"])
         .assert()
         .success();
     assert!(
@@ -206,6 +216,64 @@ fn wait_rejects_idle_options_without_idle_and_conflicting_stability() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn wait_unwrap_matches_screen_text_across_a_soft_wrap() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let termtrace = || {
+        let mut command = Command::cargo_bin("termtrace").expect("binary should build");
+        command.env("TERMTRACE_STATE_DIR", &state);
+        return command;
+    };
+    termtrace()
+        .args([
+            "record",
+            "-d",
+            "wrapped",
+            "--cols",
+            "10",
+            "--rows",
+            "4",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM; printf WRAP_ABCDEFGHIJ; while :; do sleep .1; done",
+        ])
+        .assert()
+        .success();
+
+    let wait = |flags: &[&str]| {
+        let mut command = termtrace();
+        command.args(["wait", "wrapped"]).args(flags);
+        return command.assert();
+    };
+    wait(&["--screen", "WRAP_ABCDEFGHIJ", "--unwrap", "--timeout", "5s"]).success();
+    wait(&["--screen", "WRAP_ABCDEFGHIJ", "--timeout", "300ms"]).failure();
+    wait(&["--screen-absent", "WRAP_ABCDEFGHIJ", "--timeout", "300ms"]).success();
+    wait(&[
+        "--screen-absent",
+        "WRAP_ABCDEFGHIJ",
+        "--unwrap",
+        "--timeout",
+        "300ms",
+    ])
+    .failure();
+
+    termtrace()
+        .args(["stop", "wrapped", "--wait"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn wait_unwrap_requires_a_screen_text_predicate() {
+    let mut idle = Command::cargo_bin("termtrace").expect("binary should build");
+    idle.args(["wait", "session", "--idle", "--unwrap"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--screen"));
 }
 
 #[test]
@@ -1066,6 +1134,7 @@ fn top_level_video_derivatives_use_explicit_sources_and_never_replace() {
                 "0ms",
                 "--hold-end",
                 "100ms",
+                "--sidecar",
                 "--out",
             ])
             .arg(&out)
@@ -1097,7 +1166,18 @@ fn top_level_video_derivatives_use_explicit_sources_and_never_replace() {
             .failure()
             .stderr(predicate::str::contains("already exists"));
 
-        assert_eq!(fs_err::read(out).unwrap(), bytes);
+        assert_eq!(fs_err::read(&out).unwrap(), bytes);
+
+        fs_err::write(&out, b"stale").unwrap();
+        Command::cargo_bin("termtrace")
+            .unwrap()
+            .arg("video")
+            .arg(&session)
+            .args(["--renderer", "semantic", "--overwrite", "--out"])
+            .arg(&out)
+            .assert()
+            .success();
+        assert_ne!(fs_err::read(&out).unwrap(), b"stale");
     }
 
     assert_eq!(fs_err::read_to_string(sentinel).unwrap(), "once\n");
@@ -1126,7 +1206,10 @@ fn top_level_video_derivatives_use_explicit_sources_and_never_replace() {
         .arg(&at_25)
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"fps\":25"));
+        .stdout(predicate::str::contains("\"fps\":25"))
+        .stdout(predicate::str::contains("\"artifact_directory\":null"));
+
+    assert!(!temp.path().join("semantic-25.gif.termtrace").exists());
 
     Command::cargo_bin("termtrace")
         .unwrap()

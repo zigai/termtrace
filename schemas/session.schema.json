@@ -518,6 +518,21 @@
       ],
       "type": "object"
     },
+    "NativeProfileBase": {
+      "description": "Base configuration a native profile starts from.",
+      "oneOf": [
+        {
+          "const": "default",
+          "description": "Isolated Ghostty defaults that never read the user's configuration.",
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "The user's effective Ghostty configuration, as the CLI reads it without `--ghostty-config`.",
+          "type": "string"
+        }
+      ]
+    },
     "NativeVisualProfile": {
       "additionalProperties": false,
       "description": "Native Ghostty settings. Absent fields keep the base configuration's value.",
@@ -529,12 +544,23 @@
             "null"
           ]
         },
+        "base": {
+          "$ref": "#/$defs/NativeProfileBase",
+          "description": "Base configuration the profile starts from; absent means `default`."
+        },
         "config": {
-          "description": "Absolute Ghostty config file replacing the isolated Ghostty-default base.",
+          "description": "Absolute Ghostty config file replacing the selected base.",
           "type": [
             "string",
             "null"
           ]
+        },
+        "config_lines": {
+          "description": "Ghostty config lines applied after the base and before the focused fields.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "dpi": {
           "description": "Display DPI used by every native probe, launch, and replay; 96 when absent.",

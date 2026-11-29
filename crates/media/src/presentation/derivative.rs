@@ -149,7 +149,20 @@ pub fn verify_source_selection(
 
                 let start = u64::try_from(elapsed_start * u128::from(plan.fps) / 1_000_000_000)
                     .map_err(|_error| return plan_error("source frame overflow"))?;
-                let end =
+                let duration_frames = u64::try_from(
+                    (u128::from(
+                        clip.source_range
+                            .end_monotonic_ns
+                            .saturating_sub(clip.source_range.start_monotonic_ns),
+                    ) * u128::from(plan.fps))
+                    .div_ceil(1_000_000_000),
+                )
+                .map_err(|_error| return plan_error("source frame overflow"))?;
+                let fixed_end = start
+                    .checked_add(duration_frames)
+                    .ok_or_else(|| return plan_error("source frame overflow"))?;
+
+                let capture_end =
                     u64::try_from((elapsed_end * u128::from(plan.fps)).div_ceil(1_000_000_000))
                         .map_err(|_error| return plan_error("source frame overflow"))?;
 
@@ -160,7 +173,9 @@ pub fn verify_source_selection(
                     <= u128::from(plan.fps);
 
                 if clip.source_start_frame != start
-                    || (clip.source_end_frame != end && !exact_native_boundary)
+                    || (clip.source_end_frame != fixed_end
+                        && clip.source_end_frame != capture_end
+                        && !exact_native_boundary)
                     || clip.source_end_frame > frames
                 {
                     return Err(plan_error(

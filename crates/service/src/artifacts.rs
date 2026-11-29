@@ -13,8 +13,16 @@ use termtrace_model::{
     terminal::observation::StatePoint,
 };
 
+mod compare;
+mod compare_video;
+mod frame;
+mod frame_video;
 mod video;
 
+pub use compare::CompareOutcome;
+pub use compare_video::{CompareVideoMarkers, CompareVideoOutcome};
+pub use frame::FrameOutcome;
+pub use frame_video::{FrameVideoOptions, FrameVideoOutcome};
 pub use termtrace_media::presentation::{output_frames_for_source_frame, source_for_output_frame};
 pub use video::{
     source_name, CursorStyle, EditSource, VideoMode, VideoOptions, VideoOutcome, VideoPreset,

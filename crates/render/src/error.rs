@@ -10,6 +10,11 @@ pub enum Error {
         /// Actionable rendering failure reason.
         reason: String,
     },
+    /// A framed native capture could not be rendered.
+    Frame {
+        /// Actionable rendering failure reason.
+        reason: String,
+    },
     /// A bundled font face could not be parsed.
     FontFace {
         /// Actionable rendering failure reason.
@@ -24,7 +29,13 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Render { reason } | Self::FontFace { reason, .. } => {
+            Self::Render { reason } => {
+                return write!(f, "semantic image rendering failed: {reason}");
+            }
+            Self::Frame { reason } => {
+                return write!(f, "frame rendering failed: {reason}");
+            }
+            Self::FontFace { reason, .. } => {
                 return write!(f, "semantic image rendering failed: {reason}");
             }
             Self::Format(source) => {
@@ -39,7 +50,7 @@ impl StdError for Error {
         match self {
             Self::FontFace { source, .. } => return Some(source),
             Self::Format(source) => return Some(source),
-            Self::Render { .. } => return None,
+            Self::Render { .. } | Self::Frame { .. } => return None,
         }
     }
 }
@@ -55,6 +66,12 @@ pub type Result<T, E = Error> = StdResult<T, E>;
 
 pub(super) fn render_error(reason: impl Into<String>) -> Error {
     return Error::Render {
+        reason: reason.into(),
+    };
+}
+
+pub(super) fn frame_error(reason: impl Into<String>) -> Error {
+    return Error::Frame {
         reason: reason.into(),
     };
 }

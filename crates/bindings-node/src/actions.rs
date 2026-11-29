@@ -381,16 +381,26 @@ impl JsActionBuilder {
 
     /// Wait until the screen contains the specified pattern after applying input.
     ///
+    /// With `unwrap`, the pattern also matches text wrapped across rows.
+    ///
     /// # Errors
     ///
     /// Fails with `invalid_operation` once sealed.
     #[napi]
-    pub fn until_screen(&self, pattern: String, timeout_ms: Option<u32>) -> napi::Result<&Self> {
+    pub fn until_screen(
+        &self,
+        pattern: String,
+        timeout_ms: Option<u32>,
+        unwrap: Option<bool>,
+    ) -> napi::Result<&Self> {
         let timeout = timeout_or_default(timeout_ms);
 
         return self.edit(|request| {
             request.postcondition = ActionCondition::Screen {
-                predicate: ScreenPredicate::Contains { text: pattern },
+                predicate: ScreenPredicate::Contains {
+                    text: pattern,
+                    unwrap: unwrap.unwrap_or_default(),
+                },
                 timeout,
                 settle: Duration::ZERO,
             };

@@ -2,9 +2,10 @@ use miette::{IntoDiagnostic as _, Result, WrapErr as _};
 use std::{ffi::OsStr, path::PathBuf, result::Result as StdResult, time::Duration};
 pub(super) use termtrace_engine::timeline::parse_time_offset_ns;
 use termtrace_model::{
-    execution::provenance::ProvenanceCapture, execution::session::CaptureTarget,
-    execution::visual_profile::VisualProfile, protocol::control::ScreenPredicate,
-    terminal::analysis::DiagnosticCheck, terminal::screen::ScreenRegion,
+    artifact::frame::FrameSettings, execution::provenance::ProvenanceCapture,
+    execution::session::CaptureTarget, execution::visual_profile::VisualProfile,
+    protocol::control::ScreenPredicate, terminal::analysis::DiagnosticCheck,
+    terminal::screen::ScreenRegion,
 };
 use termtrace_sdk::{defaults, events::EVENT_TYPES};
 
@@ -254,6 +255,15 @@ pub(super) fn parse_visual_profile(value: &str) -> StdResult<VisualProfile, Stri
         .map_err(|error| return error.to_string());
 }
 
+pub(super) fn parse_frame_settings(value: &str) -> StdResult<FrameSettings, String> {
+    let json = match value.strip_prefix('@') {
+        Some(path) => fs_err::read_to_string(path).map_err(|error| return error.to_string())?,
+        None => value.to_owned(),
+    };
+    return serde_json::from_str(&json)
+        .map_err(|error| return format!("invalid frame settings: {error}"));
+}
+
 pub(super) fn parse_bounded_screen_regex(value: &str) -> StdResult<String, String> {
     let predicate = ScreenPredicate::MatchesRegex {
         pattern: value.to_owned(),
@@ -280,10 +290,11 @@ pub(super) fn parse_video_output_path(value: &str) -> StdResult<PathBuf, String>
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_media_hold_duration, parse_pace_duration, parse_stability_duration,
-        parse_wait_deadline_duration,
+        parse_frame_settings, parse_media_hold_duration, parse_pace_duration,
+        parse_stability_duration, parse_wait_deadline_duration,
     };
     use std::time::Duration;
+    use termtrace_model::artifact::frame::{FrameBackground, FrameShadow};
 
     #[test]
     fn duration_parsers_enforce_domain_limits() {
@@ -301,6 +312,32 @@ mod tests {
         assert!(parse_stability_duration("invalid").is_err());
         assert!(parse_wait_deadline_duration("invalid").is_err());
         assert!(parse_media_hold_duration("invalid").is_err());
+    }
+
+    #[test]
+    fn frame_settings_parse_inline_json_or_a_named_file() {
+        let inline = parse_frame_settings(r##"{"background": "#161b22", "shadow": "soft"}"##)
+            .expect("inline frame settings");
+        assert_eq!(
+            inline.background,
+            Some(FrameBackground::Color("#161b22".to_owned()))
+        );
+        assert_eq!(inline.shadow, Some(FrameShadow::Soft));
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let file = directory.path().join("frame.json");
+        fs_err::write(&file, r#"{"radius_points": 4}"#).expect("frame settings file");
+        let named = parse_frame_settings(&format!("@{}", file.display())).expect("named file");
+        assert_eq!(named.radius_points, Some(4.0));
+
+        let missing =
+            parse_frame_settings(&format!("@{}", directory.path().join("absent").display()))
+                .expect_err("a missing file must fail");
+        assert!(missing.contains("absent"), "{missing}");
+
+        let unknown =
+            parse_frame_settings(r#"{"unknown": true}"#).expect_err("an unknown field must fail");
+        assert!(unknown.contains("invalid frame settings"), "{unknown}");
     }
 }
 

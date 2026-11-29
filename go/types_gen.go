@@ -993,6 +993,119 @@ type CommandOutcome interface {
 	isCommandOutcome()
 }
 
+// Crop applied to both capture grids.
+type CompareCrop string
+
+const (
+	CompareCropNone    CompareCrop = "none"
+	CompareCropChanged CompareCrop = "changed"
+)
+
+// Arrangement of the two compared windows.
+type CompareLayout string
+
+const (
+	CompareLayoutSide  CompareLayout = "side"
+	CompareLayoutStack CompareLayout = "stack"
+	CompareLayoutAuto  CompareLayout = "auto"
+)
+
+// Result of comparing two native captures.
+type CompareOutcome struct {
+	// Written PNG size in bytes.
+	ByteCount uint64 `json:"byte_count"`
+	// Shared grid crop.
+	Crop CompareCrop `json:"crop"`
+	// Input kind: `png` or `session`.
+	InputKind string `json:"input_kind"`
+	// Window arrangement.
+	Layout CompareLayout `json:"layout"`
+	// Written PNG path.
+	Output Path `json:"output"`
+	// Stable comparison renderer identity.
+	Renderer string `json:"renderer"`
+	// Settings used to render.
+	Settings CompareSettings `json:"settings"`
+}
+
+// Everything that controls one before/after comparison.
+type CompareSettings struct {
+	// Title above the second window.
+	AfterTitle *string `json:"after_title,omitzero"` //exhaustruct:optional
+	// Title above the first window.
+	BeforeTitle *string `json:"before_title,omitzero"` //exhaustruct:optional
+	// Collapse empty-row runs longer than this many rows.
+	CollapseBlank *int `json:"collapse_blank,omitzero"` //exhaustruct:optional
+	// Rows with content kept above and below changed rows.
+	Context *int `json:"context,omitzero"` //exhaustruct:optional
+	// Shared grid crop.
+	Crop CompareCrop `json:"crop,omitzero"` //exhaustruct:optional
+	// Frame chrome shared by both windows.
+	Frame FrameSettings `json:"frame,omitzero"` //exhaustruct:optional
+	// Empty space between the two window cards in points.
+	GapPoints *float64 `json:"gap_points,omitzero"` //exhaustruct:optional
+	// Window arrangement.
+	Layout CompareLayout `json:"layout,omitzero"` //exhaustruct:optional
+	// Pad the shorter window with its own terminal background.
+	MatchHeight bool `json:"match_height,omitzero"` //exhaustruct:optional
+	// Canvas width above which `auto` switches to stacked windows.
+	MaxWidth *int `json:"max_width,omitzero"` //exhaustruct:optional
+	// Drop trailing columns that are empty in both recording grids.
+	TrimColumns bool `json:"trim_columns,omitzero"` //exhaustruct:optional
+}
+
+// Session markers selecting each video pane's time range.
+type CompareVideoMarkers struct {
+	// First session video start marker.
+	AFrom *string `json:"a_from,omitzero"` //exhaustruct:optional
+	// First session video end marker.
+	ATo *string `json:"a_to,omitzero"` //exhaustruct:optional
+	// Second session video start marker.
+	BFrom *string `json:"b_from,omitzero"` //exhaustruct:optional
+	// Second session video end marker.
+	BTo *string `json:"b_to,omitzero"` //exhaustruct:optional
+	// Output frame rate; defaults to 15 for GIF and 30 otherwise.
+	FPS *int `json:"fps,omitzero"` //exhaustruct:optional
+	// GIF loop policy; GIF output only. Defaults to infinite.
+	GIFLoop *GifLoop `json:"gif_loop,omitzero"` //exhaustruct:optional
+	// Final-frame hold of each pane in milliseconds; defaults to none.
+	HoldEndMs *uint64 `json:"hold_end_ms,omitzero"` //exhaustruct:optional
+	// First-frame hold of each pane in milliseconds; defaults to none.
+	HoldStartMs *uint64 `json:"hold_start_ms,omitzero"` //exhaustruct:optional
+	// Directory that receives the first, middle, and last composed frames as PNGs.
+	PreviewFramesDir *Path `json:"preview_frames_dir,omitzero"` //exhaustruct:optional
+}
+
+// Result of comparing two native captures as one video.
+type CompareVideoOutcome struct {
+	// First pane start marker.
+	AFrom *string `json:"a_from,omitzero"` //exhaustruct:optional
+	// First pane end marker.
+	ATo *string `json:"a_to,omitzero"` //exhaustruct:optional
+	// Frames rendered for the second pane at its source rate.
+	AfterFrames uint64 `json:"after_frames"`
+	// Second pane start marker.
+	BFrom *string `json:"b_from,omitzero"` //exhaustruct:optional
+	// Second pane end marker.
+	BTo *string `json:"b_to,omitzero"` //exhaustruct:optional
+	// Frames rendered for the first pane at its source rate.
+	BeforeFrames uint64 `json:"before_frames"`
+	// Output frame rate.
+	FPS int `json:"fps"`
+	// Composed frame count.
+	Frames uint64 `json:"frames"`
+	// Composed height in pixels.
+	Height int `json:"height"`
+	// Input kind: always `session`.
+	InputKind string `json:"input_kind"`
+	// Written MP4, GIF, or `WebM` path.
+	Output Path `json:"output"`
+	// Stable comparison renderer identity.
+	Renderer string `json:"renderer"`
+	// Composed width in pixels.
+	Width int `json:"width"`
+}
+
 // Condition checked after input, in host millisecond units.
 type ConditionSpec interface {
 	isConditionSpec()
@@ -2375,6 +2488,14 @@ type focusParams struct {
 	Strict bool `json:"strict,omitzero"` //exhaustruct:optional
 }
 
+// Canvas aspect ratio in whole units.
+type FrameAspect struct {
+	// Aspect height.
+	Height int `json:"height"`
+	// Aspect width.
+	Width int `json:"width"`
+}
+
 // Params of assertions on one frame.
 type frameAssertionParams struct {
 	// Frame to check.
@@ -2391,6 +2512,127 @@ type frameAtParams struct {
 	Session    sessionRef     `json:"session"`
 }
 
+// Canvas fill around the window.
+//
+// Input also accepts the bare string `"transparent"` or a `#RRGGBB`/`#RRGGBBAA` color.
+type FrameBackground interface {
+	isFrameBackground()
+}
+
+// Solid `#RRGGBB` or `#RRGGBBAA` color.
+type FrameBackgroundColor struct {
+	Value string `json:"value"`
+}
+
+func (FrameBackgroundColor) isFrameBackground() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameBackgroundColor) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameBackgroundColor
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"color"`), plain(v)})
+}
+
+// Vertical gradient.
+type FrameBackgroundGradient struct {
+	Value FrameGradient `json:"value"`
+}
+
+func (FrameBackgroundGradient) isFrameBackground() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameBackgroundGradient) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameBackgroundGradient
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"gradient"`), plain(v)})
+}
+
+// Leave the canvas transparent.
+type FrameBackgroundTransparent struct {
+}
+
+func (FrameBackgroundTransparent) isFrameBackground() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameBackgroundTransparent) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameBackgroundTransparent
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"transparent"`), plain(v)})
+}
+
+// Canvas sizing rule.
+//
+// Input also accepts `"auto"`, a `"W:H"` aspect ratio, or a pixel width as an integer or a
+// decimal string.
+type FrameCanvas interface {
+	isFrameCanvas()
+}
+
+// Window plus padding, expanded to this aspect ratio.
+type FrameCanvasAspect struct {
+	Value FrameAspect `json:"value"`
+}
+
+func (FrameCanvasAspect) isFrameCanvas() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameCanvasAspect) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameCanvasAspect
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"aspect"`), plain(v)})
+}
+
+// Window plus padding on every side.
+type FrameCanvasAuto struct {
+}
+
+func (FrameCanvasAuto) isFrameCanvas() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameCanvasAuto) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameCanvasAuto
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"auto"`), plain(v)})
+}
+
+// Fixed canvas width in pixels.
+type FrameCanvasWidth struct {
+	Value int `json:"value"`
+}
+
+func (FrameCanvasWidth) isFrameCanvas() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameCanvasWidth) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameCanvasWidth
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"width"`), plain(v)})
+}
+
+// Recording grid cropped before framing.
+type FrameCrop struct {
+	// Crop the larger empty margin on each axis to the smaller one.
+	Balance bool `json:"balance,omitzero"` //exhaustruct:optional
+	// Keep at most this many rows from a run of empty rows.
+	CollapseBlank *int `json:"collapse_blank,omitzero"` //exhaustruct:optional
+	// Restrict the frame to this recorded row range.
+	Rows *FrameRowRange `json:"rows,omitzero"` //exhaustruct:optional
+	// Drop empty rows and columns at all four edges.
+	Trim bool `json:"trim,omitzero"` //exhaustruct:optional
+}
+
 // Requested rich-screen representation.
 type FrameDetail string
 
@@ -2401,11 +2643,63 @@ const (
 	FrameDetailCells FrameDetail = "cells"
 )
 
+// Thin highlight drawn inside the window edge.
+type FrameEdge struct {
+	// `#RRGGBB` or `#RRGGBBAA` edge color.
+	Color *string `json:"color,omitzero"` //exhaustruct:optional
+	// Edge width in pixels; zero disables the edge.
+	WidthPx *float64 `json:"width_px,omitzero"` //exhaustruct:optional
+}
+
+// Vertical two-color background gradient.
+type FrameGradient struct {
+	// Bottom `#RRGGBB` or `#RRGGBBAA` color.
+	Bottom string `json:"bottom"`
+	// Top `#RRGGBB` or `#RRGGBBAA` color.
+	Top string `json:"top"`
+}
+
+// Result of framing one native capture PNG.
+type FrameOutcome struct {
+	// Session state selector, or null for a PNG input.
+	At *string `json:"at,omitzero"` //exhaustruct:optional
+	// Written PNG size in bytes.
+	ByteCount uint64 `json:"byte_count"`
+	// Input kind: `png` or `session`.
+	InputKind string `json:"input_kind"`
+	// Written PNG path.
+	Output Path `json:"output"`
+	// Stable framed PNG renderer identity.
+	Renderer string `json:"renderer"`
+	// Settings used to render.
+	Settings FrameSettings `json:"settings"`
+}
+
 type frameParams struct {
 	// Detail and region; spans of the whole viewport by default.
 	Projection ProjectionSpec `json:"projection,omitzero"` //exhaustruct:optional
 	Session    sessionRef     `json:"session"`
 }
+
+// Window placement on a canvas larger than the window.
+type FramePosition string
+
+const (
+	FramePositionCenter      FramePosition = "center"
+	FramePositionTopLeft     FramePosition = "top-left"
+	FramePositionTopRight    FramePosition = "top-right"
+	FramePositionBottomLeft  FramePosition = "bottom-left"
+	FramePositionBottomRight FramePosition = "bottom-right"
+)
+
+// Preset that supplies the default frame chrome, colors, and spacing.
+type FramePreset string
+
+const (
+	FramePresetMacos      FramePreset = "macos"
+	FramePresetMacosRings FramePreset = "macos-rings"
+	FramePresetNone       FramePreset = "none"
+)
 
 type frameQueryParams struct {
 	// Frame to query.
@@ -2414,6 +2708,187 @@ type frameQueryParams struct {
 	// Strict selection; every match when absent.
 	Selection selection `json:"selection,omitzero"` //exhaustruct:optional
 }
+
+// Half-open inclusive-start, exclusive-end row range.
+type FrameRowRange struct {
+	// First dropped row.
+	End int `json:"end"`
+	// First kept row.
+	Start int `json:"start"`
+}
+
+// Everything that controls one framed capture.
+type FrameSettings struct {
+	// Canvas fill.
+	Background FrameBackground `json:"background,omitzero"` //exhaustruct:optional
+	// Canvas sizing rule.
+	Canvas FrameCanvas `json:"canvas,omitzero"` //exhaustruct:optional
+	// Recording grid crop.
+	Crop *FrameCrop `json:"crop,omitzero"` //exhaustruct:optional
+	// Capture DPI used to turn points into pixels.
+	DPI *int `json:"dpi,omitzero"` //exhaustruct:optional
+	// Inside edge highlight.
+	Edge *FrameEdge `json:"edge,omitzero"` //exhaustruct:optional
+	// Empty canvas margin in points.
+	PaddingPoints *float64 `json:"padding_points,omitzero"` //exhaustruct:optional
+	// Window placement on a fixed canvas.
+	Position *FramePosition `json:"position,omitzero"` //exhaustruct:optional
+	// Preset applied before every explicit setting.
+	Preset FramePreset `json:"preset,omitzero"` //exhaustruct:optional
+	// Window corner radius in points.
+	RadiusPoints *float64 `json:"radius_points,omitzero"` //exhaustruct:optional
+	// Shadow under the window.
+	Shadow FrameShadow `json:"shadow,omitzero"` //exhaustruct:optional
+	// Title text; omitted draws no title.
+	Title *string `json:"title,omitzero"` //exhaustruct:optional
+	// Title font, overriding the preset's font.
+	TitleFont *FrameTitleFont `json:"title_font,omitzero"` //exhaustruct:optional
+	// Title bar fill; omitted samples the capture background.
+	TitlebarColor *string `json:"titlebar_color,omitzero"` //exhaustruct:optional
+	// Window chrome, overriding the preset's chrome.
+	Window *FrameWindow `json:"window,omitzero"` //exhaustruct:optional
+}
+
+// Shadow cast by the window.
+//
+// Input also accepts the bare strings `"none"`, `"soft"`, and `"strong"`.
+type FrameShadow interface {
+	isFrameShadow()
+}
+
+// One explicit layer.
+type FrameShadowCustom struct {
+	Value FrameShadowLayer `json:"value"`
+}
+
+func (FrameShadowCustom) isFrameShadow() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameShadowCustom) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameShadowCustom
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"custom"`), plain(v)})
+}
+
+// One custom shadow layer.
+type FrameShadowLayer struct {
+	// Gaussian blur radius in points.
+	BlurPoints float64 `json:"blur_points"`
+	// Downward offset in points.
+	OffsetYPoints float64 `json:"offset_y_points"`
+	// Black shadow opacity from 0 through 1.
+	Opacity float64 `json:"opacity"`
+}
+
+// No shadow.
+type FrameShadowNone struct {
+}
+
+func (FrameShadowNone) isFrameShadow() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameShadowNone) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameShadowNone
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"none"`), plain(v)})
+}
+
+// Wide, soft shadow with a tight second layer.
+type FrameShadowSoft struct {
+}
+
+func (FrameShadowSoft) isFrameShadow() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameShadowSoft) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameShadowSoft
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"soft"`), plain(v)})
+}
+
+// Wider and darker shadow with a tight second layer.
+type FrameShadowStrong struct {
+}
+
+func (FrameShadowStrong) isFrameShadow() {}
+
+// MarshalJSONTo writes the constant members alongside the fields.
+func (v FrameShadowStrong) MarshalJSONTo(enc *jsontext.Encoder) error {
+	type plain FrameShadowStrong
+	return json.MarshalEncode(enc, struct {
+		Const0 jsontext.Value `json:"kind"`
+		plain
+	}{jsontext.Value(`"strong"`), plain(v)})
+}
+
+// Title text font.
+type FrameTitleFont struct {
+	// `#RRGGBB` or `#RRGGBBAA` text color.
+	Color *string `json:"color,omitzero"` //exhaustruct:optional
+	// Installed font family; the renderer fails when it is missing.
+	Family *string `json:"family,omitzero"` //exhaustruct:optional
+	// Font size in points.
+	SizePoints *float64 `json:"size_points,omitzero"` //exhaustruct:optional
+	// CSS font weight from 1 through 1000.
+	Weight *int `json:"weight,omitzero"` //exhaustruct:optional
+}
+
+// Time range, timing, and delivery options of a framed session video.
+type FrameVideoOptions struct {
+	// Output frame rate; defaults to 15 for GIF and 30 otherwise.
+	FPS *int `json:"fps,omitzero"` //exhaustruct:optional
+	// Video start marker.
+	From *string `json:"from,omitzero"` //exhaustruct:optional
+	// GIF loop policy; GIF output only. Defaults to infinite.
+	GIFLoop *GifLoop `json:"gif_loop,omitzero"` //exhaustruct:optional
+	// Final-frame hold in milliseconds; defaults to none.
+	HoldEndMs *uint64 `json:"hold_end_ms,omitzero"` //exhaustruct:optional
+	// First-frame hold in milliseconds; defaults to none.
+	HoldStartMs *uint64 `json:"hold_start_ms,omitzero"` //exhaustruct:optional
+	// Directory that receives the first, middle, and last composed frames as PNGs.
+	PreviewFramesDir *Path `json:"preview_frames_dir,omitzero"` //exhaustruct:optional
+	// Video end marker.
+	To *string `json:"to,omitzero"` //exhaustruct:optional
+	// Remove child-output gaps longer than two seconds.
+	TrimIdle bool `json:"trim_idle,omitzero"` //exhaustruct:optional
+}
+
+// Result of framing one session recording as a video.
+type FrameVideoOutcome struct {
+	// Output frame rate.
+	FPS int `json:"fps"`
+	// Composed frame count.
+	Frames uint64 `json:"frames"`
+	// Start marker.
+	From *string `json:"from,omitzero"` //exhaustruct:optional
+	// Composed height in pixels.
+	Height int `json:"height"`
+	// Input kind: always `session`.
+	InputKind string `json:"input_kind"`
+	// Written MP4, GIF, or `WebM` path.
+	Output Path `json:"output"`
+	// Stable framed video renderer identity.
+	Renderer string `json:"renderer"`
+	// End marker.
+	To *string `json:"to,omitzero"` //exhaustruct:optional
+	// Composed width in pixels.
+	Width int `json:"width"`
+}
+
+// Window chrome drawn around one capture.
+type FrameWindow string
+
+const (
+	FrameWindowMacos      FrameWindow = "macos"
+	FrameWindowMacosRings FrameWindow = "macos-rings"
+	FrameWindowNone       FrameWindow = "none"
+)
 
 // One completed, unregistered state-root recording eligible for explicit deletion.
 type GarbageCollectionCandidate struct {
@@ -3574,6 +4049,14 @@ const (
 	NativeEvidenceLevelFrameObserved             NativeEvidenceLevel = "frame_observed"
 )
 
+// Base configuration a native profile starts from.
+type NativeProfileBase string
+
+const (
+	NativeProfileBaseDefault NativeProfileBase = "default"
+	NativeProfileBaseUser    NativeProfileBase = "user"
+)
+
 // Native facts observed while resolving a native profile.
 type NativeProfileReport struct {
 	// Requested families Ghostty discovered under their exact names.
@@ -3598,8 +4081,12 @@ type NativeProfileReport struct {
 type NativeVisualProfile struct {
 	// Default background as `#rrggbb`.
 	Background *string `json:"background,omitzero"` //exhaustruct:optional
-	// Absolute Ghostty config file replacing the isolated Ghostty-default base.
+	// Base configuration the profile starts from; absent means `default`.
+	Base NativeProfileBase `json:"base,omitzero"` //exhaustruct:optional
+	// Absolute Ghostty config file replacing the selected base.
 	Config *string `json:"config,omitzero"` //exhaustruct:optional
+	// Ghostty config lines applied after the base and before the focused fields.
+	ConfigLines []string `json:"config_lines,omitzero"` //exhaustruct:optional
 	// Display DPI used by every native probe, launch, and replay; 96 when absent.
 	DPI *int `json:"dpi,omitzero"` //exhaustruct:optional
 	// Exact installed font family; no substitute is accepted.
@@ -4554,6 +5041,8 @@ type PresentationPlan struct {
 	Layout PresentationLayout `json:"layout"`
 	// Canonical markers mapped onto native source frames.
 	Markers []MarkerRecord `json:"markers"`
+	// Settled raw native source frame shown by each output frame.
+	NativeFrameSchedule []uint64 `json:"native_frame_schedule,omitzero"` //exhaustruct:optional
 	// Total output frames after retiming and holds.
 	OutputFrameCount uint64 `json:"output_frame_count"`
 	// Final presentation canvas height after footer and transforms.
@@ -5957,6 +6446,9 @@ type ScreenPredicate interface {
 type ScreenPredicateAbsent struct {
 	// Exact UTF-8 substring.
 	Text string `json:"text"`
+	// Match against unwrapped logical lines: soft wraps join directly and each hard row
+	// break with its surrounding indentation reads as one space.
+	Unwrap *bool `json:"unwrap,omitzero"` //exhaustruct:optional
 }
 
 func (ScreenPredicateAbsent) isScreenPredicate() {}
@@ -6008,6 +6500,9 @@ func (v ScreenPredicateAny) MarshalJSONTo(enc *jsontext.Encoder) error {
 type ScreenPredicateContains struct {
 	// Exact UTF-8 substring.
 	Text string `json:"text"`
+	// Match against unwrapped logical lines: soft wraps join directly and each hard row
+	// break with its surrounding indentation reads as one space.
+	Unwrap *bool `json:"unwrap,omitzero"` //exhaustruct:optional
 }
 
 func (ScreenPredicateContains) isScreenPredicate() {}
@@ -9030,9 +9525,11 @@ type Versions struct {
 type VideoOptions struct {
 	// Exact output frame rate; a native capture must match. Defaults to 30.
 	FPS *int `json:"fps,omitzero"` //exhaustruct:optional
+	// Frame the rendered terminal in window chrome; render only.
+	Frame *FrameSettings `json:"frame,omitzero"` //exhaustruct:optional
 	// GIF loop policy; GIF render only.
 	GIFLoop *GifLoop `json:"gif_loop,omitzero"` //exhaustruct:optional
-	// Let an MP4 render replace an existing file; render only.
+	// Let a render replace an existing output and sidecar; render only.
 	Overwrite bool `json:"overwrite,omitzero"` //exhaustruct:optional
 	// Storyboard and review-video settings; preview only.
 	Preview *PreviewOptions `json:"preview,omitzero"` //exhaustruct:optional
@@ -9040,6 +9537,8 @@ type VideoOptions struct {
 	Renderer VideoRenderer `json:"renderer"`
 	// Semantic rasterization quality; semantic renderer only.
 	SemanticRasterProfile *SemanticRasterProfile `json:"semantic_raster_profile,omitzero"` //exhaustruct:optional
+	// Keep the manifested render directory as `<out>.termtrace`; render only.
+	Sidecar bool `json:"sidecar,omitzero"` //exhaustruct:optional
 }
 
 // A rendered preview and its plan.
@@ -9054,16 +9553,17 @@ type VideoPreview struct {
 	Video Path `json:"video"`
 }
 
-// A published video, its plan, and its manifested sidecar.
+// A published video, its plan, and its manifested sidecar when one was kept.
 type VideoRender struct {
-	// Shared artifact envelope of the sidecar; present for GIF and `WebM`.
+	// Shared artifact envelope of the sidecar; present for an unframed GIF or `WebM` with a
+	// sidecar.
 	Artifact *MediaArtifactResult `json:"artifact,omitzero"` //exhaustruct:optional
 	// Published MP4, GIF, or `WebM`.
 	Output Path `json:"output"`
 	// Rendered plan.
 	Plan PresentationPlan `json:"plan"`
-	// Manifested render directory kept next to the output.
-	Sidecar Path `json:"sidecar"`
+	// Manifested render directory kept next to the output, when requested.
+	Sidecar *Path `json:"sidecar,omitzero"` //exhaustruct:optional
 }
 
 // Effective user-facing video facade settings.
@@ -9224,6 +9724,9 @@ type waitForTextParams struct {
 	Session sessionRef `json:"session"`
 	// Bound on the wait; the default wait timeout when absent.
 	TimeoutMs *uint64 `json:"timeout_ms,omitzero"` //exhaustruct:optional
+	// Also match across soft wraps and application row breaks, where a row break and its
+	// indentation read as one space.
+	Unwrap bool `json:"unwrap,omitzero"` //exhaustruct:optional
 }
 
 // Successful raw-output wait evidence.
@@ -9702,6 +10205,94 @@ func init() {
 				*v = leaf
 			default:
 				return unknownVariant("EventMetadata", selector)
+			}
+			return err
+		}),
+		json.UnmarshalFromFunc(func(dec *jsontext.Decoder, v *FrameBackground) error {
+			raw, err := readUnion(dec)
+			if raw == nil || err != nil {
+				*v = nil
+				return err
+			}
+			selector, err := unionTag(raw, "kind")
+			if err != nil {
+				return err
+			}
+			switch selector {
+			case `"transparent"`:
+				var leaf FrameBackgroundTransparent
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"color"`:
+				var leaf FrameBackgroundColor
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"gradient"`:
+				var leaf FrameBackgroundGradient
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			default:
+				return unknownVariant("FrameBackground", selector)
+			}
+			return err
+		}),
+		json.UnmarshalFromFunc(func(dec *jsontext.Decoder, v *FrameCanvas) error {
+			raw, err := readUnion(dec)
+			if raw == nil || err != nil {
+				*v = nil
+				return err
+			}
+			selector, err := unionTag(raw, "kind")
+			if err != nil {
+				return err
+			}
+			switch selector {
+			case `"auto"`:
+				var leaf FrameCanvasAuto
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"aspect"`:
+				var leaf FrameCanvasAspect
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"width"`:
+				var leaf FrameCanvasWidth
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			default:
+				return unknownVariant("FrameCanvas", selector)
+			}
+			return err
+		}),
+		json.UnmarshalFromFunc(func(dec *jsontext.Decoder, v *FrameShadow) error {
+			raw, err := readUnion(dec)
+			if raw == nil || err != nil {
+				*v = nil
+				return err
+			}
+			selector, err := unionTag(raw, "kind")
+			if err != nil {
+				return err
+			}
+			switch selector {
+			case `"none"`:
+				var leaf FrameShadowNone
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"soft"`:
+				var leaf FrameShadowSoft
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"strong"`:
+				var leaf FrameShadowStrong
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			case `"custom"`:
+				var leaf FrameShadowCustom
+				err = json.Unmarshal(raw, &leaf, decodeOptions)
+				*v = leaf
+			default:
+				return unknownVariant("FrameShadow", selector)
 			}
 			return err
 		}),

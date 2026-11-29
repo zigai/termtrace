@@ -1,13 +1,14 @@
 use super::{await_ready, client_error, LaunchSpec, Readiness, Session, SessionTarget};
 use crate::{Error, Result};
 use std::{
-    fs::OpenOptions,
+    collections::HashMap,
+    fs::{self, OpenOptions},
     io::Write as _,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::AtomicBool,
-    time::Instant,
+    sync::{atomic::AtomicBool, Mutex, OnceLock},
+    time::{Instant, SystemTime},
 };
 use termtrace_engine::recording::resolve_visual_profile;
 use termtrace_media::native_capture::preflight_visual_profile;
@@ -15,7 +16,18 @@ use termtrace_model::{
     artifact::original::CellGrid,
     execution::visual_profile::{VisualProfile, VisualProfileReport},
 };
+use termtrace_process::find_executable;
 use uuid::Uuid;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BinaryIdentity {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+static REPORTED_VERSIONS: OnceLock<Mutex<HashMap<BinaryIdentity, Option<String>>>> =
+    OnceLock::new();
 
 /// Termtrace executable and the caller-owned root for fresh canonical sessions.
 #[derive(Clone, Debug)]
@@ -61,11 +73,13 @@ impl Terminal {
     ///
     /// # Errors
     ///
-    /// Returns an error when the spec is invalid, a native visual profile does not resolve,
-    /// the recorder cannot be spawned, or it exits or misses the startup deadline without
+    /// Returns an error when the spec is invalid, the binary reports a different Termtrace
+    /// version than this library, a native visual profile does not resolve, the recorder
+    /// cannot be spawned, or it exits or misses the startup deadline without
     /// becoming reachable.
     pub fn start(&self, spec: LaunchSpec) -> Result<Session> {
         spec.validate()?;
+        check_binary_version(&self.binary, env!("CARGO_PKG_VERSION"))?;
         if let Some(profile) = &spec.visual_profile {
             resolve_visual_profile(profile, &AtomicBool::new(false))?;
         }
@@ -211,7 +225,8 @@ impl Terminal {
     ///
     /// # Errors
     ///
-    /// Returns the classified visual-profile failure, or a media error when no viewport
+    /// Returns an error when the binary reports a different Termtrace version than this
+    /// library, the classified visual-profile failure, or a media error when no viewport
     /// reproduces the grid.
     pub fn preflight_visual_profile(
         &self,
@@ -219,6 +234,8 @@ impl Terminal {
         cols: u16,
         rows: u16,
     ) -> Result<VisualProfileReport> {
+        check_binary_version(&self.binary, env!("CARGO_PKG_VERSION"))?;
+
         return preflight_visual_profile(&self.binary, profile, CellGrid { cols, rows }).map_err(
             |error| match error {
                 termtrace_media::Error::Engine(source) => return Error::Engine(source),
@@ -243,5 +260,178 @@ impl Terminal {
     /// Returns an error when the target does not resolve or cannot be attached.
     pub fn attach_target(&self, target: &SessionTarget) -> Result<Session> {
         return self.attach(target.path()?);
+    }
+}
+
+// The version is queried once per distinct executable file, so a rebuilt binary at the same
+// path is checked again. A binary that does not report `termtrace <version>` is not checked.
+pub(super) fn check_binary_version(binary: &Path, expected: &str) -> Result<()> {
+    let Some(identity) = binary_identity(binary) else {
+        return Ok(());
+    };
+    let reported = {
+        let mut versions = REPORTED_VERSIONS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|error| return error.into_inner());
+        versions
+            .entry(identity)
+            .or_insert_with(|| return reported_version(binary))
+            .clone()
+    };
+    let Some(reported) = reported else {
+        return Ok(());
+    };
+
+    if version_core(&reported) == version_core(expected) {
+        return Ok(());
+    }
+    return Err(client_error(format!(
+        "termtrace binary at {} reports version {reported}, but this library expects \
+         {expected}; rebuild the binary or point TERMTRACE_BIN at a matching one",
+        binary.display()
+    )));
+}
+
+fn binary_identity(binary: &Path) -> Option<BinaryIdentity> {
+    let resolved = if binary.components().count() > 1 {
+        binary.to_path_buf()
+    } else {
+        find_executable(binary)?
+    };
+
+    let path = fs::canonicalize(resolved).ok()?;
+    let metadata = fs::metadata(&path).ok()?;
+
+    return Some(BinaryIdentity {
+        path,
+        len: metadata.len(),
+        modified: metadata.modified().ok()?,
+    });
+}
+
+fn reported_version(binary: &Path) -> Option<String> {
+    let output = Command::new(binary)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let version = stdout
+        .lines()
+        .next()?
+        .strip_prefix("termtrace ")?
+        .split_whitespace()
+        .next()?;
+    let parts = version_core(version).split('.').collect::<Vec<_>>();
+    let semver = parts.len() == 3
+        && parts.iter().all(|part| {
+            return !part.is_empty() && part.bytes().all(|byte| return byte.is_ascii_digit());
+        });
+    return semver.then(|| return version.to_owned());
+}
+
+fn version_core(version: &str) -> &str {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    return version.split(['-', '+']).next().unwrap_or(version);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use tempfile::TempDir;
+
+    fn fake_binary(directory: &TempDir, name: &str, script: &str) -> PathBuf {
+        let path = directory.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        return path;
+    }
+
+    #[test]
+    fn a_binary_reporting_this_version_passes() {
+        let directory = TempDir::new().unwrap();
+        let expected = env!("CARGO_PKG_VERSION");
+        let binary = fake_binary(
+            &directory,
+            "termtrace",
+            &format!("printf 'termtrace {expected}\\nbuild abc\\n'"),
+        );
+
+        check_binary_version(&binary, expected).unwrap();
+    }
+
+    #[test]
+    fn a_binary_reporting_another_version_names_both_versions_and_its_path() {
+        let directory = TempDir::new().unwrap();
+        let binary = fake_binary(&directory, "termtrace", "echo 'termtrace 9.9.9'");
+
+        let error = check_binary_version(&binary, "0.1.2")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("9.9.9"), "{error}");
+        assert!(error.contains("0.1.2"), "{error}");
+        assert!(error.contains(&binary.display().to_string()), "{error}");
+        assert!(error.contains("TERMTRACE_BIN"), "{error}");
+    }
+
+    #[test]
+    fn prerelease_and_build_suffixes_do_not_count_as_a_mismatch() {
+        let directory = TempDir::new().unwrap();
+        let binary = fake_binary(&directory, "termtrace", "echo 'termtrace 0.1.2-dirty+abc'");
+        check_binary_version(&binary, "0.1.2").unwrap();
+    }
+
+    #[test]
+    fn binaries_that_do_not_report_a_termtrace_version_are_not_checked() {
+        let directory = TempDir::new().unwrap();
+        for (name, script) in [
+            ("failing", "exit 3"),
+            ("silent", "true"),
+            ("foreign", "echo 'other 9.9.9'"),
+            ("unparsed", "echo 'termtrace 05b4b62'"),
+        ] {
+            let binary = fake_binary(&directory, name, script);
+            check_binary_version(&binary, "0.1.2").unwrap();
+        }
+
+        check_binary_version(&directory.path().join("missing"), "0.1.2").unwrap();
+    }
+
+    #[test]
+    fn the_version_is_queried_once_per_binary_file() {
+        let directory = TempDir::new().unwrap();
+        let calls = directory.path().join("calls");
+        let binary = fake_binary(
+            &directory,
+            "termtrace",
+            &format!("echo call >> '{}'\necho 'termtrace 9.9.9'", calls.display()),
+        );
+
+        for _ in 0..3 {
+            check_binary_version(&binary, "0.1.2").unwrap_err();
+        }
+
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+
+        fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho call >> '{}'\necho 'termtrace 0.1.2 (rebuilt)'\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+
+        check_binary_version(&binary, "0.1.2").unwrap();
+
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "call\ncall\n");
     }
 }

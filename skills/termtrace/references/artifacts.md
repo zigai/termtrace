@@ -23,12 +23,12 @@ Choose the least-sensitive artifact that proves the requested outcome.
   strict `--edit` plan when the requested deliverable requires it. Check every
   resolved marker range, frame count, speed, hold, and source hash before
   rendering.
-- A video artifact is complete only when its source type, full render
-  configuration, plan, and provenance are retained with the validated output.
+- A video artifact is complete only when `--sidecar` keeps its source type, full
+  render configuration, plan, and provenance beside the validated output.
 - For a `record --original-native` session, render with
   `--renderer original-execution`; it uses only the captured pixels and fails when
-  they are absent. GIF/WebM envelopes record `source_kind`. The MP4 sidecar records
-  its source video path and hash; compare that hash with `visual-original/manifest.json`.
+  they are absent. With `--sidecar`, GIF and WebM envelopes record `source_kind` and the MP4
+  sidecar records its source video path and hash; compare that hash with `visual-original/manifest.json`.
 
 ## Bundles and review
 

@@ -142,6 +142,7 @@ fn modes_follow_alternate_screen_and_bracketed_paste() {
         .act(ActRequest::new().key(enter()).until_screen(
             ScreenPredicate::Contains {
                 text: "ALT".to_owned(),
+                unwrap: false,
             },
             TIMEOUT,
         ))

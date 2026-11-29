@@ -1,0 +1,598 @@
+{
+  "$defs": {
+    "FrameAspect": {
+      "additionalProperties": false,
+      "description": "Canvas aspect ratio in whole units.",
+      "properties": {
+        "height": {
+          "description": "Aspect height.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "description": "Aspect width.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "FrameBackground": {
+      "description": "Canvas fill around the window.\n\nInput also accepts the bare string `\"transparent\"` or a `#RRGGBB`/`#RRGGBBAA` color.",
+      "oneOf": [
+        {
+          "description": "Leave the canvas transparent.",
+          "properties": {
+            "kind": {
+              "const": "transparent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Solid `#RRGGBB` or `#RRGGBBAA` color.",
+          "properties": {
+            "kind": {
+              "const": "color",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Vertical gradient.",
+          "properties": {
+            "kind": {
+              "const": "gradient",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/FrameGradient"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FrameCanvas": {
+      "description": "Canvas sizing rule.\n\nInput also accepts `\"auto\"`, a `\"W:H\"` aspect ratio, or a pixel width as an integer or a\ndecimal string.",
+      "oneOf": [
+        {
+          "description": "Window plus padding on every side.",
+          "properties": {
+            "kind": {
+              "const": "auto",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Window plus padding, expanded to this aspect ratio.",
+          "properties": {
+            "kind": {
+              "const": "aspect",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/FrameAspect"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fixed canvas width in pixels.",
+          "properties": {
+            "kind": {
+              "const": "width",
+              "type": "string"
+            },
+            "value": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FrameCrop": {
+      "additionalProperties": false,
+      "description": "Recording grid cropped before framing.",
+      "properties": {
+        "balance": {
+          "default": false,
+          "description": "Crop the larger empty margin on each axis to the smaller one.",
+          "type": "boolean"
+        },
+        "collapse_blank": {
+          "default": null,
+          "description": "Keep at most this many rows from a run of empty rows.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rows": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FrameRowRange"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Restrict the frame to this recorded row range."
+        },
+        "trim": {
+          "default": false,
+          "description": "Drop empty rows and columns at all four edges.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "FrameEdge": {
+      "additionalProperties": false,
+      "description": "Thin highlight drawn inside the window edge.",
+      "properties": {
+        "color": {
+          "default": null,
+          "description": "`#RRGGBB` or `#RRGGBBAA` edge color.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "width_px": {
+          "default": null,
+          "description": "Edge width in pixels; zero disables the edge.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FrameGradient": {
+      "additionalProperties": false,
+      "description": "Vertical two-color background gradient.",
+      "properties": {
+        "bottom": {
+          "description": "Bottom `#RRGGBB` or `#RRGGBBAA` color.",
+          "type": "string"
+        },
+        "top": {
+          "description": "Top `#RRGGBB` or `#RRGGBBAA` color.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "top",
+        "bottom"
+      ],
+      "type": "object"
+    },
+    "FramePosition": {
+      "description": "Window placement on a canvas larger than the window.",
+      "oneOf": [
+        {
+          "const": "center",
+          "description": "Center on both axes.",
+          "type": "string"
+        },
+        {
+          "const": "top-left",
+          "description": "Top-left corner.",
+          "type": "string"
+        },
+        {
+          "const": "top-right",
+          "description": "Top-right corner.",
+          "type": "string"
+        },
+        {
+          "const": "bottom-left",
+          "description": "Bottom-left corner.",
+          "type": "string"
+        },
+        {
+          "const": "bottom-right",
+          "description": "Bottom-right corner.",
+          "type": "string"
+        }
+      ]
+    },
+    "FramePreset": {
+      "description": "Preset that supplies the default frame chrome, colors, and spacing.",
+      "oneOf": [
+        {
+          "const": "macos",
+          "description": "macOS window with filled traffic lights.",
+          "type": "string"
+        },
+        {
+          "const": "macos-rings",
+          "description": "macOS window with hollow traffic-light rings.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No window chrome or decoration.",
+          "type": "string"
+        }
+      ]
+    },
+    "FrameRowRange": {
+      "additionalProperties": false,
+      "description": "Half-open inclusive-start, exclusive-end row range.",
+      "properties": {
+        "end": {
+          "description": "First dropped row.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "description": "First kept row.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "FrameShadow": {
+      "description": "Shadow cast by the window.\n\nInput also accepts the bare strings `\"none\"`, `\"soft\"`, and `\"strong\"`.",
+      "oneOf": [
+        {
+          "description": "No shadow.",
+          "properties": {
+            "kind": {
+              "const": "none",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wide, soft shadow with a tight second layer.",
+          "properties": {
+            "kind": {
+              "const": "soft",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wider and darker shadow with a tight second layer.",
+          "properties": {
+            "kind": {
+              "const": "strong",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One explicit layer.",
+          "properties": {
+            "kind": {
+              "const": "custom",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/FrameShadowLayer"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FrameShadowLayer": {
+      "additionalProperties": false,
+      "description": "One custom shadow layer.",
+      "properties": {
+        "blur_points": {
+          "description": "Gaussian blur radius in points.",
+          "format": "float",
+          "type": "number"
+        },
+        "offset_y_points": {
+          "description": "Downward offset in points.",
+          "format": "float",
+          "type": "number"
+        },
+        "opacity": {
+          "description": "Black shadow opacity from 0 through 1.",
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "blur_points",
+        "offset_y_points",
+        "opacity"
+      ],
+      "type": "object"
+    },
+    "FrameTitleFont": {
+      "additionalProperties": false,
+      "description": "Title text font.",
+      "properties": {
+        "color": {
+          "default": null,
+          "description": "`#RRGGBB` or `#RRGGBBAA` text color.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "default": null,
+          "description": "Installed font family; the renderer fails when it is missing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size_points": {
+          "default": null,
+          "description": "Font size in points.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weight": {
+          "default": null,
+          "description": "CSS font weight from 1 through 1000.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FrameWindow": {
+      "description": "Window chrome drawn around one capture.",
+      "oneOf": [
+        {
+          "const": "macos",
+          "description": "Title bar with filled macOS traffic lights.",
+          "type": "string"
+        },
+        {
+          "const": "macos-rings",
+          "description": "Title bar with hollow traffic-light rings.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No title bar and no buttons.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://github.com/zigai/termtrace/schemas/frame-settings.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Everything that controls one framed capture.",
+  "properties": {
+    "background": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameBackground"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Canvas fill."
+    },
+    "canvas": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameCanvas"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Canvas sizing rule."
+    },
+    "crop": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameCrop"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Recording grid crop."
+    },
+    "dpi": {
+      "default": null,
+      "description": "Capture DPI used to turn points into pixels.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "edge": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameEdge"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Inside edge highlight."
+    },
+    "padding_points": {
+      "default": null,
+      "description": "Empty canvas margin in points.",
+      "format": "float",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "position": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FramePosition"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Window placement on a fixed canvas."
+    },
+    "preset": {
+      "$ref": "#/$defs/FramePreset",
+      "default": "macos",
+      "description": "Preset applied before every explicit setting."
+    },
+    "radius_points": {
+      "default": null,
+      "description": "Window corner radius in points.",
+      "format": "float",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "shadow": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameShadow"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Shadow under the window."
+    },
+    "title": {
+      "default": null,
+      "description": "Title text; omitted draws no title.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "title_font": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameTitleFont"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Title font, overriding the preset's font."
+    },
+    "titlebar_color": {
+      "default": null,
+      "description": "Title bar fill; omitted samples the capture background.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "window": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameWindow"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Window chrome, overriding the preset's chrome."
+    }
+  },
+  "title": "FrameSettings",
+  "type": "object"
+}

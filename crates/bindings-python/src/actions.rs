@@ -368,20 +368,26 @@ impl PyActionBuilder {
 
     /// Wait until the screen contains the specified pattern after applying input.
     ///
+    /// With `unwrap`, the pattern also matches text wrapped across rows.
+    ///
     /// # Errors
     ///
     /// Raises `ValueError` when `timeout_secs` is negative, not finite, or out of range, and
     /// `TermtraceError` (`invalid_operation`) once sealed.
-    #[pyo3(signature = (pattern, timeout_secs = None))]
+    #[pyo3(signature = (pattern, timeout_secs = None, *, unwrap = false))]
     pub fn until_screen(
         slf: PyRef<'_, Self>,
         pattern: String,
         timeout_secs: Option<f64>,
+        unwrap: bool,
     ) -> PyResult<PyRef<'_, Self>> {
         let timeout = crate::parse_timeout(timeout_secs, defaults::WAIT_TIMEOUT)?;
         return Self::edit(slf, |request| {
             request.postcondition = ActionCondition::Screen {
-                predicate: ScreenPredicate::Contains { text: pattern },
+                predicate: ScreenPredicate::Contains {
+                    text: pattern,
+                    unwrap,
+                },
                 timeout,
                 settle: Duration::ZERO,
             };

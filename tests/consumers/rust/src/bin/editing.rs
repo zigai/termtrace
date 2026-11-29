@@ -163,6 +163,7 @@ fn record(terminal: &Terminal) -> Outcome<PathBuf> {
     session.wait_screen(
         ScreenPredicate::Contains {
             text: "line 1".to_owned(),
+            unwrap: false,
         },
         Duration::ZERO,
         Duration::from_secs(5),
@@ -387,20 +388,25 @@ fn main() -> Outcome {
     };
     assert!(preview.contact_sheet.is_file());
 
+    let kept = VideoOptions {
+        sidecar: true,
+        ..semantic.clone()
+    };
     for extension in ["mp4", "gif", "webm"] {
         let out = root.join(format!("edited.{extension}"));
         let VideoOutcome::Rendered(render) = video(
             &session,
             built.clone(),
             VideoMode::Render { out: out.clone() },
-            &semantic,
+            &kept,
         )?
         else {
             return Err("render mode returned another outcome".into());
         };
         assert_eq!(render.output, out);
         assert_eq!(render.artifact.is_some(), extension != "mp4");
-        assert!(render.sidecar.join("manifest.json").is_file());
+        let sidecar = render.sidecar.ok_or("requested sidecar")?;
+        assert!(sidecar.join("manifest.json").is_file());
     }
 
     let existing = root.join("edited.mp4");

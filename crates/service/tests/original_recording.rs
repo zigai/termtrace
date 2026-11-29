@@ -858,6 +858,7 @@ fn named_background_recording_attaches_by_alias_and_exact_path_bytes() {
 fn contains(text: &str) -> ScreenPredicate {
     return ScreenPredicate::Contains {
         text: text.to_owned(),
+        unwrap: false,
     };
 }
 

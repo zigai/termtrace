@@ -28,6 +28,10 @@ use termtrace_process::{owned, poll_until, SupervisedChild};
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const VIDEO_FINAL_HOLD_MS: &str = "1500";
+// A screenshot ends its hold through the done file; this bound outlasts the stable-frame
+// capture's own timeout so playback never exits while the parent is still sampling.
+const SCREENSHOT_HOLD_BOUND_MS: &str = "60000";
 
 pub(super) struct ManagedChild {
     name: &'static str,
@@ -124,6 +128,9 @@ pub(super) fn ghostty_overrides(padding: WindowPadding) -> Vec<String> {
         "--gtk-single-instance=false",
         "--async-backend=epoll",
         "--confirm-close-surface=false",
+        "--cursor-style-blink=false",
+        "--scrollbar=never",
+        "--window-padding-balance=false",
         "--quit-after-last-window-closed=true",
         "--window-position-x=0",
         "--window-position-y=0",
@@ -140,7 +147,6 @@ pub(super) fn ghostty_overrides(padding: WindowPadding) -> Vec<String> {
         overrides.extend([
             format!("--window-padding-x={}", padding.x),
             format!("--window-padding-y={}", padding.y),
-            "--window-padding-balance=true".to_owned(),
         ]);
     }
 
@@ -256,6 +262,7 @@ pub(super) struct PlaybackFiles {
     pub(super) error: PathBuf,
     pub(super) geometry: PathBuf,
     pub(super) ready: PathBuf,
+    pub(super) done: PathBuf,
 }
 
 impl PlaybackFiles {
@@ -265,6 +272,7 @@ impl PlaybackFiles {
             error: staging.join("playback-error.json"),
             geometry: staging.join("geometry-preflight.json"),
             ready: staging.join("playback-ready"),
+            done: staging.join("playback-done"),
         };
     }
 }
@@ -312,8 +320,16 @@ pub(super) fn spawn_ghostty(
         .arg(&files.ready)
         .arg(flag(playback::START_DELAY_MS))
         .arg(if matches!(&options.kind, CaptureKind::Video) { "1500" } else { "0" })
-        .arg(flag(playback::FINAL_HOLD_MS))
-        .arg("1500");
+        .arg(flag(playback::FINAL_HOLD_MS));
+
+    if matches!(&options.kind, CaptureKind::Video) {
+        command.arg(VIDEO_FINAL_HOLD_MS);
+    } else {
+        command
+            .arg(SCREENSHOT_HOLD_BOUND_MS)
+            .arg(flag(playback::DONE_FILE))
+            .arg(&files.done);
+    }
 
     if let Some(value) = options.start_monotonic_ns {
         command.arg(flag(playback::FROM_NS)).arg(value.to_string());

@@ -181,16 +181,22 @@ class AsyncActionBuilder(Wrapper):
         return self
 
     def until_screen(
-        self, pattern: builtins.str, timeout_secs: builtins.float | None = None
+        self,
+        pattern: builtins.str,
+        timeout_secs: builtins.float | None = None,
+        *,
+        unwrap: builtins.bool = False,
     ) -> Self:
         r"""Wait until the screen contains the specified pattern after applying input.
+
+        With `unwrap`, the pattern also matches text wrapped across rows.
 
         # Errors
 
         Raises `ValueError` when `timeout_secs` is negative, not finite, or out of range, and
         `TermtraceError` (`invalid_operation`) once sealed.
         """
-        self._sync.until_screen(pattern, timeout_secs)
+        self._sync.until_screen(pattern, timeout_secs, unwrap=unwrap)
         return self
 
     def until_screen_where(
@@ -1704,9 +1710,16 @@ class AsyncScreen(Wrapper):
         return await asyncio.to_thread(lambda: self._sync.text())
 
     async def wait_for_text(
-        self, pattern: builtins.str, timeout_secs: builtins.float | None = None
+        self,
+        pattern: builtins.str,
+        timeout_secs: builtins.float | None = None,
+        *,
+        unwrap: builtins.bool = False,
     ) -> ResolvedState:
         r"""Wait until the presented screen contains the specified text pattern.
+
+        With `unwrap`, the text also matches across terminal soft wraps and across row breaks an
+        application inserted, where a row break and its indentation read as one space.
 
         # Errors
 
@@ -1715,7 +1728,7 @@ class AsyncScreen(Wrapper):
         when the session cannot be attached or the wait fails.
         """
         return await asyncio.to_thread(
-            lambda: self._sync.wait_for_text(pattern, timeout_secs)
+            lambda: self._sync.wait_for_text(pattern, timeout_secs, unwrap=unwrap)
         )
 
     async def wait_for_idle(
@@ -2349,11 +2362,13 @@ class AsyncTermtrace(Wrapper):
         fps: builtins.int | None = None,
         semantic_raster_profile: types.SemanticRasterProfile | None = None,
         gif_loop: types.GifLoop | None = None,
+        frame: types.FrameSettingsInput | None = None,
+        sidecar: builtins.bool = False,
         overwrite: builtins.bool = False,
     ) -> types.VideoRender:
         r"""Render `edit` to `out`, whose lowercase `.mp4`, `.gif`, or `.webm` extension selects
-        the format, keeping a manifested `.termtrace` sidecar beside it. An existing output
-        fails unless `overwrite` is set for an MP4; GIF and `WebM` are never replaced.
+        the format. `frame` adds window chrome, `sidecar` keeps the manifested render
+        directory as `<out>.termtrace`, and `overwrite` replaces an existing output and sidecar.
 
         # Errors
 
@@ -2368,8 +2383,97 @@ class AsyncTermtrace(Wrapper):
                 fps=fps,
                 semantic_raster_profile=semantic_raster_profile,
                 gif_loop=gif_loop,
+                frame=frame,
+                sidecar=sidecar,
                 overwrite=overwrite,
             )
+        )
+
+    async def frame(
+        self,
+        input: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.FrameSettingsInput,
+        *,
+        at: builtins.str | None = None,
+    ) -> types.FrameOutcome:
+        r"""Frame one native capture PNG, or one state of a completed session, into `output`.
+        `settings` are the frame settings, with the `macos` preset applied first. `at` selects a
+        session marker or `end` and requires a session input.
+
+        # Errors
+
+        Raises `TermtraceError` when the input cannot be read or captured, the session is
+        incomplete, the settings are invalid, the title font family is missing, rendering fails,
+        or the output cannot be written.
+        """
+        return await asyncio.to_thread(
+            lambda: self._sync.frame(input, output, settings, at=at)
+        )
+
+    async def compare(
+        self,
+        a: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        b: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.CompareSettingsInput,
+        *,
+        a_at: builtins.str | None = None,
+        b_at: builtins.str | None = None,
+    ) -> types.CompareOutcome:
+        r"""Compare two native captures, each a PNG path or a completed session path, into `output`.
+        `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
+        frame settings. `a_at` and `b_at` select session markers or `end` and require sessions.
+
+        # Errors
+
+        Raises `TermtraceError` when the inputs mix PNGs and sessions, a state selector is used
+        with a PNG, `crop: changed` has no session grids, a session is incomplete, a capture
+        fails, the settings are invalid, rendering fails, or the output cannot be written.
+        """
+        return await asyncio.to_thread(
+            lambda: self._sync.compare(a, b, output, settings, a_at=a_at, b_at=b_at)
+        )
+
+    async def compare_video(
+        self,
+        a: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        b: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.CompareSettingsInput,
+        markers: types.CompareVideoMarkersInput | None = None,
+    ) -> types.CompareVideoOutcome:
+        r"""Compare two completed sessions as one framed, side-by-side `.mp4`, `.gif`, or `.webm`
+        video. `markers` bound each pane and set the frame rate, holds, GIF loop, and
+        `preview_frames_dir`; the shorter pane holds its final frame.
+
+        # Errors
+
+        Raises `TermtraceError` for PNG inputs, a crop or column trim, an unsupported extension or frame rate,
+        unequal session DPIs, incomplete sessions, or failed capture, encoding, or publication.
+        """
+        return await asyncio.to_thread(
+            lambda: self._sync.compare_video(a, b, output, settings, markers)
+        )
+
+    async def frame_video(
+        self,
+        session: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        output: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        settings: types.FrameSettingsInput,
+        options: types.FrameVideoOptionsInput | None = None,
+    ) -> types.FrameVideoOutcome:
+        r"""Frame one completed session as an `.mp4`, `.gif`, or `.webm` video. `settings` are the
+        frame settings without a crop; `options` set the markers, frame rate, holds, idle trim,
+        GIF loop, and `preview_frames_dir`. An existing `output` is replaced.
+
+        # Errors
+
+        Raises `TermtraceError` for a PNG input, a frame crop, an unsupported extension or frame rate, an
+        incomplete session, or failed capture, encoding, or publication.
+        """
+        return await asyncio.to_thread(
+            lambda: self._sync.frame_video(session, output, settings, options)
         )
 
     async def launch(

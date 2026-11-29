@@ -476,6 +476,7 @@ mod tests {
         let timeout_ns = 3_000_000_000;
         let predicate = ScreenPredicate::Contains {
             text: "done".to_owned(),
+            unwrap: false,
         }
         .compile()
         .expect("valid test predicate");

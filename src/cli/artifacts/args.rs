@@ -1,8 +1,8 @@
 use crate::cli::{
     analysis::args::{ShowRenderer, TimeRangeArgs},
     parsers::{
-        parse_capture_target, parse_derivative_video_fps, parse_media_hold_duration,
-        parse_state_hash, parse_video_fps, parse_video_output_path,
+        parse_capture_target, parse_derivative_video_fps, parse_frame_settings,
+        parse_media_hold_duration, parse_state_hash, parse_video_fps, parse_video_output_path,
     },
 };
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
@@ -12,6 +12,7 @@ use termtrace_model::{
     artifact::{
         bundle::BundleProfile,
         derivative::GifLoop,
+        frame::FrameSettings,
         save::{SaveFormat, SemanticRasterProfile},
     },
     execution::session::CaptureTarget,
@@ -350,9 +351,18 @@ impl From<VideoCursorStyleArg> for CursorStyle {
 pub(in crate::cli) struct VideoFacadeArgs {
     /// Completed session name or canonical path.
     pub(in crate::cli) session: PathBuf,
-    /// MP4 (legacy replace), GIF or VP9 `WebM` (no-replace); retain a `.termtrace` sidecar.
+    /// MP4, GIF, or VP9 `WebM` output.
     #[arg(short, long, value_parser = parse_video_output_path)]
     pub(in crate::cli) out: Option<PathBuf>,
+    /// Keep the manifested render directory beside the output as `<OUT>.termtrace`.
+    #[arg(long, requires = "out")]
+    pub(in crate::cli) sidecar: bool,
+    /// Replace an existing output and, with `--sidecar`, an existing sidecar.
+    #[arg(long, requires = "out")]
+    pub(in crate::cli) overwrite: bool,
+    /// Frame settings JSON, or `@PATH` of a JSON file, that draw window chrome around the video.
+    #[arg(long, value_name = "JSON|@PATH", value_parser = parse_frame_settings, requires = "out")]
+    pub(in crate::cli) frame_settings: Option<FrameSettings>,
     /// Resolve and print the presentation plan without rendering.
     #[arg(long)]
     pub(in crate::cli) dry_run: bool,

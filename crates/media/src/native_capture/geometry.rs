@@ -1,4 +1,5 @@
 use super::{
+    capture::{lock, ExecutableIdentity},
     process::{
         ghostty_overrides, spawn_geometry_probe, spawn_xvfb, wait_for_json, wait_for_success,
         wait_for_x_socket, DisplayLease,
@@ -8,9 +9,17 @@ use super::{
     Error, Result, MAX_WINDOW_PADDING_POINTS, MIN_VIEWPORT_HEIGHT, MIN_VIEWPORT_WIDTH,
 };
 use crate::save::semantic_image_resource;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap, env::temp_dir, fs, path::Path, result::Result as StdResult,
-    sync::atomic::AtomicBool, time::Duration,
+    collections::HashMap,
+    env::{self, temp_dir},
+    fs::{self, DirBuilder, OpenOptions},
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
+    result::Result as StdResult,
+    sync::{atomic::AtomicBool, Mutex, OnceLock},
+    time::Duration,
 };
 use termtrace_engine::{
     analysis::profile::ResolvedGhosttyProfile,
@@ -379,9 +388,141 @@ pub fn solve_ghostty_geometry(
         PaddingSearch::Free
     };
 
-    return solve_geometry_with(required_cols, required_rows, initial, padding, |target| {
-        return probe_ghostty_geometry(helper, target, profile, dpi);
+    let key = SolveKey {
+        ghostty_executable_blake3: ExecutableIdentity::resolve("ghostty")?.blake3()?,
+        effective_config_hash: profile.provenance.effective_config_hash.clone(),
+        dpi,
+        required_cols,
+        required_rows,
+        padding_fixed: padding == PaddingSearch::Fixed,
+        initial: (
+            initial.width,
+            initial.height,
+            initial.padding.x,
+            initial.padding.y,
+        ),
+    };
+
+    let probe = |target| return probe_ghostty_geometry(helper, target, profile, dpi);
+
+    // A remembered selection only seeds the search, which still probes and verifies it live. It
+    // counts only when the search selects it again, so the selection never depends on the cache.
+    if let Some(seed) = remembered_target(&key).filter(|seed| return *seed != initial)
+        && let Ok(report) = solve_geometry_with(required_cols, required_rows, seed, padding, probe)
+        && report.selected == seed
+    {
+        return Ok(report);
+    }
+
+    let report = solve_geometry_with(required_cols, required_rows, initial, padding, probe)?;
+    remember_target(key, report.selected);
+    return Ok(report);
+}
+
+/// Inputs that determine a solver run, so an equal key selects an equal viewport.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+struct SolveKey {
+    ghostty_executable_blake3: String,
+    effective_config_hash: String,
+    dpi: Option<u32>,
+    required_cols: u16,
+    required_rows: u16,
+    padding_fixed: bool,
+    initial: (u16, u16, u16, u16),
+}
+
+#[derive(Deserialize, Serialize)]
+struct SolvedTarget {
+    key: SolveKey,
+    selected: CaptureTarget,
+}
+
+static SOLVED_TARGETS: OnceLock<Mutex<HashMap<SolveKey, CaptureTarget>>> = OnceLock::new();
+const SOLVED_TARGETS_FILE: &str = "geometry-v1.json";
+
+fn remembered_target(key: &SolveKey) -> Option<CaptureTarget> {
+    if let Some(target) = lock(&SOLVED_TARGETS).get(key) {
+        return Some(*target);
+    }
+
+    let target = read_solved_targets()
+        .into_iter()
+        .find(|entry| return entry.key == *key)?
+        .selected;
+
+    lock(&SOLVED_TARGETS).insert(key.clone(), target);
+    return Some(target);
+}
+
+fn remember_target(key: SolveKey, selected: CaptureTarget) {
+    lock(&SOLVED_TARGETS).insert(key.clone(), selected);
+
+    let Some(directory) = cache_directory() else {
+        return;
+    };
+
+    // Selections from another Ghostty executable can never match again.
+    let mut entries = read_solved_targets();
+    entries.retain(|entry| {
+        return entry.key != key
+            && entry.key.ghostty_executable_blake3 == key.ghostty_executable_blake3;
     });
+    entries.push(SolvedTarget { key, selected });
+
+    // The file only seeds later searches, so a failed write costs probes and nothing else.
+    drop(write_solved_targets(&directory, &entries));
+}
+
+fn cache_directory() -> Option<PathBuf> {
+    let root = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| return path.is_absolute())
+        .or_else(|| {
+            return env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| return path.is_absolute())
+                .map(|home| return home.join(".cache"));
+        })?;
+    return Some(root.join("termtrace"));
+}
+
+fn read_solved_targets() -> Vec<SolvedTarget> {
+    // An absent, unreadable or malformed file holds no usable seed and is rewritten on the next
+    // successful solve.
+    return cache_directory()
+        .and_then(|directory| return fs::read(directory.join(SOLVED_TARGETS_FILE)).ok())
+        .and_then(|bytes| return serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+}
+
+fn write_solved_targets(directory: &Path, entries: &[SolvedTarget]) -> io::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+
+    let staged = directory.join(format!(
+        ".{SOLVED_TARGETS_FILE}.{}.tmp",
+        uuid::Uuid::now_v7()
+    ));
+
+    let result = serde_json::to_vec(entries)
+        .map_err(io::Error::from)
+        .and_then(|bytes| {
+            return OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staged)?
+                .write_all(&bytes);
+        })
+        .and_then(|()| return fs::rename(&staged, directory.join(SOLVED_TARGETS_FILE)));
+
+    if result.is_err() {
+        drop(fs::remove_file(&staged));
+    }
+
+    return result;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

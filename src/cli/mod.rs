@@ -9,8 +9,10 @@ use tracing_subscriber::{
 mod analysis;
 mod artifacts;
 mod command;
+mod compare;
 mod control;
 mod dispatch;
+mod frame;
 mod integrity;
 mod mcp;
 mod output;

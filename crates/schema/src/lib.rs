@@ -16,8 +16,8 @@ use termtrace_model::{
 };
 use termtrace_model::{
     artifact::{
-        bundle as model_bundle, derivative, metadata as artifact, original, playback, presentation,
-        save, semantic_video, visual,
+        bundle as model_bundle, compare, derivative, frame, metadata as artifact, original,
+        playback, presentation, save, semantic_video, visual,
     },
     execution::{
         environment, event, event_log, paging, provenance, receipt, request_journal, session,
@@ -279,6 +279,12 @@ registry!(
     ),
     ("visual-manifest.schema.json",
         visual::VisualManifest
+    ),
+    ("frame-settings.schema.json",
+        frame::FrameSettings
+    ),
+    ("compare-settings.schema.json",
+        compare::CompareSettings
     ),
     ("geometry-solve-report.schema.json",
         visual::GeometrySolveReport
