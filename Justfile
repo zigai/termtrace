@@ -14,7 +14,7 @@ build: setup
 
 # Install Termtrace from this checkout
 install: setup && (report-install home_directory() / ".local/bin/termtrace")
-    TERMTRACE_BUILD_VERSION="$(git describe --tags --dirty --always)" cargo install --locked --path . --force --root "$HOME/.local"
+    TERMTRACE_BUILD_VERSION="$(git describe --tags --dirty --always)" cargo +"$(rustup show active-toolchain | cut -d' ' -f1)" install --locked --path . --force --root "$HOME/.local"
 
 # Regenerate public schemas and the generated Python, TypeScript, and Go SDK sources
 generate:
