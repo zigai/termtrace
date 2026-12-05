@@ -6,14 +6,16 @@
 
 use crate::{
     error::{frame_error, Result},
+    raster::encode_pixmap_png,
     video::{
-        check_frame_size, draw_framed_pane, even_dimension, hex, new_video_canvas, video_pane,
-        VideoFrame, VideoPanePlan, VideoPaneSpec,
+        draw_framed_pane, even_dimension, hex, video_pane, VideoCanvas, VideoFrame, VideoLayout,
+        VideoPaneSpec,
     },
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use resvg::{
-    tiny_skia::{Color, Pixmap, Transform},
+    tiny_skia::{
+        Color, GradientStop, LinearGradient, Paint, Pixmap, Point, Rect, SpreadMode, Transform,
+    },
     usvg::{
         fontdb::{Database, Family, Query, Weight},
         Options, Tree,
@@ -79,9 +81,7 @@ pub fn frame_png(request: FrameRequest<'_>) -> Result<Vec<u8>> {
     let content = prepare_content(request.capture_png, request.settings, request.grid)?;
     let frame = render_frame(&content, request.settings)?;
 
-    return frame
-        .pixmap
-        .encode_png()
+    return encode_pixmap_png(&frame.pixmap)
         .map_err(|error| return frame_error(format!("encode frame PNG: {error}")));
 }
 
@@ -101,7 +101,6 @@ pub fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
 
 /// Capture content prepared for one frame, before chrome is drawn.
 pub(crate) struct PreparedContent {
-    pub(crate) png: Vec<u8>,
     pub(crate) pixmap: Pixmap,
     pub(crate) background: Rgba,
 }
@@ -148,21 +147,9 @@ pub(crate) fn prepare_content_with_bands(
     let capture = Pixmap::decode_png(capture_png)
         .map_err(|error| return frame_error(format!("decode native capture PNG: {error}")))?;
     let background = sample_background(&capture);
-    let (png, pixmap) = frame_content(
-        capture_png,
-        capture,
-        grid,
-        settings,
-        background,
-        columns,
-        bands,
-    )?;
+    let pixmap = frame_content(capture, grid, settings, background, columns, bands)?;
 
-    return Ok(PreparedContent {
-        png,
-        pixmap,
-        background,
-    });
+    return Ok(PreparedContent { pixmap, background });
 }
 
 pub(crate) fn render_frame(
@@ -178,25 +165,30 @@ pub(crate) fn render_frame(
         title_width,
     )?;
 
-    let svg = build_svg(
-        &resolved,
-        &geometry,
-        Some((
-            &content.png,
-            content.pixmap.width(),
-            content.pixmap.height(),
-        )),
+    let chrome = chrome_layer(&resolved, &geometry)?;
+    let card = chrome.card;
+    let mut canvas = paint_background(
+        geometry.canvas_width,
+        geometry.canvas_height,
+        &resolved.background,
     )?;
-    let pixmap = rasterize_svg(&svg)?;
+
+    let pane = video_pane(
+        chrome,
+        VideoPaneSpec {
+            content_width: content.pixmap.width(),
+            content_height: content.pixmap.height(),
+            background: content.background.rgb(),
+        },
+        (0, 0),
+        geometry.canvas_width,
+        geometry.canvas_height,
+    )?;
+    draw_framed_pane(&mut canvas, &pane, &content.pixmap);
 
     return Ok(RenderedFrame {
-        pixmap,
-        card: FrameCard {
-            x: geometry.window_x,
-            y: geometry.window_y,
-            width: geometry.window_width,
-            height: geometry.window_height,
-        },
+        pixmap: canvas,
+        card,
     });
 }
 
@@ -226,8 +218,12 @@ pub(crate) fn render_chrome(
     let resolved = ResolvedSettings::resolve(settings, Rgba::WHITE)?;
     let title_width = resolved_title_width(&resolved)?;
     let geometry = FrameGeometry::new(&resolved, content_width, content_height, title_width)?;
-    let svg = build_svg(&resolved, &geometry, None)?;
-    let pixmap = rasterize_svg(&svg)?;
+    return chrome_layer(&resolved, &geometry);
+}
+
+fn chrome_layer(resolved: &ResolvedSettings, geometry: &FrameGeometry) -> Result<ChromeLayer> {
+    let svg = build_svg(resolved, geometry)?;
+    let pixmap = rasterize_svg(&svg, resolved.title_text().is_some())?;
 
     return Ok(ChromeLayer {
         pixmap,
@@ -257,8 +253,7 @@ pub fn png_background(png: &[u8]) -> Result<[u8; 3]> {
 pub struct VideoFramePlan {
     width: u32,
     height: u32,
-    background: Pixmap,
-    pane: VideoPanePlan,
+    layout: VideoLayout,
 }
 
 impl VideoFramePlan {
@@ -304,8 +299,7 @@ pub fn plan_video_frame(pane: VideoPaneSpec, settings: &FrameSettings) -> Result
     return Ok(VideoFramePlan {
         width,
         height,
-        background,
-        pane,
+        layout: VideoLayout::new(background, vec![pane])?,
     });
 }
 
@@ -315,20 +309,28 @@ pub fn plan_video_frame(pane: VideoPaneSpec, settings: &FrameSettings) -> Result
 ///
 /// Returns an error when the frame has the wrong dimensions or the canvas cannot be allocated.
 pub fn compose_single_video_frame(plan: &VideoFramePlan, frame: &VideoFrame) -> Result<VideoFrame> {
-    check_frame_size("terminal", frame, &plan.pane)?;
+    let mut canvas = VideoCanvas::new();
+    compose_single_video_frame_into(&mut canvas, plan, frame)?;
+    return canvas.into_frame();
+}
 
-    let mut canvas = new_video_canvas(&plan.background)?;
-    draw_framed_pane(&mut canvas, &plan.pane, frame);
-    return Ok(VideoFrame(canvas));
+/// Compose one framed output frame into a reusable canvas.
+///
+/// # Errors
+///
+/// Returns an error when the frame has the wrong dimensions or the canvas cannot be allocated.
+pub fn compose_single_video_frame_into(
+    canvas: &mut VideoCanvas,
+    plan: &VideoFramePlan,
+    frame: &VideoFrame,
+) -> Result<()> {
+    return plan.layout.compose(canvas, &[("terminal", frame)]);
 }
 
 fn resolved_title_width(resolved: &ResolvedSettings) -> Result<Option<f32>> {
-    let Some(title) = resolved.title.as_deref() else {
+    let Some(title) = resolved.title_text() else {
         return Ok(None);
     };
-    if resolved.window == FrameWindow::None || title.is_empty() {
-        return Ok(None);
-    }
 
     let database = system_font_database();
     require_family(database, &resolved.title_font.family)?;
@@ -352,33 +354,59 @@ pub(crate) fn render_canvas_background(
         None => ResolvedBackground::Transparent,
     };
 
+    return paint_background(width, height, &background);
+}
+
+fn paint_background(width: u32, height: u32, background: &ResolvedBackground) -> Result<Pixmap> {
     let mut pixmap =
         Pixmap::new(width, height).ok_or_else(|| return frame_error("allocate frame canvas"))?;
 
-    match &background {
-        ResolvedBackground::Transparent => return Ok(pixmap),
+    match background {
+        ResolvedBackground::Transparent => {}
         ResolvedBackground::Color(color) => {
             pixmap.fill(Color::from_rgba8(color.r, color.g, color.b, color.a));
-            return Ok(pixmap);
         }
-        ResolvedBackground::Gradient { .. } => {}
+        ResolvedBackground::Gradient { top, bottom } => {
+            let shader = LinearGradient::new(
+                Point::from_xy(0.0, 0.0),
+                Point::from_xy(0.0, pixel_extent(height)),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(top.r, top.g, top.b, top.a)),
+                    GradientStop::new(
+                        1.0,
+                        Color::from_rgba8(bottom.r, bottom.g, bottom.b, bottom.a),
+                    ),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            )
+            .ok_or_else(|| return frame_error("canvas gradient is invalid"))?;
+            let rect = Rect::from_xywh(0.0, 0.0, pixel_extent(width), pixel_extent(height))
+                .ok_or_else(|| return frame_error("canvas bounds are invalid"))?;
+
+            let paint = Paint {
+                shader,
+                ..Paint::default()
+            };
+            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
     }
 
-    let mut svg = String::new();
-    write!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
-    )?;
-    write!(svg, "<defs>")?;
-    write_background_definition(&mut svg, &background)?;
-    write!(svg, "</defs>")?;
-    write_background_fill(&mut svg, width, height, &background)?;
-    write!(svg, "</svg>")?;
-    return rasterize_svg(&svg);
+    return Ok(pixmap);
 }
 
-fn rasterize_svg(svg: &str) -> Result<Pixmap> {
-    let font_database = system_font_database();
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "canvas dimensions are validated to stay at or below 32769, so f32 is exact"
+)]
+fn pixel_extent(value: u32) -> f32 {
+    return value as f32;
+}
+
+fn rasterize_svg(svg: &str, needs_fonts: bool) -> Result<Pixmap> {
+    static NO_FONTS: LazyLock<Arc<Database>> = LazyLock::new(|| return Arc::new(Database::new()));
+
+    let font_database = if needs_fonts { system_font_database() } else { &NO_FONTS };
     let options = Options {
         fontdb: Arc::clone(font_database),
         ..Options::default()
@@ -456,6 +484,13 @@ struct ResolvedSettings {
 }
 
 impl ResolvedSettings {
+    fn title_text(&self) -> Option<&str> {
+        return self
+            .title
+            .as_deref()
+            .filter(|title| return !title.is_empty() && self.window != FrameWindow::None);
+    }
+
     fn resolve(settings: &FrameSettings, sampled: Rgba) -> Result<Self> {
         let dpi = settings.dpi.unwrap_or(144);
         let scale = point_scale(dpi)?;
@@ -846,17 +881,16 @@ fn require_family(database: &Database, family: &str) -> Result<()> {
 }
 
 fn frame_content(
-    capture_png: &[u8],
     capture: Pixmap,
     grid: Option<FrameGrid<'_>>,
     settings: &FrameSettings,
     background: Rgba,
     columns: Option<Range<u16>>,
     bands: Option<&[Range<u16>]>,
-) -> Result<(Vec<u8>, Pixmap)> {
+) -> Result<Pixmap> {
     let crop = settings.crop.filter(|crop| return !crop_is_noop(crop));
     if crop.is_none() && columns.is_none() && bands.is_none() {
-        return Ok((capture_png.to_vec(), capture));
+        return Ok(capture);
     }
 
     let grid = grid.ok_or_else(|| {
@@ -1042,11 +1076,7 @@ fn frame_content(
             .ok_or_else(|| return frame_error("frame crop row overflow"))?;
     }
 
-    let png = output
-        .encode_png()
-        .map_err(|error| return frame_error(format!("encode cropped frame PNG: {error}")))?;
-
-    return Ok((png, output));
+    return Ok(output);
 }
 
 fn crop_is_noop(crop: &FrameCrop) -> bool {
@@ -1370,11 +1400,7 @@ fn to_usize(value: u32, field: &str) -> Result<usize> {
         .map_err(|_error| return frame_error(format!("{field} does not fit usize")));
 }
 
-fn build_svg(
-    settings: &ResolvedSettings,
-    geometry: &FrameGeometry,
-    content: Option<(&[u8], u32, u32)>,
-) -> Result<String> {
+fn build_svg(settings: &ResolvedSettings, geometry: &FrameGeometry) -> Result<String> {
     let mut svg = String::new();
     let width = geometry.canvas_width;
     let height = geometry.canvas_height;
@@ -1409,10 +1435,8 @@ fn build_svg(
         )?;
     }
 
-    let cutout = content.is_none() && !settings.shadows.is_empty();
-    if content.is_some() {
-        write_background_definition(&mut svg, &settings.background)?;
-    } else if cutout {
+    let cutout = !settings.shadows.is_empty();
+    if cutout {
         // Chrome leaves the terminal area transparent for video pixels drawn beneath it; the
         // shadow must not darken them, just as opaque capture pixels hide it in a still frame.
         write!(
@@ -1425,9 +1449,6 @@ fn build_svg(
     }
 
     write!(svg, "</defs>")?;
-    if content.is_some() {
-        write_background_fill(&mut svg, width, height, &settings.background)?;
-    }
 
     if cutout {
         write!(svg, r#"<g mask="url(#terminal-cutout)">"#)?;
@@ -1462,37 +1483,21 @@ fn build_svg(
 
     let titlebar = rgb(&settings.titlebar);
     let titlebar_opacity = settings.titlebar.opacity();
-    match content {
-        Some((content_png, content_width, content_height)) => {
-            write!(
-                svg,
-                r#"<rect x="{x}" y="{y}" width="{window_width}" height="{window_height}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#
-            )?;
-            let href = STANDARD.encode(content_png);
-            write!(
-                svg,
-                r#"<image x="{x}" y="{}" width="{content_width}" height="{content_height}" preserveAspectRatio="none" image-rendering="optimizeSpeed" href="data:image/png;base64,{href}"/>"#,
-                y + geometry.bar_height
-            )?;
-        }
-        None => {
-            write!(
-                svg,
-                r#"<rect x="{x}" y="{y}" width="{window_width}" height="{}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#,
-                geometry.bar_height
-            )?;
+    write!(
+        svg,
+        r#"<rect x="{x}" y="{y}" width="{window_width}" height="{}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#,
+        geometry.bar_height
+    )?;
 
-            if window_width > geometry.content_width {
-                write!(
-                    svg,
-                    r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#,
-                    x + geometry.content_width,
-                    y + geometry.bar_height,
-                    window_width - geometry.content_width,
-                    geometry.content_height
-                )?;
-            }
-        }
+    if window_width > geometry.content_width {
+        write!(
+            svg,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#,
+            x + geometry.content_width,
+            y + geometry.bar_height,
+            window_width - geometry.content_width,
+            geometry.content_height
+        )?;
     }
 
     write!(svg, "</g>")?;
@@ -1525,48 +1530,6 @@ fn build_svg(
 
     write!(svg, "</svg>")?;
     return Ok(svg);
-}
-
-fn write_background_definition(svg: &mut String, background: &ResolvedBackground) -> Result<()> {
-    let ResolvedBackground::Gradient { top, bottom } = background else {
-        return Ok(());
-    };
-    write!(
-        svg,
-        r#"<linearGradient id="canvas-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{}" stop-opacity="{}"/><stop offset="1" stop-color="{}" stop-opacity="{}"/></linearGradient>"#,
-        rgb(top),
-        top.opacity(),
-        rgb(bottom),
-        bottom.opacity()
-    )?;
-    return Ok(());
-}
-
-fn write_background_fill(
-    svg: &mut String,
-    width: u32,
-    height: u32,
-    background: &ResolvedBackground,
-) -> Result<()> {
-    match background {
-        ResolvedBackground::Transparent => {}
-        ResolvedBackground::Color(color) => {
-            write!(
-                svg,
-                r#"<rect x="0" y="0" width="{width}" height="{height}" fill="{}" fill-opacity="{}"/>"#,
-                rgb(color),
-                color.opacity()
-            )?;
-        }
-        ResolvedBackground::Gradient { .. } => {
-            write!(
-                svg,
-                r#"<rect x="0" y="0" width="{width}" height="{height}" fill="url(#canvas-fill)"/>"#
-            )?;
-        }
-    }
-
-    return Ok(());
 }
 
 fn draw_buttons(

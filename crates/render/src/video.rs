@@ -3,10 +3,14 @@
 use crate::{
     error::{frame_error, Result},
     frame::{sample_background, ChromeLayer},
+    raster::encode_pixmap_png,
 };
 use resvg::tiny_skia::{
-    FillRule, IntSize, Mask, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
+    FillRule, IntRect, IntSize, Mask, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_LAYOUT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One terminal pane of a framed video.
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +33,15 @@ impl VideoFrame {
     ///
     /// Returns an error when the buffer size or dimensions are invalid or a pixel is transparent.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
+        return Self::from_rgba_owned(width, height, rgba.to_vec());
+    }
+
+    /// Build one opaque RGBA video frame that takes ownership of its buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the buffer size or dimensions are invalid or a pixel is transparent.
+    pub fn from_rgba_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
         let expected = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|pixels| return pixels.checked_mul(4))
@@ -52,7 +65,7 @@ impl VideoFrame {
 
         let size = IntSize::from_wh(width, height)
             .ok_or_else(|| return frame_error("video frame dimensions must be nonzero"))?;
-        let pixmap = Pixmap::from_vec(rgba.to_vec(), size)
+        let pixmap = Pixmap::from_vec(rgba, size)
             .ok_or_else(|| return frame_error("allocate video frame"))?;
         return Ok(Self(pixmap));
     }
@@ -87,10 +100,48 @@ impl VideoFrame {
     ///
     /// Returns an error when PNG encoding fails.
     pub fn png(&self) -> Result<Vec<u8>> {
-        return self
-            .0
-            .encode_png()
+        return encode_pixmap_png(&self.0)
             .map_err(|error| return frame_error(format!("encode video frame PNG: {error}")));
+    }
+}
+
+/// Reusable output surface for composed video frames.
+#[derive(Default)]
+pub struct VideoCanvas {
+    pixmap: Option<Pixmap>,
+    layout: u64,
+}
+
+impl VideoCanvas {
+    /// Create an empty canvas; the first composition allocates it.
+    #[must_use]
+    pub fn new() -> Self {
+        return Self::default();
+    }
+
+    /// Canvas width in pixels, or zero before the first composition.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        return self.pixmap.as_ref().map_or(0, Pixmap::width);
+    }
+
+    /// Canvas height in pixels, or zero before the first composition.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        return self.pixmap.as_ref().map_or(0, Pixmap::height);
+    }
+
+    /// Raw premultiplied RGBA bytes of the last composed frame for an encoder.
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        return self.pixmap.as_ref().map_or(&[], Pixmap::data);
+    }
+
+    pub(crate) fn into_frame(self) -> Result<VideoFrame> {
+        return self
+            .pixmap
+            .map(VideoFrame)
+            .ok_or_else(|| return frame_error("video canvas was never composed"));
     }
 }
 
@@ -138,20 +189,6 @@ pub(crate) fn video_pane(
     });
 }
 
-pub(crate) fn new_video_canvas(background: &Pixmap) -> Result<Pixmap> {
-    let mut canvas = Pixmap::new(background.width(), background.height())
-        .ok_or_else(|| return frame_error("allocate video frame canvas"))?;
-    canvas.draw_pixmap(
-        0,
-        0,
-        background.as_ref(),
-        &PixmapPaint::default(),
-        Transform::default(),
-        None,
-    );
-    return Ok(canvas);
-}
-
 pub(crate) fn check_frame_size(
     label: &str,
     frame: &VideoFrame,
@@ -169,11 +206,11 @@ pub(crate) fn check_frame_size(
     return Ok(());
 }
 
-pub(crate) fn draw_framed_pane(canvas: &mut Pixmap, pane: &VideoPanePlan, frame: &VideoFrame) {
+pub(crate) fn draw_framed_pane(canvas: &mut Pixmap, pane: &VideoPanePlan, content: &Pixmap) {
     canvas.draw_pixmap(
         pane.content.0,
         pane.content.1,
-        frame.0.as_ref(),
+        content.as_ref(),
         &PixmapPaint::default(),
         Transform::default(),
         pane.mask.as_ref(),
@@ -185,6 +222,410 @@ pub(crate) fn draw_framed_pane(canvas: &mut Pixmap, pane: &VideoPanePlan, frame:
         &PixmapPaint::default(),
         Transform::default(),
         None,
+    );
+}
+
+struct Interior {
+    x: usize,
+    frame_x: usize,
+    width: usize,
+    rows: Vec<(usize, usize)>,
+}
+
+struct Strip {
+    x: i32,
+    y: i32,
+    base: Pixmap,
+    masks: Vec<Option<Mask>>,
+}
+
+pub(crate) struct VideoLayout {
+    id: u64,
+    base: Pixmap,
+    panes: Vec<VideoPanePlan>,
+    interiors: Vec<Option<Interior>>,
+    strips: Vec<Strip>,
+}
+
+impl VideoLayout {
+    pub(crate) fn new(background: Pixmap, panes: Vec<VideoPanePlan>) -> Result<Self> {
+        let mut base = background.clone();
+        for pane in &panes {
+            base.draw_pixmap(
+                pane.at.0,
+                pane.at.1,
+                pane.chrome.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::default(),
+                None,
+            );
+        }
+
+        let mut interiors = Vec::with_capacity(panes.len());
+        let mut strips = Vec::new();
+
+        for index in 0..panes.len() {
+            let (interior, rects) = plan_pane(&panes, index, base.width(), base.height());
+            interiors.push(interior);
+
+            for rect in rects {
+                let base = background
+                    .clone_rect(rect)
+                    .ok_or_else(|| return frame_error("allocate video strip"))?;
+
+                let masks = panes
+                    .iter()
+                    .map(|pane| {
+                        return pane
+                            .mask
+                            .as_ref()
+                            .and_then(|mask| return crop_mask(mask, rect));
+                    })
+                    .collect();
+                strips.push(Strip {
+                    x: rect.x(),
+                    y: rect.y(),
+                    base,
+                    masks,
+                });
+            }
+        }
+
+        return Ok(Self {
+            id: NEXT_LAYOUT_ID.fetch_add(1, Ordering::Relaxed),
+            base,
+            panes,
+            interiors,
+            strips,
+        });
+    }
+
+    pub(crate) fn compose(
+        &self,
+        canvas: &mut VideoCanvas,
+        frames: &[(&str, &VideoFrame)],
+    ) -> Result<()> {
+        for (pane, (label, frame)) in self.panes.iter().zip(frames) {
+            check_frame_size(label, frame, pane)?;
+        }
+
+        match canvas.pixmap.as_mut() {
+            Some(pixmap)
+                if pixmap.width() == self.base.width() && pixmap.height() == self.base.height() =>
+            {
+                if canvas.layout != self.id {
+                    pixmap.data_mut().copy_from_slice(self.base.data());
+                }
+            }
+            _ => canvas.pixmap = Some(self.base.clone()),
+        }
+
+        canvas.layout = self.id;
+
+        let pixmap = canvas
+            .pixmap
+            .as_mut()
+            .ok_or_else(|| return frame_error("allocate video frame canvas"))?;
+
+        let stride = usize::try_from(pixmap.width())
+            .map_err(|_error| return frame_error("video canvas width does not fit usize"))?
+            * 4;
+
+        for (interior, (_, frame)) in self.interiors.iter().zip(frames) {
+            let Some(interior) = interior else {
+                continue;
+            };
+
+            let frame_stride = usize::try_from(frame.0.width())
+                .map_err(|_error| return frame_error("video frame width does not fit usize"))?
+                * 4;
+
+            let length = interior.width * 4;
+
+            for (canvas_y, frame_y) in &interior.rows {
+                let source_start = frame_y * frame_stride + interior.frame_x * 4;
+                let destination_start = canvas_y * stride + interior.x * 4;
+                let (Some(source), Some(destination)) = (
+                    frame.0.data().get(source_start..source_start + length),
+                    pixmap
+                        .data_mut()
+                        .get_mut(destination_start..destination_start + length),
+                ) else {
+                    return Err(frame_error("video interior lies outside its buffers"));
+                };
+                destination.copy_from_slice(source);
+            }
+        }
+
+        for strip in &self.strips {
+            strip.compose(&self.panes, frames, pixmap, stride)?;
+        }
+
+        return Ok(());
+    }
+}
+
+impl Strip {
+    fn compose(
+        &self,
+        panes: &[VideoPanePlan],
+        frames: &[(&str, &VideoFrame)],
+        canvas: &mut Pixmap,
+        canvas_stride: usize,
+    ) -> Result<()> {
+        let mut scratch = self.base.clone();
+
+        for ((pane, mask), (_, frame)) in panes.iter().zip(&self.masks).zip(frames) {
+            scratch.draw_pixmap(
+                pane.content.0 - self.x,
+                pane.content.1 - self.y,
+                frame.0.as_ref(),
+                &PixmapPaint::default(),
+                Transform::default(),
+                mask.as_ref(),
+            );
+            scratch.draw_pixmap(
+                pane.at.0 - self.x,
+                pane.at.1 - self.y,
+                pane.chrome.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::default(),
+                None,
+            );
+        }
+
+        let width = usize::try_from(scratch.width())
+            .map_err(|_error| return frame_error("video strip width does not fit usize"))?;
+
+        let x = usize::try_from(self.x)
+            .map_err(|_error| return frame_error("video strip lies outside the canvas"))?;
+
+        let y = usize::try_from(self.y)
+            .map_err(|_error| return frame_error("video strip lies outside the canvas"))?;
+
+        for (row, source) in scratch.data().chunks_exact(width * 4).enumerate() {
+            let start = (y + row) * canvas_stride + x * 4;
+            let destination = canvas
+                .data_mut()
+                .get_mut(start..start + width * 4)
+                .ok_or_else(|| return frame_error("video strip lies outside the canvas"))?;
+            destination.copy_from_slice(source);
+        }
+
+        return Ok(());
+    }
+}
+
+fn crop_mask(mask: &Mask, rect: IntRect) -> Option<Mask> {
+    let stride = usize::try_from(mask.width()).ok()?;
+    let x = usize::try_from(rect.x()).ok()?;
+    let y = usize::try_from(rect.y()).ok()?;
+    let width = usize::try_from(rect.width()).ok()?;
+    let height = usize::try_from(rect.height()).ok()?;
+
+    let mut data = Vec::with_capacity(width * height);
+
+    for row in y..y + height {
+        let start = row * stride + x;
+        data.extend_from_slice(mask.data().get(start..start + width)?);
+    }
+
+    return Mask::from_vec(data, IntSize::from_wh(rect.width(), rect.height())?);
+}
+
+fn visible_content(pane: &VideoPanePlan, canvas_width: u32, canvas_height: u32) -> Option<IntRect> {
+    let left = pane.content.0.max(0);
+    let top = pane.content.1.max(0);
+    let right = pane
+        .content
+        .0
+        .saturating_add(i32::try_from(pane.content_width).ok()?)
+        .min(i32::try_from(canvas_width).ok()?);
+
+    let bottom = pane
+        .content
+        .1
+        .saturating_add(i32::try_from(pane.content_height).ok()?)
+        .min(i32::try_from(canvas_height).ok()?);
+
+    return IntRect::from_xywh(
+        left,
+        top,
+        u32::try_from(right.checked_sub(left)?).ok()?,
+        u32::try_from(bottom.checked_sub(top)?).ok()?,
+    );
+}
+
+fn pixel_is_static(panes: &[VideoPanePlan], index: usize, x: i32, y: i32) -> bool {
+    for (other_index, other) in panes.iter().enumerate() {
+        if other_index != index && visible_contains(other, x, y) {
+            return false;
+        }
+
+        if other_index >= index {
+            let chrome_pixel = u32::try_from(x - other.at.0)
+                .ok()
+                .zip(u32::try_from(y - other.at.1).ok())
+                .and_then(|(chrome_x, chrome_y)| {
+                    return other.chrome.pixmap.pixel(chrome_x, chrome_y);
+                });
+
+            if chrome_pixel.is_some_and(|pixel| return pixel.alpha() != 0) {
+                return false;
+            }
+        }
+    }
+
+    let Some(pane) = panes.get(index) else {
+        return false;
+    };
+    let Some(mask) = pane.mask.as_ref() else {
+        return true;
+    };
+
+    let covered = usize::try_from(x)
+        .ok()
+        .zip(usize::try_from(y).ok())
+        .and_then(|(x, y)| {
+            let width = usize::try_from(mask.width()).ok()?;
+            return mask.data().get(y * width + x).copied();
+        });
+
+    return covered == Some(u8::MAX);
+}
+
+fn visible_contains(pane: &VideoPanePlan, x: i32, y: i32) -> bool {
+    let width = i32::try_from(pane.content_width).unwrap_or(i32::MAX);
+    let height = i32::try_from(pane.content_height).unwrap_or(i32::MAX);
+
+    return x >= pane.content.0
+        && y >= pane.content.1
+        && x < pane.content.0.saturating_add(width)
+        && y < pane.content.1.saturating_add(height);
+}
+
+fn plan_pane(
+    panes: &[VideoPanePlan],
+    index: usize,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> (Option<Interior>, Vec<IntRect>) {
+    let Some(pane) = panes.get(index) else {
+        return (None, Vec::new());
+    };
+    let Some(visible) = visible_content(pane, canvas_width, canvas_height) else {
+        return (None, Vec::new());
+    };
+
+    let mut rects = Vec::new();
+    let mut flags = Vec::new();
+    let mut good_rows = Vec::new();
+    let mut bad_run: Option<(i32, u32)> = None;
+    let mut widest_left = 0usize;
+    let mut widest_right = 0usize;
+
+    for y in visible.top()..visible.bottom() {
+        flags.clear();
+        flags.extend(
+            (visible.left()..visible.right()).map(|x| return pixel_is_static(panes, index, x, y)),
+        );
+        let width = flags.len();
+        let leading = flags.iter().take_while(|clean| return !**clean).count();
+        let trailing = flags
+            .iter()
+            .rev()
+            .take_while(|clean| return !**clean)
+            .count();
+
+        let middle_clean = leading < width
+            && flags
+                .iter()
+                .skip(leading)
+                .take(width - leading - trailing)
+                .all(|clean| return *clean);
+
+        if middle_clean {
+            widest_left = widest_left.max(leading);
+            widest_right = widest_right.max(trailing);
+            good_rows.push(y);
+
+            if let Some((start, rows)) = bad_run.take()
+                && let Some(rect) = IntRect::from_xywh(visible.left(), start, visible.width(), rows)
+            {
+                rects.push(rect);
+            }
+        } else {
+            bad_run = Some(match bad_run {
+                Some((start, rows)) => (start, rows + 1),
+                None => (y, 1),
+            });
+        }
+    }
+
+    if let Some((start, rows)) = bad_run
+        && let Some(rect) = IntRect::from_xywh(visible.left(), start, visible.width(), rows)
+    {
+        rects.push(rect);
+    }
+
+    let Ok(visible_width) = usize::try_from(visible.width()) else {
+        return (None, vec![visible]);
+    };
+
+    if good_rows.is_empty() {
+        return (None, rects);
+    }
+
+    if widest_left + widest_right >= visible_width {
+        return (None, vec![visible]);
+    }
+
+    let (Ok(left), Ok(first_x), Ok(content_y)) = (
+        usize::try_from(visible.left()),
+        usize::try_from(visible.left() - pane.content.0),
+        usize::try_from(pane.content.1),
+    ) else {
+        return (None, vec![visible]);
+    };
+
+    let rows = good_rows
+        .iter()
+        .filter_map(|y| {
+            let canvas_y = usize::try_from(*y).ok()?;
+            return Some((canvas_y, canvas_y.checked_sub(content_y)?));
+        })
+        .collect();
+
+    if let (Ok(left_width), Ok(right_width)) =
+        (u32::try_from(widest_left), u32::try_from(widest_right))
+    {
+        if left_width > 0
+            && let Some(rect) =
+                IntRect::from_xywh(visible.left(), visible.top(), left_width, visible.height())
+        {
+            rects.push(rect);
+        }
+
+        if right_width > 0
+            && let Some(rect) = IntRect::from_xywh(
+                visible.right() - i32::try_from(right_width).unwrap_or(0),
+                visible.top(),
+                right_width,
+                visible.height(),
+            )
+        {
+            rects.push(rect);
+        }
+    }
+
+    return (
+        Some(Interior {
+            x: left + widest_left,
+            frame_x: first_x + widest_left,
+            width: visible_width - widest_left - widest_right,
+            rows,
+        }),
+        rects,
     );
 }
 
@@ -273,4 +714,130 @@ pub(crate) fn round_i32(value: f32) -> Result<i32> {
 )]
 fn pixels_i32(value: i32) -> f32 {
     return value as f32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{render_canvas_background, render_chrome};
+    use termtrace_model::artifact::frame::{
+        FrameBackground, FramePreset, FrameSettings, FrameShadow,
+    };
+
+    /// Failure cases: the copied interior or a border strip differs from drawing the content
+    /// and chrome over the whole canvas, a stale pixel from the previous frame survives in a
+    /// reused canvas, or overlapping panes composite in the wrong order.
+    fn frame(width: u32, height: u32, seed: u8) -> VideoFrame {
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let [x, y] = [x, y].map(|value| return u8::try_from(value % 251).unwrap_or(0));
+                rgba.extend_from_slice(&[
+                    x.wrapping_mul(7).wrapping_add(seed),
+                    y.wrapping_mul(5),
+                    x ^ y,
+                    u8::MAX,
+                ]);
+            }
+        }
+        return VideoFrame::from_rgba_owned(width, height, rgba).expect("test video frame");
+    }
+
+    fn settings(preset: FramePreset) -> FrameSettings {
+        return FrameSettings {
+            preset,
+            shadow: Some(FrameShadow::Strong),
+            background: Some(FrameBackground::Color("#336699".to_owned())),
+            radius_points: Some(9.0),
+            ..FrameSettings::default()
+        };
+    }
+
+    type Placement = ((u32, u32), (i32, i32));
+
+    fn panes(
+        settings: &FrameSettings,
+        canvas: (u32, u32),
+        placements: &[Placement],
+    ) -> Vec<VideoPanePlan> {
+        return placements
+            .iter()
+            .map(|((width, height), at)| {
+                let chrome = render_chrome(*width, *height, settings).expect("test chrome");
+                let spec = VideoPaneSpec {
+                    content_width: *width,
+                    content_height: *height,
+                    background: [0, 0, 0],
+                };
+                return video_pane(chrome, spec, *at, canvas.0, canvas.1).expect("test pane");
+            })
+            .collect();
+    }
+
+    fn assert_matches_whole_canvas_drawing(
+        settings: &FrameSettings,
+        canvas: (u32, u32),
+        placements: &[Placement],
+    ) {
+        let background = || {
+            return render_canvas_background(canvas.0, canvas.1, settings)
+                .expect("test background");
+        };
+        let layout = VideoLayout::new(background(), panes(settings, canvas, placements))
+            .expect("test layout");
+        let reference_panes = panes(settings, canvas, placements);
+        let mut output = VideoCanvas::new();
+
+        for seed in [3u8, 90] {
+            let frames: Vec<_> = placements
+                .iter()
+                .map(|((width, height), _)| return frame(*width, *height, seed))
+                .collect();
+            let inputs: Vec<_> = frames.iter().map(|frame| return ("pane", frame)).collect();
+            layout.compose(&mut output, &inputs).expect("compose frame");
+
+            let mut expected = background();
+            for (pane, frame) in reference_panes.iter().zip(&frames) {
+                draw_framed_pane(&mut expected, pane, &frame.0);
+            }
+
+            assert_eq!(output.rgba(), expected.data());
+        }
+    }
+
+    #[test]
+    fn single_pane_matches_drawing_over_the_whole_canvas() {
+        assert_matches_whole_canvas_drawing(
+            &settings(FramePreset::Macos),
+            (400, 300),
+            &[((300, 200), (30, 20))],
+        );
+    }
+
+    #[test]
+    fn windowless_rounded_corners_cut_the_content() {
+        assert_matches_whole_canvas_drawing(
+            &settings(FramePreset::None),
+            (240, 180),
+            &[((200, 140), (20, 20))],
+        );
+    }
+
+    #[test]
+    fn overlapping_panes_composite_in_order() {
+        assert_matches_whole_canvas_drawing(
+            &settings(FramePreset::Macos),
+            (520, 260),
+            &[((200, 140), (10, 20)), ((200, 140), (240, 50))],
+        );
+    }
+
+    #[test]
+    fn panes_clipped_by_the_canvas_match_whole_canvas_drawing() {
+        assert_matches_whole_canvas_drawing(
+            &settings(FramePreset::Macos),
+            (260, 200),
+            &[((220, 160), (-40, -10)), ((220, 160), (150, 90))],
+        );
+    }
 }

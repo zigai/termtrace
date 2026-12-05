@@ -6,9 +6,10 @@ use crate::{
         cell_is_empty, point_scale, prepare_content_with_bands, render_canvas_background,
         render_chrome, render_frame, FrameCard, FrameGrid, PreparedContent,
     },
+    raster::encode_pixmap_png,
     video::{
-        check_frame_size, draw_framed_pane, even_dimension, hex, new_video_canvas, round_i32,
-        video_pane, VideoFrame, VideoPanePlan, VideoPaneSpec,
+        even_dimension, hex, round_i32, video_pane, VideoCanvas, VideoFrame, VideoLayout,
+        VideoPaneSpec,
     },
 };
 use resvg::tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
@@ -126,8 +127,7 @@ pub fn compare_captures(request: CompareRequest<'_>) -> Result<Vec<u8>> {
     draw_frame(&mut canvas, &before_frame.pixmap, placement.before);
     draw_frame(&mut canvas, &after_frame.pixmap, placement.after);
 
-    return canvas
-        .encode_png()
+    return encode_pixmap_png(&canvas)
         .map_err(|error| return frame_error(format!("encode compare PNG: {error}")));
 }
 
@@ -385,12 +385,8 @@ fn pad_content(content: PreparedContent, height: u32) -> Result<PreparedContent>
         Transform::default(),
         None,
     );
-    let png = pixmap
-        .encode_png()
-        .map_err(|error| return frame_error(format!("encode matched compare pane: {error}")))?;
 
     return Ok(PreparedContent {
-        png,
         pixmap,
         background: content.background,
     });
@@ -517,9 +513,7 @@ fn draw_frame(canvas: &mut Pixmap, frame: &Pixmap, at: (i32, i32)) {
 pub struct VideoComparePlan {
     width: u32,
     height: u32,
-    background: Pixmap,
-    before: VideoPanePlan,
-    after: VideoPanePlan,
+    layout: VideoLayout,
 }
 
 impl VideoComparePlan {
@@ -587,9 +581,7 @@ pub fn plan_video_compare(
     return Ok(VideoComparePlan {
         width,
         height,
-        background,
-        before,
-        after,
+        layout: VideoLayout::new(background, vec![before, after])?,
     });
 }
 
@@ -603,13 +595,25 @@ pub fn compose_video_frame(
     before: &VideoFrame,
     after: &VideoFrame,
 ) -> Result<VideoFrame> {
-    check_frame_size("before", before, &plan.before)?;
-    check_frame_size("after", after, &plan.after)?;
+    let mut canvas = VideoCanvas::new();
+    compose_video_frame_into(&mut canvas, plan, before, after)?;
+    return canvas.into_frame();
+}
 
-    let mut canvas = new_video_canvas(&plan.background)?;
-    draw_framed_pane(&mut canvas, &plan.before, before);
-    draw_framed_pane(&mut canvas, &plan.after, after);
-    return Ok(VideoFrame(canvas));
+/// Compose one output frame from both pane frames into a reusable canvas.
+///
+/// # Errors
+///
+/// Returns an error when a pane frame has the wrong dimensions or the canvas cannot be allocated.
+pub fn compose_video_frame_into(
+    canvas: &mut VideoCanvas,
+    plan: &VideoComparePlan,
+    before: &VideoFrame,
+    after: &VideoFrame,
+) -> Result<()> {
+    return plan
+        .layout
+        .compose(canvas, &[("before", before), ("after", after)]);
 }
 
 #[cfg(test)]
