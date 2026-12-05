@@ -1,4 +1,4 @@
-use crate::{poll::poll_until, ProcessGroup};
+use crate::{poll::poll_until_backoff, ProcessGroup};
 use nix::sys::signal::Signal;
 use std::{
     convert::Infallible,
@@ -7,8 +7,6 @@ use std::{
     process::{Child, Command, ExitStatus},
     time::{Duration, Instant},
 };
-
-const TERMINATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A child spawned as the leader of its own process group, so its descendants can be
 /// signalled and reaped together.
@@ -84,7 +82,7 @@ impl SupervisedChild {
     pub fn terminate(mut self, grace: Duration) -> Termination {
         let _signal = self.group.signal(Signal::SIGTERM);
         let deadline = Instant::now() + grace;
-        let exited = poll_until(deadline, TERMINATION_POLL_INTERVAL, || {
+        let exited = poll_until_backoff(deadline, || {
             let _status = self.child.try_wait();
 
             return Ok::<_, Infallible>((!self.group.is_alive()).then_some(()));
@@ -118,6 +116,7 @@ impl SupervisedChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::poll::poll_until;
     use std::{process::Stdio, thread};
 
     fn spawn_shell(script: &str) -> SupervisedChild {

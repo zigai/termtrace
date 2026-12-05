@@ -3,6 +3,7 @@
 use super::{
     control::{spawn, ControlWorker},
     environment::EffectiveEnvironment,
+    inbox::{OutputSender, RuntimeInbox},
     model::{RecordOptions, RuntimeMessage, SpawnedCommand, TerminalGeometry},
     support::{finish_with_cleanup, poll_ready, terminal_error, thread_panicked},
 };
@@ -43,7 +44,7 @@ fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     master_raw_fd: Option<i32>,
     cancel_read: OwnedFd,
-    sender: mpsc::SyncSender<RuntimeMessage>,
+    sender: OutputSender,
     pty_reads: Arc<AtomicU64>,
 ) -> Result<thread::JoinHandle<()>> {
     let thread = thread::Builder::new()
@@ -69,7 +70,7 @@ fn spawn_reader(
                         Ok(_) => {}
                         Err(Errno::EINTR) => continue,
                         Err(error) => {
-                            notify_runtime(&sender, RuntimeMessage::ReadFailed(error.to_string()));
+                            notify_output(&sender, RuntimeMessage::ReadFailed(error.to_string()));
 
                             return;
                         }
@@ -101,7 +102,7 @@ fn spawn_reader(
 
                 match reader.read(&mut buffer) {
                     Ok(0) => {
-                        notify_runtime(&sender, RuntimeMessage::OutputClosed);
+                        notify_output(&sender, RuntimeMessage::OutputClosed);
 
                         return;
                     }
@@ -132,7 +133,7 @@ fn spawn_reader(
                             RuntimeMessage::ReadFailed(error.to_string())
                         };
 
-                        notify_runtime(&sender, message);
+                        notify_output(&sender, message);
 
                         return;
                     }
@@ -268,6 +269,12 @@ fn geometry_from_winsize(size: Winsize, fallback: TerminalGeometry) -> Option<Te
 fn notify_runtime(sender: &mpsc::SyncSender<RuntimeMessage>, message: RuntimeMessage) {
     if sender.send(message).is_err() {
         tracing::debug!("recording runtime stopped before a worker notification was delivered");
+    }
+}
+
+fn notify_output(sender: &OutputSender, message: RuntimeMessage) {
+    if sender.send(message).is_err() {
+        tracing::debug!("recording runtime stopped before the PTY reader's notification");
     }
 }
 
@@ -577,13 +584,14 @@ impl RuntimeWorkers {
         reader: Box<dyn Read + Send>,
         master_fd: Option<i32>,
         sender: &mpsc::SyncSender<RuntimeMessage>,
-        receiver: mpsc::Receiver<RuntimeMessage>,
+        output: OutputSender,
+        receiver: RuntimeInbox,
         forward_stdin: bool,
         initial_geometry: TerminalGeometry,
         control_socket: &str,
         host_signals: Signals,
         pty_reads: Arc<AtomicU64>,
-    ) -> Result<(Self, mpsc::Receiver<RuntimeMessage>)> {
+    ) -> Result<(Self, RuntimeInbox)> {
         let signals = spawn_host_signals(host_signals, sender.clone())?;
         let control = match spawn(control_socket, sender.clone()) {
             Ok(worker) => worker,
@@ -621,12 +629,17 @@ impl RuntimeWorkers {
             }
         };
 
-        let (cancel_read, reader_cancel) = pipe().map_err(|error| {
-            return terminal_error("create PTY reader cancellation pipe", error.to_string());
-        })?;
+        let started = pipe()
+            .map_err(|error| {
+                return terminal_error("create PTY reader cancellation pipe", error.to_string());
+            })
+            .and_then(|(cancel_read, reader_cancel)| {
+                return spawn_reader(reader, master_fd, cancel_read, output, pty_reads)
+                    .map(|reader| return (reader, reader_cancel));
+            });
 
-        let reader = match spawn_reader(reader, master_fd, cancel_read, sender.clone(), pty_reads) {
-            Ok(worker) => worker,
+        let (reader, reader_cancel) = match started {
+            Ok(started) => started,
             Err(error) => {
                 drop(receiver);
 
@@ -659,11 +672,7 @@ impl RuntimeWorkers {
         return self.control.begin_shutdown();
     }
 
-    pub(super) fn finish<T>(
-        self,
-        receiver: mpsc::Receiver<RuntimeMessage>,
-        primary: Result<T>,
-    ) -> Result<T> {
+    pub(super) fn finish<T>(self, receiver: RuntimeInbox, primary: Result<T>) -> Result<T> {
         drop(receiver);
 
         let control_stop = self.control.stop();
@@ -780,6 +789,7 @@ pub(super) fn invalid_geometry(options: &RecordOptions) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recording::inbox::runtime_inbox;
     use std::time::Duration;
 
     struct NotifyingReader(mpsc::SyncSender<()>);
@@ -798,8 +808,8 @@ mod tests {
     fn runtime_workers_error_closes_full_inbox_before_joining_reader() {
         let (completed_sender, completed) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
-            let (sender, receiver) = mpsc::sync_channel(1);
-            sender
+            let (sender, output, receiver) = runtime_inbox(1);
+            output
                 .send(RuntimeMessage::Output {
                     data: vec![b'a'],
                     observed: Instant::now(),
@@ -811,6 +821,7 @@ mod tests {
                 Box::new(NotifyingReader(reading_sender)),
                 None,
                 &sender,
+                output,
                 receiver,
                 false,
                 TerminalGeometry {
@@ -853,12 +864,9 @@ mod tests {
 
     #[test]
     fn runtime_workers_partial_startup_failure_disconnects_full_inbox() {
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, output, receiver) = runtime_inbox(1);
         sender
-            .send(RuntimeMessage::Output {
-                data: vec![b'a'],
-                observed: Instant::now(),
-            })
+            .send(RuntimeMessage::ChildStateChanged)
             .expect("fill inbox");
 
         let (completed_sender, completed) = mpsc::sync_channel(1);
@@ -875,6 +883,7 @@ mod tests {
             Box::new(io::empty()),
             None,
             &sender,
+            output,
             receiver,
             false,
             TerminalGeometry {
@@ -926,13 +935,13 @@ mod tests {
     fn pty_reader_cancellation_exits_thread_promptly() {
         let (read_pipe, _write_pipe) = pipe().expect("create pipe");
         let (cancel_read, cancel_write) = pipe().expect("create cancel pipe");
-        let (sender, receiver) = mpsc::sync_channel(16);
+        let (_sender, output, receiver) = runtime_inbox(16);
 
         let thread = spawn_reader(
             Box::new(File::from(read_pipe)),
             None,
             cancel_read,
-            sender,
+            output,
             Arc::default(),
         )
         .expect("spawn reader");

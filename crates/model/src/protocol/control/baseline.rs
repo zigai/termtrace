@@ -10,7 +10,7 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
+use std::{fmt, ops::Range, sync::OnceLock};
 
 /// The presented screen at an actor ordering point, before some input.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -28,6 +28,28 @@ pub struct ScreenBaseline {
     /// Whether typed input can appear on screen: the terminal echoes it, or the program reads
     /// it unbuffered and may echo it itself.
     pub echoes_input: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    row_texts: RowTexts,
+}
+
+// Trimmed row texts, joined on first use because a waiter matches every later frame against
+// the same baseline. Derived from `rows`, so it takes no part in equality.
+#[derive(Clone, Default)]
+struct RowTexts(OnceLock<Vec<String>>);
+
+impl PartialEq for RowTexts {
+    fn eq(&self, _other: &Self) -> bool {
+        return true;
+    }
+}
+
+impl Eq for RowTexts {}
+
+impl fmt::Debug for RowTexts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return f.write_str("RowTexts");
+    }
 }
 
 impl ScreenBaseline {
@@ -55,13 +77,23 @@ impl ScreenBaseline {
             cursor_column: state.cursor.column,
             alternate_screen: state.modes.alternate_screen,
             echoes_input,
+            row_texts: RowTexts::default(),
         };
     }
 
-    fn row_text(&self, row: usize) -> Option<String> {
-        let cells = self.rows.get(row)?;
-        let text = cells.concat();
-        return Some(text.trim_end_matches(' ').to_owned());
+    fn row_text(&self, row: usize) -> Option<&str> {
+        return self
+            .row_texts
+            .0
+            .get_or_init(|| {
+                return self
+                    .rows
+                    .iter()
+                    .map(|cells| return cells.concat().trim_end_matches(' ').to_owned())
+                    .collect();
+            })
+            .get(row)
+            .map(String::as_str);
     }
 
     /// How many rows the screen has scrolled up since the baseline.
@@ -93,9 +125,9 @@ impl ScreenBaseline {
             return before
                 .iter()
                 .filter(|(row, text)| {
-                    return row
-                        .checked_sub(shift)
-                        .is_some_and(|after_row| return after_rows.get(after_row) == Some(text));
+                    return row.checked_sub(shift).is_some_and(|after_row| {
+                        return after_rows.get(after_row).map(String::as_str) == Some(*text);
+                    });
                 })
                 .count();
         };
@@ -254,7 +286,10 @@ impl TextMatchBaseline {
                     .grid
                     .get(row)
                     .is_some_and(|state| return state.wrap_continuation);
-                let shown = self.screen.row_text(row + shift).as_ref() == after_rows.get(row);
+
+                let shown =
+                    self.screen.row_text(row + shift) == after_rows.get(row).map(String::as_str);
+
                 let fits = after_rows.get(row).is_some_and(|after| {
                     return if last { after.starts_with(line) } else { after == line };
                 });

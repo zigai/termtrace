@@ -14,8 +14,47 @@ use std::{
 pub fn poll_until<T, E>(
     deadline: Instant,
     interval: Duration,
+    attempt: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    return poll_with_intervals(deadline, |_| return interval, attempt);
+}
+
+/// Like [`poll_until`], but sleeping 1, 2, then 4 ms between the first attempts and 10 ms
+/// after that, so a condition that settles quickly is seen without a full interval.
+///
+/// # Errors
+///
+/// Returns the first error reported by `attempt`.
+pub fn poll_until_backoff<T, E>(
+    deadline: Instant,
+    attempt: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    return poll_with_intervals(
+        deadline,
+        |sleeps| {
+            return BACKOFF_INTERVALS
+                .get(sleeps)
+                .copied()
+                .unwrap_or(BACKOFF_CAP);
+        },
+        attempt,
+    );
+}
+
+const BACKOFF_CAP: Duration = Duration::from_millis(10);
+
+const BACKOFF_INTERVALS: [Duration; 3] = [
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(4),
+];
+
+fn poll_with_intervals<T, E>(
+    deadline: Instant,
+    interval: impl Fn(usize) -> Duration,
     mut attempt: impl FnMut() -> Result<Option<T>, E>,
 ) -> Result<Option<T>, E> {
+    let mut sleeps = 0_usize;
     loop {
         if let Some(value) = attempt()? {
             return Ok(Some(value));
@@ -26,7 +65,8 @@ pub fn poll_until<T, E>(
             return Ok(None);
         }
 
-        thread::sleep(interval.min(remaining));
+        thread::sleep(interval(sleeps).min(remaining));
+        sleeps = sleeps.saturating_add(1);
     }
 }
 

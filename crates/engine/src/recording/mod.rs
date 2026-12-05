@@ -5,6 +5,7 @@ mod actor;
 pub mod control;
 mod degraded;
 mod environment;
+mod inbox;
 mod input;
 mod lifecycle;
 mod model;

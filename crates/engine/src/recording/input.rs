@@ -112,19 +112,21 @@ pub(super) fn interpolate_cell(start: u16, end: u16, step: u32, steps: u32) -> u
     return u16::try_from(interpolated).unwrap_or(end);
 }
 
-pub(super) fn encode_paste(data: &[u8], bracketed: bool) -> Result<Vec<u8>> {
-    if data.windows(6).any(|window| return window == b"\x1b[201~")
-        || data.iter().any(|byte| {
-            return (*byte < 0x20 && !matches!(*byte, b'\t' | b'\n' | b'\r'))
-                || *byte == 0x7f
-                || *byte == 0x1b;
-        })
-    {
+// Rejecting ESC also rules out the bracketed-paste end delimiter.
+fn validate_paste_bytes(data: &[u8]) -> Result<()> {
+    if data.iter().any(|byte| {
+        return (*byte < 0x20 && !matches!(*byte, b'\t' | b'\n' | b'\r')) || *byte == 0x7f;
+    }) {
         return Err(control_rejected(
             "unsafe_paste_content",
             "paste contains an escape, delimiter, or unsupported control byte",
         ));
     }
+    return Ok(());
+}
+
+pub(super) fn encode_paste(data: &[u8], bracketed: bool) -> Result<Vec<u8>> {
+    validate_paste_bytes(data)?;
 
     if bracketed {
         let mut encoded = Vec::with_capacity(data.len().saturating_add(12));
@@ -492,7 +494,7 @@ fn validate_input_sequence(atoms: &[InputSequenceAtom], pace_ns: u64) -> Result<
                 ..
             } => {
                 validate_control_input(data.as_bytes(), caller_intent.as_deref())?;
-                encode_paste(data.as_bytes(), false)?;
+                validate_paste_bytes(data.as_bytes())?;
             }
             InputSequenceAtom::Key { .. } | InputSequenceAtom::Sleep { .. } => {}
         }

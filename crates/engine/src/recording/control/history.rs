@@ -20,6 +20,9 @@ pub(in crate::recording) struct MutationHistory {
     cached: HashMap<Uuid, CachedMutation>,
     order: VecDeque<Uuid>,
     capacity: usize,
+    // The journal is created empty and every record also enters the cache, so until one leaves
+    // it (or an append fails midway) a cache miss proves the journal has no record either.
+    journal_has_uncached: bool,
 }
 
 impl MutationHistory {
@@ -29,6 +32,7 @@ impl MutationHistory {
             cached: HashMap::new(),
             order: VecDeque::new(),
             capacity,
+            journal_has_uncached: false,
         };
     }
 
@@ -44,6 +48,10 @@ impl MutationHistory {
             let response = mutation_retry_response(request_id, &requested_hash, cached);
 
             return Ok((requested_hash, Some(response)));
+        }
+
+        if !self.journal_has_uncached {
+            return Ok((requested_hash, None));
         }
 
         let Some(record) = self.journal.lookup(request_id)? else {
@@ -144,15 +152,18 @@ impl MutationHistory {
             vec![request_id]
         };
 
-        let record = self.journal.append(
-            request_id,
-            command_hash,
-            operation_ids,
-            event_start_seq,
-            event_end_seq,
-            event_hash,
-            response,
-        )?;
+        let record = self
+            .journal
+            .append(
+                request_id,
+                command_hash,
+                operation_ids,
+                event_start_seq,
+                event_end_seq,
+                event_hash,
+                response,
+            )
+            .inspect_err(|_| return self.journal_has_uncached = true)?;
         self.cache(
             record.request_id,
             CachedMutation {
@@ -190,6 +201,7 @@ impl MutationHistory {
                 break;
             };
             self.cached.remove(&evicted);
+            self.journal_has_uncached = true;
         }
     }
 }

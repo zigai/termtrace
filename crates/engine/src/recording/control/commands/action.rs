@@ -1,17 +1,16 @@
 use super::{
     actor_boundaries, control_error_code, control_error_message, control_error_response,
-    evaluate_action_postcondition, mpsc, mutation_failure_effect, presented_state_hash,
-    reaction_window, screen_frame_error, ActionInputResult, AdmittedAction, AdmittedPostcondition,
-    ControlCommand, ControlErrorDetails, ControlPayload, ControlRequest, ControlResponse,
-    ControlResult, Duration, Error, EventLogWriter, InputSequenceExecution,
-    InputSequenceFailureDetails, Instant, MutationEffect, Result, SessionActor, Uuid,
-    CONTROL_PROTOCOL_VERSION,
+    evaluate_action_postcondition, mutation_failure_effect, reaction_window, screen_frame_error,
+    ActionInputResult, AdmittedAction, AdmittedPostcondition, ControlCommand, ControlErrorDetails,
+    ControlPayload, ControlRequest, ControlResponse, ControlResult, Duration, Error,
+    EventLogWriter, FrameVerdict, InputSequenceExecution, InputSequenceFailureDetails, Instant,
+    MutationEffect, ResponseSender, Result, SessionActor, Uuid, CONTROL_PROTOCOL_VERSION,
 };
 use std::result::Result as StdResult;
 
 pub(in crate::recording) struct PendingInputSequence {
     pub(in crate::recording) request: ControlRequest,
-    pub(super) response_sender: mpsc::SyncSender<ControlResponse>,
+    pub(super) response_sender: ResponseSender,
     pub(super) command_hash: String,
     pub(super) event_start_seq: u64,
     pub(super) phase: InputSequencePhase,
@@ -30,46 +29,14 @@ pub(super) struct WaitingAction {
     pub(super) action: AdmittedAction,
     pub(super) started_at: Instant,
     pub(super) matching_state: Option<(String, Instant)>,
+    pub(super) verdict: FrameVerdict,
 }
 
 impl PendingInputSequence {
     pub(in crate::recording) fn next_deadline(&self) -> Instant {
         return match &self.phase {
             InputSequencePhase::Applying { execution, .. } => execution.next_deadline(),
-            InputSequencePhase::Waiting(waiting) => match &waiting.action.postcondition {
-                AdmittedPostcondition::None => Instant::now(),
-                AdmittedPostcondition::Idle {
-                    stable_for_ns,
-                    timeout_ns,
-                    reaction,
-                } => {
-                    let deadline = waiting.started_at + Duration::from_nanos(*timeout_ns);
-                    let reaction_deadline =
-                        waiting.started_at + reaction_window(*stable_for_ns, reaction.timeout_ns);
-
-                    return waiting
-                        .matching_state
-                        .as_ref()
-                        .map_or(reaction_deadline, |(_, since)| {
-                            return *since + Duration::from_nanos(*stable_for_ns);
-                        })
-                        .min(deadline);
-                }
-                AdmittedPostcondition::Screen {
-                    timeout_ns,
-                    stable_for_ns,
-                    ..
-                } => {
-                    let deadline = waiting.started_at + Duration::from_nanos(*timeout_ns);
-
-                    return waiting
-                        .matching_state
-                        .as_ref()
-                        .map_or(deadline, |(_, since)| {
-                            return (*since + Duration::from_nanos(*stable_for_ns)).min(deadline);
-                        });
-                }
-            },
+            InputSequencePhase::Waiting(waiting) => waiting.next_deadline(),
         };
     }
 
@@ -81,11 +48,57 @@ impl PendingInputSequence {
     }
 }
 
+impl WaitingAction {
+    fn next_deadline(&self) -> Instant {
+        return match &self.action.postcondition {
+            AdmittedPostcondition::None => Instant::now(),
+            AdmittedPostcondition::Idle {
+                stable_for_ns,
+                timeout_ns,
+                reaction,
+            } => {
+                let deadline = self.started_at + Duration::from_nanos(*timeout_ns);
+                let reaction_deadline =
+                    self.started_at + reaction_window(*stable_for_ns, reaction.timeout_ns);
+
+                return self
+                    .matching_state
+                    .as_ref()
+                    .map_or(reaction_deadline, |(_, since)| {
+                        return *since + Duration::from_nanos(*stable_for_ns);
+                    })
+                    .min(deadline);
+            }
+            AdmittedPostcondition::Screen {
+                timeout_ns,
+                stable_for_ns,
+                ..
+            } => {
+                let deadline = self.started_at + Duration::from_nanos(*timeout_ns);
+
+                return self.matching_state.as_ref().map_or(deadline, |(_, since)| {
+                    return (*since + Duration::from_nanos(*stable_for_ns)).min(deadline);
+                });
+            }
+        };
+    }
+
+    // An unsettled postcondition can match a transient frame, so it sees every output chunk.
+    const fn observes_transient_frames(&self) -> bool {
+        return match &self.action.postcondition {
+            AdmittedPostcondition::None => true,
+            AdmittedPostcondition::Idle { .. } => false,
+            AdmittedPostcondition::Screen { stable_for_ns, .. } => *stable_for_ns == 0,
+        };
+    }
+}
+
 impl SessionActor<'_> {
     pub(in crate::recording) fn advance_input_sequence(
         &mut self,
         child_exited: bool,
         output_closed: bool,
+        output_burst: bool,
     ) -> Result<()> {
         let Some(mut pending) = self.pending_input_sequence.take() else {
             return Ok(());
@@ -119,6 +132,7 @@ impl SessionActor<'_> {
                                     action,
                                     started_at: Instant::now(),
                                     matching_state: None,
+                                    verdict: FrameVerdict::default(),
                                 });
                             } else {
                                 break Ok(ControlPayload::InputSequenceApplied {
@@ -143,6 +157,18 @@ impl SessionActor<'_> {
                     }
                 }
                 InputSequencePhase::Waiting(mut waiting) => {
+                    if output_burst
+                        && !waiting.observes_transient_frames()
+                        && Instant::now() < waiting.next_deadline()
+                    {
+                        waiting.verdict.defer();
+                        pending.phase = InputSequencePhase::Waiting(waiting);
+                        self.pending_input_sequence = Some(pending);
+                        return Ok(());
+                    }
+
+                    self.live.ensure_presented()?;
+
                     match evaluate_action_postcondition(
                         &mut waiting,
                         &self.event_log,
@@ -211,19 +237,17 @@ impl SessionActor<'_> {
     fn finish_input_sequence(
         &mut self,
         request: ControlRequest,
-        response_sender: mpsc::SyncSender<ControlResponse>,
+        response_sender: ResponseSender,
         command_hash: String,
         event_start_seq: u64,
         terminal_outcome: StdResult<ControlPayload, (Error, MutationEffect)>,
     ) -> Result<()> {
-        let current_state_hash = presented_state_hash(&self.live)?;
         let atom_count = match &request.command {
             ControlCommand::InputSequence { atoms, .. } | ControlCommand::Act { atoms, .. } => {
                 u32::try_from(atoms.len()).unwrap_or(u32::MAX)
             }
             _ => 0,
         };
-
         let (response, terminal_error) = match terminal_outcome {
             Ok(data) => (
                 ControlResponse {
@@ -239,7 +263,7 @@ impl SessionActor<'_> {
                     atom_count,
                     &error,
                     effect,
-                    current_state_hash,
+                    self.fresh_presented_state_hash()?,
                     &self.event_log,
                 );
 
@@ -394,6 +418,7 @@ mod tests {
             },
             started_at,
             matching_state,
+            verdict: FrameVerdict::default(),
         };
     }
 
@@ -402,7 +427,7 @@ mod tests {
 
         return PendingInputSequence {
             request: ControlRequest::new(ControlCommand::Snapshot),
-            response_sender: sender,
+            response_sender: sender.into(),
             command_hash: "test".to_owned(),
             event_start_seq: 1,
             phase,

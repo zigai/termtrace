@@ -1,6 +1,7 @@
+use super::super::model::ResponseSender;
 use crate::{Error, Result};
 use nix::poll::{PollFd, PollFlags};
-use std::{any::Any, sync::mpsc};
+use std::any::Any;
 use termtrace_evidence::event_log::EventLogWriter;
 use termtrace_model::{
     error::ThreadPanicError,
@@ -104,15 +105,11 @@ pub(in crate::recording) fn thread_panicked(
 ///
 /// A requester that stopped waiting has dropped its receiver, leaving the response undeliverable;
 /// the loss is traced because no other party can observe it.
-pub(in crate::recording) fn deliver_response(
-    sender: &mpsc::SyncSender<ControlResponse>,
-    response: ControlResponse,
-) {
-    if let Err(mpsc::SendError(response)) = sender.send(response) {
-        tracing::debug!(
-            request_id = %response.request_id,
-            "control response receiver disconnected"
-        );
+pub(in crate::recording) fn deliver_response(sender: &ResponseSender, response: ControlResponse) {
+    let request_id = response.request_id;
+
+    if sender.send(response).is_err() {
+        tracing::debug!(%request_id, "control response receiver disconnected");
     }
 }
 
