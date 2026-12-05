@@ -6,7 +6,7 @@ use crate::{
     diff::inspect_point,
     observation::state_selector_for_session,
     replay::{
-        inspect_session_stream, replay, visit_replay_range_while, visit_session_states_while,
+        inspect_validated, replay, visit_replay_range_while, visit_session_states_while,
         ReplayVisit, ValidatedSession,
     },
     timeline::stream::TokenCursor,
@@ -541,7 +541,7 @@ pub fn explain_session(
     let validated = ValidatedSession::open(session)?;
     let completion = validated.completion();
     let selector = state_selector_for_session(session, &target, None)?;
-    let target_state = inspect_session_stream(session, selector, None)?.record;
+    let target_state = inspect_validated(&validated, selector, None)?.record;
     let target_event = target_state.event_seq.unwrap_or(0);
     let start_event = target_event.saturating_sub(context_events);
     let end_event = target_event.saturating_add(context_events);

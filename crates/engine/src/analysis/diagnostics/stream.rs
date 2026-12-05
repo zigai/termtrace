@@ -5,7 +5,8 @@ use super::{
 };
 use crate::{
     replay::{
-        trust::SourceIdentity, visit_recording_replay_range_while, ReplayVisit, ValidatedSession,
+        trust::SourceIdentity, visit_recording_replay_range_while, ReplayVisit, SessionSource,
+        ValidatedSession,
     },
     timeline::stream::TokenCursor,
     Result,
@@ -145,8 +146,11 @@ fn diagnose_recording(
     let mut effects = EffectEvidence::default();
 
     visit_recording_replay_range_while(
-        session,
-        completed,
+        if completed {
+            SessionSource::Completed(session)
+        } else {
+            SessionSource::Prefix(session)
+        },
         None,
         &AtomicBool::new(false),
         |visit| {

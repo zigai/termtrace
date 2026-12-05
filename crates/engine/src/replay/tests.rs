@@ -615,11 +615,10 @@ fn indexed_seeks_rebuild_the_canonical_record_and_state() {
     .expect("canonical replay");
 
     let (_directory, indexed_log) = indexed(&log);
-    let checkpoints = DerivedIndex::open(&indexed_log)
+    let index = DerivedIndex::open(&indexed_log)
         .expect("trusted index lookup")
-        .expect("cataloged index")
-        .checkpoints()
-        .expect("checkpoint catalog");
+        .expect("cataloged index");
+    let checkpoints = index.checkpoints().expect("checkpoint catalog");
     assert!(
         checkpoints.len() >= 3,
         "the log must span several checkpoints"
@@ -637,7 +636,7 @@ fn indexed_seeks_rebuild_the_canonical_record_and_state() {
     let last = canonical.last().expect("final state").record.state_id;
     let mut positions: Vec<u64> = (0..=last).step_by(97).collect();
 
-    for checkpoint in &checkpoints {
+    for checkpoint in checkpoints {
         positions.extend(
             [1, 2]
                 .iter()
@@ -718,11 +717,10 @@ fn hidden_tail_resolves_latest_presented_to_an_earlier_segment() {
 
     let log = event_log(40, 10, events);
     let (_directory, indexed_log) = indexed(&log);
-    let checkpoints = DerivedIndex::open(&indexed_log)
+    let index = DerivedIndex::open(&indexed_log)
         .expect("trusted index lookup")
-        .expect("cataloged index")
-        .checkpoints()
-        .expect("checkpoint catalog");
+        .expect("cataloged index");
+    let checkpoints = index.checkpoints().expect("checkpoint catalog");
     assert!(checkpoints.len() >= 2, "the hidden run must span segments");
 
     let expected = inspect(&log, StateSelector::LatestPresented).expect("canonical selection");
@@ -796,7 +794,7 @@ fn checkpoints_inside_long_wrapped_alternate_screen_output_resume_canonically() 
     let canonical = replay(&log).expect("canonical replay");
 
     for checkpoint in checkpoints {
-        let seed = index.seed(&checkpoint).expect("checkpoint frame");
+        let seed = index.seed(checkpoint).expect("checkpoint frame");
         validate_replay_seed(&log, &seed).expect("checkpoint must seed the pinned Ghostty engine");
 
         let start = position_of(&canonical.states, seed.record.state_id);

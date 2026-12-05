@@ -13,6 +13,18 @@ use termtrace_model::{
 };
 use zstd::stream::decode_all;
 
+fn view(cached: &CachedSemanticState) -> CheckpointState<'_> {
+    return CheckpointState {
+        state_id: cached.state_id,
+        event_seq: cached.event_seq,
+        event_byte_offset: cached.event_byte_offset,
+        monotonic_ns: cached.monotonic_ns,
+        state_hash: &cached.state_hash,
+        presented: cached.presented,
+        state: &cached.state,
+    };
+}
+
 fn isolated_recording(script: &str) -> Option<PathBuf> {
     const FIXTURE_ROOT_ENV: &str = "TERMTRACE_REPLAY_CACHE_TEST_ROOT";
 
@@ -130,7 +142,7 @@ fn cold_warm_late_and_pruned_cache_preserve_exact_observation_facts() {
 
     prune_replay_cache(&source).expect("simulate cold query before late publisher wins");
     let validated = ValidatedSession::open(&source).expect("source authority");
-    publish_cached_checkpoint(&validated, &StatePoint::LatestPresented, &cached)
+    publish_cached_checkpoint(&validated, &StatePoint::LatestPresented, view(&cached))
         .expect("late authenticated recorder-style endpoint");
 
     assert!(
@@ -172,7 +184,7 @@ fn either_missing_position_rejects_authenticated_older_style_endpoints() {
 
         prune_replay_cache(&source).expect("private cache replacement");
 
-        publish_cached_checkpoint(&validated, &StatePoint::LatestPresented, &unbound)
+        publish_cached_checkpoint(&validated, &StatePoint::LatestPresented, view(&unbound))
             .expect("authenticated legacy style");
 
         assert_eq!(expected, normalized(observe(&source)));
@@ -196,7 +208,7 @@ fn older_version_and_tampered_authentication_still_require_canonical_replay() {
         trust::decode(&source, &bytes).expect("authenticated payload");
     checkpoint.version = REPLAY_CHECKPOINT_VERSION - 1;
     let validated = ValidatedSession::open(&source).expect("authority");
-    let older = trust::encode(&validated, checkpoint).expect("authenticated older version");
+    let older = trust::encode(&validated, &checkpoint).expect("authenticated older version");
 
     prune_replay_cache(&source).expect("replace disposable fixture only");
 

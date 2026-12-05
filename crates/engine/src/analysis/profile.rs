@@ -1,6 +1,7 @@
 //! Pure Ghostty replay-profile normalization and validation.
 
 use crate::{Error, Result};
+use std::sync::OnceLock;
 use termtrace_model::{
     execution::event::TerminalColors,
     execution::layout::GHOSTTY_REPLAY_PROFILE,
@@ -9,6 +10,8 @@ use termtrace_model::{
     value::ByteString,
 };
 use termtrace_terminal::GhosttyVt;
+
+static BUILTIN_TERMINAL_COLORS: OnceLock<TerminalColors> = OnceLock::new();
 
 /// Canonical Ghostty configuration resolved for one recording.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,6 +151,10 @@ pub(crate) fn terminal_colors_from_config(config: &[u8]) -> Result<TerminalColor
 /// Returns an error when the pinned libghostty-vt terminal cannot be created or snapshotted, or
 /// reports a palette without exactly 256 entries.
 pub fn builtin_terminal_colors() -> Result<TerminalColors> {
+    if let Some(colors) = BUILTIN_TERMINAL_COLORS.get() {
+        return Ok(colors.clone());
+    }
+
     let mut terminal = GhosttyVt::new(1, 1, 0)?;
     let state = terminal.snapshot()?;
     if state.colors.palette.len() != 256 {
@@ -156,13 +163,18 @@ pub fn builtin_terminal_colors() -> Result<TerminalColors> {
             state.colors.palette.len()
         )));
     }
-    return Ok(TerminalColors {
+
+    let colors = TerminalColors {
         source: "libghostty_builtin".to_owned(),
         foreground: rgb_array(state.colors.foreground),
         background: rgb_array(state.colors.background),
         cursor: state.colors.cursor.map(rgb_array),
         palette: state.colors.palette.into_iter().map(rgb_array).collect(),
-    });
+    };
+
+    return Ok(BUILTIN_TERMINAL_COLORS
+        .get_or_init(|| return colors)
+        .clone());
 }
 
 fn flatten_config(config: &[u8]) -> Vec<u8> {

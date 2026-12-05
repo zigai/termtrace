@@ -15,7 +15,27 @@ pub(super) type PositionedRecords<'source> =
 pub(super) enum IndexSource<'source> {
     #[cfg(test)]
     Memory(&'source EventLog),
-    File(&'source Path, &'source EventLogSummary),
+    File(&'source Path, &'source FileBoundary),
+}
+
+// The validated end of a file source: every pass stops exactly there.
+pub(super) struct FileBoundary {
+    pub(super) header: EventLogHeader,
+    pub(super) event_count: u64,
+    pub(super) final_hash: Option<String>,
+}
+
+impl FileBoundary {
+    pub(super) fn of(summary: &EventLogSummary) -> Self {
+        return Self {
+            header: summary.header.clone(),
+            event_count: summary.event_count,
+            final_hash: summary
+                .terminal
+                .as_ref()
+                .map(|record| return record.hash.clone()),
+        };
+    }
 }
 
 impl IndexSource<'_> {
@@ -23,7 +43,7 @@ impl IndexSource<'_> {
         return match self {
             #[cfg(test)]
             Self::Memory(log) => &log.header,
-            Self::File(_, summary) => &summary.header,
+            Self::File(_, boundary) => &boundary.header,
         };
     }
 
@@ -31,10 +51,7 @@ impl IndexSource<'_> {
         return match self {
             #[cfg(test)]
             Self::Memory(log) => log.events.last().map(|record| return record.hash.as_str()),
-            Self::File(_, summary) => summary
-                .terminal
-                .as_ref()
-                .map(|record| return record.hash.as_str()),
+            Self::File(_, boundary) => boundary.final_hash.as_deref(),
         };
     }
 
@@ -57,10 +74,10 @@ impl IndexSource<'_> {
                         .map(|record| return Ok((Cow::Borrowed(record), None))),
                 ));
             }
-            Self::File(path, summary) => {
+            Self::File(path, boundary) => {
                 let mut cursor = EventLogCursor::open(path)?;
 
-                if cursor.header() != &summary.header {
+                if cursor.header() != &boundary.header {
                     return Err(invalid_replay("index source header changed"));
                 }
 
@@ -72,14 +89,11 @@ impl IndexSource<'_> {
                         return None;
                     }
 
-                    if read == summary.event_count {
+                    if read == boundary.event_count {
                         finished = true;
-                        let validation = summary.terminal.as_ref().map_or_else(
+                        let validation = boundary.final_hash.as_ref().map_or_else(
                             || return cursor.validate_source_identity(),
-                            |terminal| {
-                                return cursor
-                                    .validate_boundary(summary.event_count, &terminal.hash);
-                            },
+                            |hash| return cursor.validate_boundary(boundary.event_count, hash),
                         );
                         return validation.err().map(|error| return Err(Error::from(error)));
                     }

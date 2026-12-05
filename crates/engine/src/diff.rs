@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use std::{
     hash::{Hash, Hasher},
     path::Path,
+    sync::Arc,
 };
 use termtrace_evidence::event_log::EventLog;
 pub use termtrace_model::terminal::diff::{
@@ -145,38 +146,27 @@ pub fn diff_inspections_with_semantic_states(
     let rows = changed_rows(&from_inspection.state, &to_inspection.state);
     let moves = semantic_row_moves(&from_inspection.state, &to_inspection.state);
     let geometry = changed(
-        (from_inspection.state.cols, from_inspection.state.rows),
-        (to_inspection.state.cols, to_inspection.state.rows),
+        &(from_inspection.state.cols, from_inspection.state.rows),
+        &(to_inspection.state.cols, to_inspection.state.rows),
     );
 
-    let cursor = changed(
-        from_inspection.state.cursor.clone(),
-        to_inspection.state.cursor.clone(),
-    );
-
-    let modes = changed(
-        from_inspection.state.modes.clone(),
-        to_inspection.state.modes.clone(),
-    );
-
-    let colors = changed(
-        from_inspection.state.colors.clone(),
-        to_inspection.state.colors.clone(),
-    );
+    let cursor = changed(&from_inspection.state.cursor, &to_inspection.state.cursor);
+    let modes = changed(&from_inspection.state.modes, &to_inspection.state.modes);
+    let colors = changed(&from_inspection.state.colors, &to_inspection.state.colors);
 
     let active_style = changed(
-        from_inspection.state.active_style.clone(),
-        to_inspection.state.active_style.clone(),
+        &from_inspection.state.active_style,
+        &to_inspection.state.active_style,
     );
 
     let metadata = changed(
-        from_inspection.state.metadata.clone(),
-        to_inspection.state.metadata.clone(),
+        &from_inspection.state.metadata,
+        &to_inspection.state.metadata,
     );
 
     let presented = changed(
-        from_inspection.record.presented,
-        to_inspection.record.presented,
+        &from_inspection.record.presented,
+        &to_inspection.record.presented,
     );
 
     let any_changed = geometry.is_some()
@@ -257,8 +247,13 @@ fn endpoint(point: StatePoint, inspection: &StateInspection) -> DiffEndpoint {
     };
 }
 
-fn changed<T: Eq>(before: T, after: T) -> Option<ValueChange<T>> {
-    return (before != after).then_some(ValueChange { before, after });
+fn changed<T: Clone + Eq>(before: &T, after: &T) -> Option<ValueChange<T>> {
+    return (before != after).then(|| {
+        return ValueChange {
+            before: before.clone(),
+            after: after.clone(),
+        };
+    });
 }
 
 fn changed_rows(before: &SemanticState, after: &SemanticState) -> Vec<RowChange> {
@@ -270,18 +265,23 @@ fn changed_rows(before: &SemanticState, after: &SemanticState) -> Vec<RowChange>
         let before_row = before.grid.get(usize::from(row));
         let after_row = after.grid.get(usize::from(row));
         let soft_wrapped = changed(
-            before_row.map(|value| return value.soft_wrapped),
-            after_row.map(|value| return value.soft_wrapped),
+            &before_row.map(|value| return value.soft_wrapped),
+            &after_row.map(|value| return value.soft_wrapped),
         );
 
         let wrap_continuation = changed(
-            before_row.map(|value| return value.wrap_continuation),
-            after_row.map(|value| return value.wrap_continuation),
+            &before_row.map(|value| return value.wrap_continuation),
+            &after_row.map(|value| return value.wrap_continuation),
         );
 
         let mut cells = Vec::new();
+        let shared_cells = before_row
+            .zip(after_row)
+            .is_some_and(|(before, after)| return Arc::ptr_eq(&before.cells, &after.cells));
 
-        for column in 0..columns {
+        let compared_columns = if shared_cells { 0 } else { columns };
+
+        for column in 0..compared_columns {
             let before_cell =
                 before_row.and_then(|value| return value.cells.get(usize::from(column)));
 
@@ -316,7 +316,7 @@ impl PartialEq for RowContent<'_> {
     fn eq(&self, other: &Self) -> bool {
         return self.0.soft_wrapped == other.0.soft_wrapped
             && self.0.wrap_continuation == other.0.wrap_continuation
-            && self.0.cells == other.0.cells;
+            && (Arc::ptr_eq(&self.0.cells, &other.0.cells) || self.0.cells == other.0.cells);
     }
 }
 
@@ -385,11 +385,11 @@ pub fn screen_changes(before: &ScreenFrame, after: &ScreenFrame) -> ScreenChange
         before_state_hash: before.state_hash.clone(),
         after_state_hash: after.state_hash.clone(),
         geometry: changed(
-            (before.geometry.cols, before.geometry.rows),
-            (after.geometry.cols, after.geometry.rows),
+            &(before.geometry.cols, before.geometry.rows),
+            &(after.geometry.cols, after.geometry.rows),
         ),
-        cursor: changed(before.cursor.clone(), after.cursor.clone()),
-        modes: changed(before.modes.clone(), after.modes.clone()),
+        cursor: changed(&before.cursor, &after.cursor),
+        modes: changed(&before.modes, &after.modes),
         moves,
         rows,
     };

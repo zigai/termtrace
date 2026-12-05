@@ -1,11 +1,11 @@
 use super::observation_error;
 use crate::replay::{
-    semantic_state_hash,
     trust::{self, ensure_private_cache_directory, ValidatedSession},
     EndpointInspection,
 };
 use crate::{Error, Result};
 use nix::libc::O_NOFOLLOW;
+use serde::Serialize;
 use std::{
     fs::OpenOptions,
     io::{ErrorKind, Read as _},
@@ -36,7 +36,39 @@ pub(super) struct CachedSemanticState {
     pub state: SemanticState,
 }
 
-const REPLAY_CHECKPOINT_VERSION: u32 = 4;
+#[derive(Clone, Copy)]
+struct CheckpointState<'state> {
+    state_id: u64,
+    event_seq: Option<u64>,
+    event_byte_offset: Option<u64>,
+    monotonic_ns: Option<u64>,
+    state_hash: &'state str,
+    presented: bool,
+    state: &'state SemanticState,
+}
+
+// Serializes exactly as `ReplayCheckpoint` without cloning the state.
+#[derive(Serialize)]
+struct CheckpointPayload<'checkpoint> {
+    version: u32,
+    state_format_version: u32,
+    ghostty_revision: &'checkpoint str,
+    state_point: &'checkpoint StatePoint,
+    completion_blake3: String,
+    final_event_hash: &'checkpoint str,
+    state_id: u64,
+    event_seq: Option<u64>,
+    event_byte_offset: Option<u64>,
+    monotonic_ns: Option<u64>,
+    state_hash: &'checkpoint str,
+    presented: bool,
+    state: &'checkpoint SemanticState,
+    state_blake3: String,
+}
+
+// Version 5 stops rechecking `state_blake3` and the semantic hash on load: the trust MAC
+// already covers both, and only replay-derived states are ever published.
+const REPLAY_CHECKPOINT_VERSION: u32 = 5;
 const MAX_REPLAY_CACHE_ENTRIES: u64 = 32;
 const MAX_REPLAY_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REPLAY_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
@@ -112,25 +144,12 @@ pub(super) fn load_checkpoint(
         let checkpoint: ReplayCheckpoint = trust::decode(session, &bytes)?;
         let completion_bytes = read_completion_bytes(session)?;
 
-        let state_bytes = serde_json::to_vec(&checkpoint.state).map_err(|source| {
-            return Error::InvalidJson {
-                path: PathBuf::from("<checkpoint-state>"),
-                json_path: "$".to_owned(),
-                source,
-            };
-        })?;
-
-        let state_blake3 = blake3::hash(&state_bytes).to_hex().to_string();
-        let semantic_hash = semantic_state_hash(&checkpoint.state)?;
-
         if checkpoint.version != REPLAY_CHECKPOINT_VERSION
             || checkpoint.state_format_version != STATE_FORMAT_VERSION
             || checkpoint.ghostty_revision != GHOSTTY_REVISION
             || checkpoint.state_point != *point
             || checkpoint.final_event_hash != completion.final_event_hash
             || checkpoint.completion_blake3 != blake3::hash(&completion_bytes).to_hex().to_string()
-            || checkpoint.state_blake3 != state_blake3
-            || checkpoint.state_hash != semantic_hash
         {
             return Err(observation_error(
                 "replay checkpoint does not match exact canonical source bytes",
@@ -181,17 +200,17 @@ pub(super) fn publish_checkpoint(
     point: &StatePoint,
     inspection: &StateInspection,
 ) -> Result<()> {
-    let state = CachedSemanticState {
+    let state = CheckpointState {
         state_id: inspection.record.state_id,
         event_seq: inspection.record.event_seq,
         event_byte_offset: inspection.record.event_byte_offset,
         monotonic_ns: Some(inspection.record.monotonic_ns),
-        state_hash: inspection.record.state_hash.clone(),
+        state_hash: &inspection.record.state_hash,
         presented: inspection.record.presented,
-        state: inspection.state.clone(),
+        state: &inspection.state,
     };
 
-    return publish_positioned_checkpoint(validated, point, &state);
+    return publish_positioned_checkpoint(validated, point, state);
 }
 
 pub(crate) fn publish_endpoint_checkpoint(
@@ -199,23 +218,23 @@ pub(crate) fn publish_endpoint_checkpoint(
     point: &StatePoint,
     inspection: &EndpointInspection,
 ) -> Result<()> {
-    let state = CachedSemanticState {
+    let state = CheckpointState {
         state_id: inspection.state_id,
         event_seq: inspection.event_seq,
         event_byte_offset: inspection.event_byte_offset,
         monotonic_ns: inspection.monotonic_ns,
-        state_hash: inspection.state_hash.clone(),
+        state_hash: &inspection.state_hash,
         presented: inspection.presented,
-        state: inspection.state.clone(),
+        state: &inspection.state,
     };
 
-    return publish_positioned_checkpoint(validated, point, &state);
+    return publish_positioned_checkpoint(validated, point, state);
 }
 
 fn publish_positioned_checkpoint(
     validated: &ValidatedSession,
     point: &StatePoint,
-    state: &CachedSemanticState,
+    state: CheckpointState<'_>,
 ) -> Result<()> {
     if state.event_seq.is_none() || state.monotonic_ns.is_none() {
         return Ok(());
@@ -226,7 +245,7 @@ fn publish_positioned_checkpoint(
 fn publish_cached_checkpoint(
     validated: &ValidatedSession,
     point: &StatePoint,
-    state: &CachedSemanticState,
+    state: CheckpointState<'_>,
 ) -> Result<()> {
     let session = validated.root();
     let completion = validated.completion();
@@ -243,31 +262,31 @@ fn publish_cached_checkpoint(
     ensure_private_cache_directory(directory)?;
 
     let completion_bytes = read_completion_bytes(session)?;
-    let state_bytes = serde_json::to_vec(&state.state).map_err(|source| {
+    let mut state_digest = blake3::Hasher::new();
+    serde_json::to_writer(&mut state_digest, state.state).map_err(|source| {
         return Error::InvalidJson {
             path: PathBuf::from("<checkpoint-state>"),
             json_path: "$".to_owned(),
             source,
         };
     })?;
-
-    let checkpoint = ReplayCheckpoint {
+    let checkpoint = CheckpointPayload {
         version: REPLAY_CHECKPOINT_VERSION,
         state_format_version: STATE_FORMAT_VERSION,
-        ghostty_revision: GHOSTTY_REVISION.to_owned(),
-        state_point: point.clone(),
+        ghostty_revision: GHOSTTY_REVISION,
+        state_point: point,
         completion_blake3: blake3::hash(&completion_bytes).to_hex().to_string(),
-        final_event_hash: completion.final_event_hash.clone(),
+        final_event_hash: &completion.final_event_hash,
         state_id: state.state_id,
         event_seq: state.event_seq,
         event_byte_offset: state.event_byte_offset,
         monotonic_ns: state.monotonic_ns,
-        state_hash: state.state_hash.clone(),
+        state_hash: state.state_hash,
         presented: state.presented,
-        state: state.state.clone(),
-        state_blake3: blake3::hash(&state_bytes).to_hex().to_string(),
+        state: state.state,
+        state_blake3: state_digest.finalize().to_hex().to_string(),
     };
-    let bytes = trust::encode(validated, checkpoint)?;
+    let bytes = trust::encode(validated, &checkpoint)?;
     let compressed = encode_all(bytes.as_slice(), 3).map_err(|error| {
         return observation_error(format!("could not compress replay checkpoint: {error}"));
     })?;
@@ -277,8 +296,6 @@ fn publish_cached_checkpoint(
 
         return Ok(());
     }
-
-    validated.check()?;
 
     write_secure(&path, &compressed)?;
     enforce_replay_cache_limits(session, Some(&path))?;
@@ -369,6 +386,7 @@ pub fn prune_replay_cache(session: &Path) -> Result<ReplayCachePruneReport> {
     });
 }
 
+// The caller syncs the cache directory after any removal.
 fn enforce_replay_cache_limits(session: &Path, preserve: Option<&Path>) -> Result<()> {
     let directory = SessionLayout::new(session).derived_cache();
     let mut entries = replay_cache_entries(&directory)?;
@@ -403,7 +421,7 @@ fn enforce_replay_cache_limits(session: &Path, preserve: Option<&Path>) -> Resul
         bytes = bytes.saturating_sub(entry.bytes);
     }
 
-    return Ok(sync_directory(&directory)?);
+    return Ok(());
 }
 
 fn replay_cache_entries(directory: &Path) -> Result<Vec<ReplayCacheEntry>> {

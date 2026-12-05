@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     replay::{
-        timeline_event, trust::SourceIdentity, visit_recording_replay_range_while, ValidatedSession,
+        timeline_event, trust::SourceIdentity, visit_recording_replay_range_while, SessionSource,
+        ValidatedSession,
     },
     Result,
 };
@@ -117,8 +118,11 @@ fn visit_recording_timeline_while(
     let mut pending = auxiliary()?;
 
     visit_recording_replay_range_while(
-        session,
-        completed,
+        if completed {
+            SessionSource::Completed(session)
+        } else {
+            SessionSource::Prefix(session)
+        },
         range,
         &AtomicBool::new(false),
         |visit| {
