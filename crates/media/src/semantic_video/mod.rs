@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, PoisonError,
     },
@@ -385,6 +385,7 @@ struct FrameSchedule<'schedule> {
     source: &'schedule SemanticVideoSourcePlan,
     jobs: Sender<FrameJob>,
     in_flight: Receiver<()>,
+    cancelled: &'schedule AtomicBool,
     next_sequence: u64,
     next_frame: u64,
     presented_state_count: u64,
@@ -402,6 +403,10 @@ impl FrameSchedule<'_> {
         if end_frame <= self.next_frame {
             self.suppressed_state_count = self.suppressed_state_count.saturating_add(1);
             return Ok(());
+        }
+
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(video_error("semantic frame scheduler cancelled"));
         }
 
         let repeated = self
@@ -425,6 +430,10 @@ impl FrameSchedule<'_> {
             .recv()
             .map_err(|_error| return video_error("semantic frame writer stopped"))?;
 
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(video_error("semantic frame scheduler cancelled"));
+        }
+
         self.jobs
             .send(job)
             .map_err(|_error| return video_error("semantic frame renderers stopped"))?;
@@ -446,6 +455,23 @@ fn write_scheduled_frames<W: Write + Send>(
     span_sink: &mut (dyn FnMut(&SemanticFrameSpan) -> Result<()> + Send),
     produce: impl FnOnce(&mut FrameSchedule<'_>) -> Result<()>,
 ) -> Result<FrameSummary> {
+    return write_scheduled_frames_with_renderer(
+        source,
+        output,
+        span_sink,
+        produce,
+        |raster, _sequence, state, source| return raster.render(state, source),
+    );
+}
+
+fn write_scheduled_frames_with_renderer<W: Write + Send>(
+    source: &SemanticVideoSourcePlan,
+    output: &mut W,
+    span_sink: &mut (dyn FnMut(&SemanticFrameSpan) -> Result<()> + Send),
+    produce: impl FnOnce(&mut FrameSchedule<'_>) -> Result<()>,
+    render_state: impl Fn(&mut WorkerRaster, u64, SemanticState, &SemanticVideoSourcePlan) -> Result<Vec<u8>>
+        + Sync,
+) -> Result<FrameSummary> {
     let expected_bytes = usize::from(source.canvas.width)
         .saturating_mul(usize::from(source.canvas.height))
         .saturating_mul(4);
@@ -465,15 +491,25 @@ fn write_scheduled_frames<W: Write + Send>(
     }
 
     let job_receiver = Mutex::new(job_receiver);
+    let cancelled_flag = AtomicBool::new(false);
+    let cancelled = &cancelled_flag;
 
     return thread::scope(|scope| {
         let renderers = (0..workers)
             .map(|_| {
                 let result_sender = result_sender.clone();
                 let job_receiver = &job_receiver;
+                let render_state = &render_state;
 
                 return scope.spawn(move || {
-                    render_jobs(job_receiver, &result_sender, source, expected_bytes);
+                    render_jobs(
+                        job_receiver,
+                        &result_sender,
+                        source,
+                        expected_bytes,
+                        cancelled,
+                        render_state,
+                    );
                 });
             })
             .collect::<Vec<_>>();
@@ -481,13 +517,20 @@ fn write_scheduled_frames<W: Write + Send>(
         drop(result_sender);
 
         let writer = scope.spawn(move || {
-            return write_ordered_frames(output, span_sink, &result_receiver, &token_sender);
+            return write_ordered_frames(
+                output,
+                span_sink,
+                result_receiver,
+                token_sender,
+                cancelled,
+            );
         });
 
         let mut schedule = FrameSchedule {
             source,
             jobs: job_sender,
             in_flight: token_receiver,
+            cancelled,
             next_sequence: 0,
             next_frame: 0,
             presented_state_count: 0,
@@ -498,6 +541,7 @@ fn write_scheduled_frames<W: Write + Send>(
         let produced = produce(&mut schedule);
         let FrameSchedule {
             jobs,
+            in_flight,
             next_frame,
             presented_state_count,
             rendered_state_count,
@@ -506,6 +550,7 @@ fn write_scheduled_frames<W: Write + Send>(
         } = schedule;
 
         drop(jobs);
+        drop(in_flight);
 
         let mut renderer_panicked = false;
         for renderer in renderers {
@@ -538,20 +583,69 @@ fn write_scheduled_frames<W: Write + Send>(
     });
 }
 
+struct JobGuard<'job> {
+    sequence: u64,
+    span: Option<SemanticFrameSpan>,
+    results: &'job Sender<(u64, FrameResult)>,
+    cancelled: &'job AtomicBool,
+}
+
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        let Some(span) = self.span.take() else {
+            return;
+        };
+        drop(self.results.send((
+            self.sequence,
+            FrameResult {
+                span,
+                pixels: Err(video_error("semantic frame renderer panicked")),
+            },
+        )));
+
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 fn render_jobs(
     jobs: &Mutex<Receiver<FrameJob>>,
     results: &Sender<(u64, FrameResult)>,
     source: &SemanticVideoSourcePlan,
     expected_bytes: usize,
+    cancelled: &AtomicBool,
+    render_state: &impl Fn(
+        &mut WorkerRaster,
+        u64,
+        SemanticState,
+        &SemanticVideoSourcePlan,
+    ) -> Result<Vec<u8>>,
 ) {
     let mut raster = WorkerRaster::default();
 
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+
         let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
         let Ok(job) = job else {
             return;
         };
-        let pixels = job.state.map(|state| return raster.render(state, source));
+
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+
+        let mut guard = JobGuard {
+            sequence: job.sequence,
+            span: Some(job.span),
+            results,
+            cancelled,
+        };
+
+        let pixels = job
+            .state
+            .map(|state| return render_state(&mut raster, job.sequence, state, source));
 
         let pixels = pixels.transpose().and_then(|pixels| {
             if pixels
@@ -565,12 +659,20 @@ fn render_jobs(
             return Ok(pixels);
         });
 
-        let result = FrameResult {
-            span: job.span,
-            pixels,
+        let Some(span) = guard.span.take() else {
+            return;
         };
 
-        if results.send((job.sequence, result)).is_err() {
+        let is_err = pixels.is_err();
+        let result = FrameResult { span, pixels };
+        let send_failed = results.send((job.sequence, result)).is_err();
+
+        if is_err {
+            cancelled.store(true, Ordering::Release);
+            return;
+        }
+
+        if send_failed {
             return;
         }
     }
@@ -653,42 +755,87 @@ fn changed_rows(previous: &SemanticState, state: &SemanticState) -> Option<Vec<u
     return Some(rows);
 }
 
+fn drain_result_error(results: &Receiver<(u64, FrameResult)>) -> Error {
+    while let Ok((_, result)) = results.try_recv() {
+        if let Err(error) = result.pixels {
+            return error;
+        }
+    }
+    return video_error("semantic frame renderer failed");
+}
+
 fn write_ordered_frames(
     output: &mut impl Write,
     span_sink: &mut (dyn FnMut(&SemanticFrameSpan) -> Result<()> + Send),
-    results: &Receiver<(u64, FrameResult)>,
-    in_flight: &Sender<()>,
+    results: Receiver<(u64, FrameResult)>,
+    in_flight: Sender<()>,
+    cancelled: &AtomicBool,
 ) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut reordered = BTreeMap::new();
     let mut next_sequence = 0_u64;
     let mut last_pixels: Option<Vec<u8>> = None;
-    for (sequence, result) in results {
-        reordered.insert(sequence, result);
 
-        while let Some(FrameResult { span, pixels }) = reordered.remove(&next_sequence) {
-            if let Some(pixels) = pixels? {
+    while let Ok((sequence, result)) = results.recv() {
+        let pixels = match result.pixels {
+            Ok(pixels) => pixels,
+            Err(error) => {
+                cancelled.store(true, Ordering::Release);
+
+                drop(in_flight);
+                return Err(error);
+            }
+        };
+
+        if cancelled.load(Ordering::Acquire) {
+            drop(in_flight);
+            return Err(drain_result_error(&results));
+        }
+
+        reordered.insert(sequence, (result.span, pixels));
+
+        while let Some((span, pixels)) = reordered.remove(&next_sequence) {
+            if let Some(pixels) = pixels {
                 last_pixels = Some(pixels);
             }
 
-            let pixels = last_pixels
-                .as_deref()
-                .ok_or_else(|| return video_error("semantic frame repeat has no prior frame"))?;
+            let Some(pixels) = last_pixels.as_deref() else {
+                cancelled.store(true, Ordering::Release);
+
+                drop(in_flight);
+                return Err(video_error("semantic frame repeat has no prior frame"));
+            };
 
             for _ in span.start_frame..span.end_frame {
-                output.write_all(pixels).map_err(|source_error| {
-                    return filesystem_error("<ffmpeg-stdin>", source_error);
-                })?;
+                if let Err(source_error) = output.write_all(pixels) {
+                    cancelled.store(true, Ordering::Release);
+
+                    drop(in_flight);
+                    return Err(filesystem_error("<ffmpeg-stdin>", source_error));
+                }
 
                 hasher.update(pixels);
             }
 
-            span_sink(&span)?;
+            if let Err(error) = span_sink(&span) {
+                cancelled.store(true, Ordering::Release);
+
+                drop(in_flight);
+                return Err(error);
+            }
+
             next_sequence = next_sequence.saturating_add(1);
 
             // The scheduler may already have finished, so a closed token channel is expected.
-            in_flight.send(()).unwrap_or_default();
+            if in_flight.send(()).is_err() && cancelled.load(Ordering::Acquire) {
+                return Err(drain_result_error(&results));
+            }
         }
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        drop(in_flight);
+        return Err(drain_result_error(&results));
     }
 
     if !reordered.is_empty() {
@@ -1352,5 +1499,110 @@ mod tests {
                 assert_eq!(pixels[offset + 3], 255);
             }
         }
+    }
+
+    #[test]
+    fn scheduler_terminates_without_deadlocking_when_early_worker_panics_with_full_window() {
+        use std::time::{Duration, Instant};
+
+        let font_set = semantic_font_set().expect("semantic font set");
+        let mut engine = GhosttyVt::new(2, 2, 0).expect("semantic engine");
+        engine.write(b"A");
+        let state = engine.snapshot().expect("semantic state");
+        let frame_count = u64::try_from(MAX_RASTER_WORKERS * 2 + 4).expect("frame count fits u64");
+        let source = SemanticVideoSourcePlan {
+            version: SEMANTIC_VIDEO_VERSION,
+            session: PathBuf::from("session"),
+            session_id: uuid::Uuid::nil(),
+            source_event_hash: "a".repeat(64),
+            start_monotonic_ns: 0,
+            end_monotonic_ns: 1,
+            fps: 1,
+            frame_count,
+            canvas: SemanticVideoCanvas {
+                cols: 2,
+                rows: 2,
+                cell_width: SEMANTIC_CELL_WIDTH,
+                cell_height: SEMANTIC_CELL_HEIGHT,
+                width: 24,
+                height: 48,
+                policy: "max_grid_top_left_v1".to_owned(),
+            },
+            renderer: SEMANTIC_PNG_RENDERER.to_owned(),
+            raster_profile: SemanticRasterProfile::Direct,
+            fonts: font_set.resources().cloned().collect(),
+            font_set_blake3: font_set.font_set_blake3().to_owned(),
+            scheduling_policy: "latest_presented_at_frame_start_v1".to_owned(),
+        };
+
+        let workers = thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_RASTER_WORKERS);
+        let in_flight_limit = workers.saturating_mul(2);
+        let window_filled = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut discard_span = |_: &SemanticFrameSpan| return Ok(());
+            let producer_window_filled = Arc::clone(&window_filled);
+            let worker_window_filled = Arc::clone(&window_filled);
+            let outcome = write_scheduled_frames_with_renderer(
+                &source,
+                &mut bytes,
+                &mut discard_span,
+                |schedule| {
+                    for index in 0..frame_count {
+                        if index == u64::try_from(in_flight_limit).expect("limit fits u64") {
+                            producer_window_filled.store(true, Ordering::Release);
+                        }
+
+                        schedule.emit(
+                            PendingState {
+                                state_id: index,
+                                state_hash: format!("s{index}"),
+                                monotonic_ns: 0,
+                                state: state.clone(),
+                            },
+                            index + 1,
+                        )?;
+                    }
+                    return Ok(());
+                },
+                move |raster, sequence, frame_state, plan| {
+                    if sequence == 0 {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !worker_window_filled.load(Ordering::Acquire)
+                            && Instant::now() < deadline
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+
+                        // Let the producer enter `in_flight.recv()` on the full window.
+                        thread::sleep(Duration::from_millis(10));
+                        panic!("simulated early worker panic");
+                    }
+
+                    return raster.render(frame_state, plan);
+                },
+            );
+
+            drop(done_tx.send(outcome));
+        });
+
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scheduler must terminate promptly instead of deadlocking");
+
+        handle.join().expect("test thread completed");
+
+        let Err(error) = result else {
+            panic!("expected scheduler error after worker panic");
+        };
+
+        assert!(
+            error.to_string().contains("panicked"),
+            "unexpected error: {error}"
+        );
     }
 }
