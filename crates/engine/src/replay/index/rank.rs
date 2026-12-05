@@ -61,6 +61,24 @@ impl TimelineRanks {
         }
     }
 
+    // Fold any canonical event strictly earlier than `event_seq` into `canonical_count` so long
+    // runs of canonical events between checkpoints keep O(1) memory.
+    pub(super) fn retire_before(&mut self, event_seq: u64) -> Result<()> {
+        while self
+            .canonical
+            .front()
+            .is_some_and(|&(_, seq, _, _)| return seq < event_seq)
+        {
+            self.canonical_count = self
+                .canonical_count
+                .checked_add(1)
+                .ok_or_else(|| return invalid_replay("canonical timeline rank overflow"))?;
+
+            self.canonical.pop_front();
+        }
+        return Ok(());
+    }
+
     fn advance_control(&mut self) -> Result<()> {
         self.line.clear();
         let bytes = self.controls.read_line(&mut self.line).map_err(|source| {

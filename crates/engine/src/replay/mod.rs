@@ -45,7 +45,8 @@ pub use index::{
     index_session_range, index_session_with_options, index_session_with_stride,
 };
 pub(crate) use index::{
-    open_seekable, seekable_len, DerivedIndex, SeekableReader, CONTROL_INDEX, CONTROL_SOURCE_INDEX,
+    open_seekable_file, seekable_len_file, DerivedIndex, SeekableReader, CONTROL_INDEX,
+    CONTROL_SOURCE_INDEX,
 };
 pub use trust::ValidatedSession;
 

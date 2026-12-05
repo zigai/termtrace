@@ -1,6 +1,8 @@
 use super::{
     invalid_replay, json_error, replay_for_index,
-    trust::{metadata_identity, FileIdentity, SourceIdentity, ValidatedSession},
+    trust::{
+        open_directory, open_relative_regular_at, FileIdentity, SourceIdentity, ValidatedSession,
+    },
     ReplaySeed, ReplayStop, ReplayVisit, POSITION_STRIDE,
 };
 use crate::completion;
@@ -8,6 +10,7 @@ use crate::{timeline::resolve_source_range, Error, Result};
 use serde::Serialize;
 use std::{
     cell::{OnceCell, RefCell},
+    collections::BTreeMap,
     env,
     fmt::Write as _,
     fs::File,
@@ -53,7 +56,7 @@ mod verified;
 
 use control::write_control_index;
 use rank::TimelineRanks;
-pub(crate) use seekable::{open_seekable, seekable_len, SeekableReader};
+pub(crate) use seekable::{open_seekable_file, seekable_len_file, SeekableReader};
 use source::{FileBoundary, IndexSource};
 
 // Seeks restore a checkpoint and replay from it, so the positions between checkpoints grow with
@@ -370,6 +373,7 @@ pub(crate) struct DerivedIndex {
     final_state_id: u64,
     latest_presented_state_id: Option<u64>,
     sampled: bool,
+    members: BTreeMap<String, FileIdentity>,
     checkpoints: OnceCell<Vec<SemanticReplayCheckpoint>>,
 }
 
@@ -440,85 +444,104 @@ impl DerivedIndex {
         }
 
         let manifest_path = session.join(layout::DERIVED).join(INDEX_MANIFEST);
-        let read = read_identified(&manifest_path)?;
+        let mut read = read_session_manifest(session)?;
+        let mut retried_missing = false;
+        loop {
+            if let Some((bytes, _)) = &read {
+                let format: Format = serde_json::from_slice(bytes)
+                    .map_err(|source| return json_error(manifest_path.clone(), source))?;
 
-        if let Some((bytes, _)) = &read {
-            let format: Format = serde_json::from_slice(bytes)
-                .map_err(|source| return json_error(manifest_path.clone(), source))?;
-
-            if format.version != STATE_FORMAT_VERSION || format.ghostty_revision != GHOSTTY_REVISION
-            {
-                return Ok(None);
+                if format.version != STATE_FORMAT_VERSION
+                    || format.ghostty_revision != GHOSTTY_REVISION
+                {
+                    return Ok(None);
+                }
             }
-        }
 
-        if let Some((bytes, identity)) = &read
-            && verified::is_verified(session, session_manifest_hash, final_event_hash, identity)
-        {
-            let manifest: ReplayManifest = serde_json::from_slice(bytes)
-                .map_err(|source| return json_error(manifest_path.clone(), source))?;
+            if let Some((bytes, identity)) = &read
+                && let Some(members) = verified::verified_members(
+                    session,
+                    session_manifest_hash,
+                    final_event_hash,
+                    identity,
+                )
+            {
+                let manifest: ReplayManifest = serde_json::from_slice(bytes)
+                    .map_err(|source| return json_error(manifest_path, source))?;
 
-            return Ok(Self::from_manifest(
-                session.join(layout::DERIVED),
-                &manifest,
-            ));
-        }
+                return Ok(Self::from_manifest(
+                    session.join(layout::DERIVED),
+                    &manifest,
+                    members,
+                ));
+            }
 
-        // Identities taken before and after verification pin exactly the bytes it checked.
-        let before = match (&read, validated) {
-            (Some((bytes, _)), Some(_)) => serde_json::from_slice::<ReplayManifest>(bytes)
-                .ok()
-                .map(|manifest| return verified::verified_entries(&manifest.members))
-                .map(|entries| return verified::capture(session, entries))
-                .transpose()
-                .ok()
-                .flatten(),
-            _ => None,
-        };
+            // Capture identities for the exact manifest read above before verifying so any
+            // replacement during verification is rejected instead of accepted unverified.
+            let prepared = match &read {
+                Some((bytes, identity)) => match serde_json::from_slice::<ReplayManifest>(bytes) {
+                    Ok(manifest) => match verified::verified_entries(&manifest.members) {
+                        Ok(entries) => match verified::capture(session, &entries) {
+                            Ok(before) => Ok(Some((manifest, identity.clone(), entries, before))),
+                            Err(error) => Err(error),
+                        },
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(json_error(manifest_path.clone(), error)),
+                },
+                None => Ok(None),
+            };
 
-        let Some(directory) = open_verified_artifact(
-            session,
-            layout::DERIVED,
-            session_manifest_hash,
-            final_event_hash,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let (bytes, identity) = match read {
-            Some(read) => read,
-            None => read_identified(&manifest_path)?.ok_or_else(|| {
-                return invalid_replay("verified derived index manifest disappeared");
-            })?,
-        };
-        let manifest: ReplayManifest = serde_json::from_slice(&bytes)
-            .map_err(|source| return json_error(manifest_path, source))?;
-
-        if let (Some(validated), Some(before)) = (validated, before) {
-            let after = verified::capture(
+            let Some(directory) = open_verified_artifact(
                 session,
-                before
-                    .iter()
-                    .map(|(entry, _)| return entry.clone())
-                    .collect(),
-            );
+                layout::DERIVED,
+                session_manifest_hash,
+                final_event_hash,
+            )?
+            else {
+                return Ok(None);
+            };
+
+            let Some((manifest, identity, entries, before)) = prepared? else {
+                if !retried_missing {
+                    retried_missing = true;
+                    read = read_session_manifest(session)?;
+
+                    if read.is_some() {
+                        continue;
+                    }
+                }
+
+                return Err(invalid_replay(
+                    "verified derived index manifest changed during verification",
+                ));
+            };
+            let after = verified::capture(session, &entries)?;
 
             let manifest_entry = format!("{}/{INDEX_MANIFEST}", layout::DERIVED);
 
-            if after.is_ok_and(|after| return after == before)
-                && before
+            if after != before
+                || !after
                     .iter()
                     .any(|(entry, current)| return *entry == manifest_entry && *current == identity)
             {
-                verified::publish(validated, session_manifest_hash, final_event_hash, &before);
+                return Err(invalid_replay("derived index changed during verification"));
             }
-        }
 
-        return Ok(Self::from_manifest(directory, &manifest));
+            if let Some(validated) = validated {
+                verified::publish(validated, session_manifest_hash, final_event_hash, &after);
+            }
+
+            let members = verified::member_identities(&after);
+            return Ok(Self::from_manifest(directory, &manifest, members));
+        }
     }
 
-    fn from_manifest(directory: PathBuf, manifest: &ReplayManifest) -> Option<Self> {
+    fn from_manifest(
+        directory: PathBuf,
+        manifest: &ReplayManifest,
+        members: BTreeMap<String, FileIdentity>,
+    ) -> Option<Self> {
         if manifest.version != STATE_FORMAT_VERSION
             || manifest.ghostty_revision != GHOSTTY_REVISION
             || manifest.state_selection != StateSelection::All
@@ -530,13 +553,34 @@ impl DerivedIndex {
             final_state_id: manifest.final_state_id,
             latest_presented_state_id: manifest.latest_presented_state_id,
             sampled: manifest.sampling_stride_ns.is_some(),
+            members,
             checkpoints: OnceCell::new(),
         });
     }
 
-    /// Path of one verified index member.
-    pub(crate) fn member(&self, name: &str) -> PathBuf {
-        return self.directory.join(name);
+    pub(crate) fn has_member(&self, name: &str) -> bool {
+        return self.members.contains_key(name);
+    }
+
+    pub(crate) fn open_member_if_present(&self, name: &str) -> Result<Option<(File, PathBuf)>> {
+        let Some(expected) = self.members.get(name) else {
+            return Ok(None);
+        };
+
+        let directory_fd = open_directory(&self.directory)?;
+        let (file, actual) = open_relative_regular_at(&directory_fd, &self.directory, name)?;
+        if &actual != expected {
+            return Err(invalid_replay(format!(
+                "derived index member `{name}` changed after verification"
+            )));
+        }
+        return Ok(Some((file, self.directory.join(name))));
+    }
+
+    fn open_member(&self, name: &str) -> Result<(File, PathBuf)> {
+        return self.open_member_if_present(name)?.ok_or_else(|| {
+            return invalid_replay(format!("verified derived index is missing `{name}`"));
+        });
     }
 
     pub(crate) fn final_state_id(&self) -> u64 {
@@ -563,14 +607,13 @@ impl DerivedIndex {
     }
 
     fn read_checkpoints(&self) -> Result<Vec<SemanticReplayCheckpoint>> {
-        let path = self.directory.join(CHECKPOINTS);
+        let (file, path) = self.open_member(CHECKPOINTS)?;
         let filesystem_error = |source| {
             return Error::Filesystem {
                 path: path.clone(),
                 source,
             };
         };
-        let file = fs_err::File::open(&path).map_err(filesystem_error)?;
         let decoder = zstd::stream::read::Decoder::new(file).map_err(filesystem_error)?;
 
         let mut checkpoints = Vec::new();
@@ -587,7 +630,8 @@ impl DerivedIndex {
     }
 
     pub(crate) fn seed(&self, checkpoint: &SemanticReplayCheckpoint) -> Result<ReplaySeed> {
-        return read_checkpoint_frame(&self.directory.join(CHECKPOINT_FRAMES), checkpoint);
+        let (file, path) = self.open_member(CHECKPOINT_FRAMES)?;
+        return read_checkpoint_frame(file, &path, checkpoint);
     }
 
     // A checkpoint inside an event at the range start already applied some of its bytes.
@@ -640,17 +684,9 @@ impl DerivedIndex {
         &self,
         mut visitor: impl FnMut(StateIndexEntry) -> Result<bool>,
     ) -> Result<()> {
-        let path = self.directory.join(STATE_INDEX);
-        let file = fs_err::File::open(&path).map_err(|source| {
-            return Error::Filesystem {
-                path: path.clone(),
-                source,
-            };
-        })?;
-
+        let (file, path) = self.open_member(STATE_INDEX)?;
         let mut reader = BufReader::new(file);
         let mut line = String::new();
-
         loop {
             line.clear();
             if reader.read_line(&mut line).map_err(|source| {
@@ -673,21 +709,27 @@ impl DerivedIndex {
     }
 }
 
-// The bytes of a file together with the identity of the open file they were read from.
-fn read_identified(path: &Path) -> Result<Option<(Vec<u8>, FileIdentity)>> {
-    let filesystem_error = |source| {
-        return Error::Filesystem {
-            path: path.to_path_buf(),
-            source,
-        };
+// The bytes of the derived manifest together with the identity of the open file it came from.
+fn read_session_manifest(session: &Path) -> Result<Option<(Vec<u8>, FileIdentity)>> {
+    let session_fd = match open_directory(session) {
+        Ok(fd) => fd,
+        Err(Error::Filesystem { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(filesystem_error(source)),
+
+    let relative = format!("{}/{INDEX_MANIFEST}", layout::DERIVED);
+    let (mut file, identity) = match open_relative_regular_at(&session_fd, session, &relative) {
+        Ok(opened) => opened,
+        Err(Error::Filesystem { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
-    let metadata = file.metadata().map_err(filesystem_error)?;
-    let length = usize::try_from(metadata.len()).map_err(|source| {
+
+    let path = session.join(layout::DERIVED).join(INDEX_MANIFEST);
+    let length = usize::try_from(identity.bytes).map_err(|source| {
         return Error::InvalidReplay {
             reason: "derived index manifest does not fit in memory".to_owned(),
             source: Some(Box::new(source)),
@@ -695,12 +737,13 @@ fn read_identified(path: &Path) -> Result<Option<(Vec<u8>, FileIdentity)>> {
     })?;
 
     let mut bytes = vec![0; length];
-    file.read_exact(&mut bytes).map_err(filesystem_error)?;
+    file.read_exact(&mut bytes)
+        .map_err(|source| return Error::Filesystem { path, source })?;
 
-    return Ok(Some((bytes, metadata_identity(&metadata))));
+    return Ok(Some((bytes, identity)));
 }
 
-fn read_block(path: &Path, offset: u64, length: u64) -> Result<Vec<u8>> {
+fn read_block(mut file: File, path: &Path, offset: u64, length: u64) -> Result<Vec<u8>> {
     let filesystem_error = |source| {
         return Error::Filesystem {
             path: path.to_path_buf(),
@@ -711,7 +754,6 @@ fn read_block(path: &Path, offset: u64, length: u64) -> Result<Vec<u8>> {
     let length = usize::try_from(length)
         .map_err(|source| return checkpoint_length_error("frame", source))?;
 
-    let mut file = fs_err::File::open(path).map_err(filesystem_error)?;
     file.seek(SeekFrom::Start(offset))
         .map_err(filesystem_error)?;
 
@@ -720,8 +762,12 @@ fn read_block(path: &Path, offset: u64, length: u64) -> Result<Vec<u8>> {
     return decode_all(compressed.as_slice()).map_err(filesystem_error);
 }
 
-fn read_checkpoint_frame(path: &Path, entry: &SemanticReplayCheckpoint) -> Result<ReplaySeed> {
-    let frame = read_block(path, entry.offset, entry.length)?;
+fn read_checkpoint_frame(
+    file: File,
+    path: &Path,
+    entry: &SemanticReplayCheckpoint,
+) -> Result<ReplaySeed> {
+    let frame = read_block(file, path, entry.offset, entry.length)?;
 
     let malformed = || return invalid_replay("replay checkpoint frame is malformed");
     let (record_len, rest) = frame.split_first_chunk::<4>().ok_or_else(malformed)?;
@@ -1116,25 +1162,26 @@ fn write_source_index(
         return Some(current);
     })
     .map(|record| {
-        return record.map(|(record, position)| {
-            match &record.event {
-                Event::ResizeIntent { operation_id, .. } => {
-                    pending_resizes
-                        .borrow_mut()
-                        .push((*operation_id, position.clone()));
-                }
-                Event::ResizeResult { operation_id, .. } => {
-                    pending_resizes
-                        .borrow_mut()
-                        .retain(|(pending, _)| return pending != operation_id);
-                }
-                _ => {}
+        let (record, position) = record?;
+        ranks.borrow_mut().retire_before(record.seq)?;
+
+        match &record.event {
+            Event::ResizeIntent { operation_id, .. } => {
+                pending_resizes
+                    .borrow_mut()
+                    .push((*operation_id, position.clone()));
             }
+            Event::ResizeResult { operation_id, .. } => {
+                pending_resizes
+                    .borrow_mut()
+                    .retain(|(pending, _)| return pending != operation_id);
+            }
+            _ => {}
+        }
 
-            *last_position.borrow_mut() = position;
+        *last_position.borrow_mut() = position;
 
-            return record;
-        });
+        return Ok(record);
     });
     let artifacts = replay_for_index(
         source.header(),

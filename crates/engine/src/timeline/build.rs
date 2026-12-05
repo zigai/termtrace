@@ -1,6 +1,6 @@
 use super::selection::range_error;
 use crate::replay::{
-    open_seekable, seekable_len, timeline_event, visit_replay_range_while,
+    open_seekable_file, seekable_len_file, timeline_event, visit_replay_range_while,
     visit_replay_seeded_while, DerivedIndex, ReplaySeed, ReplayVisit, SeekableReader,
     CONTROL_INDEX, CONTROL_SOURCE_INDEX,
 };
@@ -281,12 +281,10 @@ impl IndexedTokenTimelineCursor {
         offset: u64,
         record_metrics: bool,
     ) -> Result<Option<Self>> {
-        let path = index.member(CONTROL_INDEX);
-        if !path.is_file() {
+        let Some((file, path)) = index.open_member_if_present(CONTROL_INDEX)? else {
             return Ok(None);
-        }
-
-        let reader = open_seekable(&path, offset)?;
+        };
+        let reader = open_seekable_file(file, &path, offset)?;
 
         return Ok(Some(Self {
             path,
@@ -497,10 +495,7 @@ fn locate_range_control_offset(
     let Some(index) = index else {
         return Ok(None);
     };
-    let controls_path = index.member(CONTROL_INDEX);
-    let source_index_path = index.member(CONTROL_SOURCE_INDEX);
-
-    if !controls_path.is_file() || !source_index_path.is_file() {
+    if !index.has_member(CONTROL_INDEX) || !index.has_member(CONTROL_SOURCE_INDEX) {
         return Ok(None);
     }
 
@@ -518,12 +513,22 @@ fn locate_range_control_offset(
             });
         });
     let Some((first_event, last_event)) = relevant_bounds else {
-        return seekable_len(&controls_path).map(Some);
+        let Some((controls_file, controls_path)) = index.open_member_if_present(CONTROL_INDEX)?
+        else {
+            return Ok(None);
+        };
+        return seekable_len_file(controls_file, &controls_path).map(Some);
     };
 
     let mut offset = None;
 
-    for line in open_seekable(&source_index_path, 0)?.lines() {
+    let Some((source_file, source_index_path)) =
+        index.open_member_if_present(CONTROL_SOURCE_INDEX)?
+    else {
+        return Ok(None);
+    };
+
+    for line in open_seekable_file(source_file, &source_index_path, 0)?.lines() {
         let line = line.map_err(|source| {
             return Error::Filesystem {
                 path: source_index_path.clone(),

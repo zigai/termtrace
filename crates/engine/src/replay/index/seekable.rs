@@ -3,7 +3,7 @@
 // uncompressed length, the frame count, and `MAGIC`. Offsets callers store are uncompressed, so a
 // reader opened at one yields exactly the bytes a plain file would from that position.
 
-use super::super::invalid_replay;
+use super::super::{invalid_replay, trust::open_regular_nofollow};
 use crate::{Error, Result};
 use std::{
     fs::File,
@@ -191,25 +191,33 @@ fn read_table(file: &mut File, path: &Path) -> Result<Table> {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn seekable_len(path: &Path) -> Result<u64> {
-    let mut file = File::open(path).map_err(|source| {
-        return Error::Filesystem {
-            path: path.to_path_buf(),
-            source,
-        };
-    })?;
+    let (file, _) = open_regular_nofollow(path)?;
+    return seekable_len_file(file, path);
+}
 
+pub(crate) fn seekable_len_file(mut file: File, path: &Path) -> Result<u64> {
     return Ok(read_table(&mut file, path)?.uncompressed);
 }
 
 pub(crate) fn open_seekable(path: &Path, offset: u64) -> Result<SeekableReader> {
+    let (file, _) = open_regular_nofollow(path)?;
+    return open_seekable_file(file, path, offset);
+}
+
+pub(crate) fn open_seekable_file(
+    mut file: File,
+    path: &Path,
+    offset: u64,
+) -> Result<SeekableReader> {
     let filesystem_error = |source| {
         return Error::Filesystem {
             path: path.to_path_buf(),
             source,
         };
     };
-    let mut file = File::open(path).map_err(filesystem_error)?;
+
     let table = read_table(&mut file, path)?;
 
     if offset > table.uncompressed {

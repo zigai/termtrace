@@ -1,3 +1,4 @@
+use super::seekable::{open_seekable, seekable_len};
 use super::*;
 use termtrace_evidence::event_log::{EventLogWriter, SessionClock};
 use termtrace_model::{
@@ -697,4 +698,67 @@ fn sampled_index_batches_find_latest_recurring_initial_hash() {
         inspect_many(&log, &selectors).expect("sampled memory batch"),
         expected
     );
+}
+
+#[test]
+fn verified_entries_reject_traversal_duplicates_and_self_manifest() {
+    use termtrace_model::artifact::metadata::{ArtifactMember, ArtifactSensitivity};
+
+    let member = |path: &str| {
+        return ArtifactMember {
+            path: path.to_owned(),
+            byte_length: 0,
+            blake3: "0".repeat(64),
+            media_type: "application/octet-stream".to_owned(),
+            schema_type: None,
+            sensitivity: ArtifactSensitivity::OperationalMetadata,
+            relationship: "test".to_owned(),
+        };
+    };
+
+    for bad in [
+        "",
+        ".",
+        "../secret",
+        "sub/../secret",
+        "/etc/passwd",
+        "sub\\file",
+        "a//b",
+        INDEX_MANIFEST,
+    ] {
+        assert!(
+            verified::verified_entries(&[member(bad)]).is_err(),
+            "expected rejection for member path {bad:?}"
+        );
+    }
+
+    assert!(verified::verified_entries(&[member("a"), member("a")]).is_err());
+    assert!(verified::verified_entries(&[member("state-index.jsonl")]).is_ok());
+}
+
+#[test]
+fn derived_index_rejects_member_tampering_and_fifo_without_blocking() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+
+    let (temporary, log) = recorded_fixture(vec![Event::Output {
+        data: ByteString::from(b"hello world".as_slice()),
+    }]);
+    let session = temporary.path().join("session");
+    catalog_file_index(&session, &log, None);
+
+    let index = DerivedIndex::open(&log)
+        .expect("trusted lookup")
+        .expect("verified index");
+
+    let state_index = session.join(layout::DERIVED).join(STATE_INDEX);
+    fs_err::write(&state_index, b"{}\n").expect("tamper state index");
+
+    assert!(index.listed_states().is_err());
+
+    let fifo_path = session.join(layout::DERIVED).join("pipe.fifo");
+    mkfifo(&fifo_path, Mode::from_bits_truncate(0o600)).expect("create fifo");
+    let session_fd = open_directory(&session).expect("open session dir");
+    let relative = format!("{}/pipe.fifo", layout::DERIVED);
+
+    assert!(open_relative_regular_at(&session_fd, &session, &relative).is_err());
 }

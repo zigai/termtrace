@@ -1,14 +1,20 @@
 use super::{invalid_replay, json_error};
 use crate::completion;
 use crate::{registry::SessionRegistry, Error, Result};
-use nix::{libc::O_NOFOLLOW, unistd::geteuid};
+use nix::{
+    errno::Errno,
+    fcntl::{open, openat, OFlag},
+    sys::stat::Mode,
+    unistd::geteuid,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::value::{to_raw_value, RawValue};
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
-    io::{ErrorKind, Read as _, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
-    path::{Path, PathBuf},
+    collections::BTreeSet,
+    fs::{self, File, Metadata},
+    io::{Error as IoError, ErrorKind, Read as _, Write as _},
+    os::{fd::OwnedFd, unix::fs::MetadataExt as _},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 use termtrace_evidence::{
@@ -16,7 +22,10 @@ use termtrace_evidence::{
     event_log::canonical_source_fingerprint,
     session::{read_manifest, validate_completed_session_with_check},
 };
-use termtrace_model::execution::{layout::SessionLayout, session::SessionCompletion};
+use termtrace_model::execution::{
+    layout::{self, SessionLayout},
+    session::SessionCompletion,
+};
 
 /// Owner-only key authenticating the local verification cache, kept outside session evidence.
 const VERIFICATION_CACHE_KEY: &str = "verification-cache.key";
@@ -107,7 +116,7 @@ impl ValidatedSession {
             .derived_cache()
             .join(VALIDATION_RECORD);
 
-        let bytes = match read_private_file(&path) {
+        let bytes = match read_private_file(session, VALIDATION_RECORD) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return None,
             Err(error) => {
@@ -178,7 +187,7 @@ pub(crate) struct SourceIdentity(Vec<FileIdentity>, String);
 pub(crate) struct FileIdentity {
     device: u64,
     inode: u64,
-    bytes: u64,
+    pub(crate) bytes: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
@@ -252,40 +261,24 @@ pub(crate) fn read_private_record<T: DeserializeOwned>(
     session: &Path,
     name: &str,
 ) -> Result<Option<T>> {
-    let path = SessionLayout::new(session).derived_cache().join(name);
-
-    return read_private_file(&path)?
+    return read_private_file(session, name)?
         .map(|bytes| return decode(session, &bytes))
         .transpose();
 }
 
 fn file_identity(path: &Path) -> Result<FileIdentity> {
-    let identity = entry_identity(path)?;
-    if !identity.regular {
-        return Err(invalid_replay(
-            "canonical cache source must be a regular file",
-        ));
-    }
-    return Ok(identity.file);
+    let (_, identity) = open_regular_nofollow(path)?;
+    return Ok(identity);
 }
 
-pub(crate) struct EntryIdentity {
-    pub(crate) file: FileIdentity,
-    pub(crate) regular: bool,
-}
-
-// The kernel identity of a file or directory, without following a final symlink.
-pub(crate) fn entry_identity(path: &Path) -> Result<EntryIdentity> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-        .map_err(|source| {
-            return Error::Filesystem {
-                path: path.to_path_buf(),
-                source,
-            };
-        })?;
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(File, FileIdentity)> {
+    let fd = open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|error| return nix_filesystem(path, error))?;
+    let file = File::from(fd);
     let metadata = file.metadata().map_err(|source| {
         return Error::Filesystem {
             path: path.to_path_buf(),
@@ -293,10 +286,151 @@ pub(crate) fn entry_identity(path: &Path) -> Result<EntryIdentity> {
         };
     })?;
 
-    return Ok(EntryIdentity {
-        file: metadata_identity(&metadata),
-        regular: metadata.is_file(),
-    });
+    if !metadata.is_file() {
+        return Err(invalid_replay(
+            "canonical or derived artifact must be a regular file",
+        ));
+    }
+    return Ok((file, metadata_identity(&metadata)));
+}
+
+pub(crate) fn open_directory(path: &Path) -> Result<OwnedFd> {
+    return open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|error| return nix_filesystem(path, error));
+}
+
+pub(crate) fn validate_relative_path(raw: &str) -> Result<Vec<&str>> {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains("//")
+    {
+        return Err(invalid_replay("artifact path is not normalized"));
+    }
+
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| return segment.is_empty() || *segment == "." || *segment == "..")
+        || Path::new(raw)
+            .components()
+            .any(|component| return !matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid_replay("artifact path is not normalized"));
+    }
+    return Ok(segments);
+}
+
+pub(crate) fn validate_unique_relative_paths<'path>(
+    paths: impl IntoIterator<Item = &'path str>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let _segments = validate_relative_path(path)?;
+
+        if !seen.insert(path) {
+            return Err(invalid_replay("artifact manifest contains duplicate paths"));
+        }
+    }
+    return Ok(());
+}
+
+pub(crate) fn open_relative_regular_at(
+    root_fd: &OwnedFd,
+    root_path: &Path,
+    relative: &str,
+) -> Result<(File, FileIdentity)> {
+    let (file, identity) = open_relative_entry_at(root_fd, root_path, relative, false)?;
+    return Ok((file, identity));
+}
+
+pub(crate) fn relative_entry_identity_at(
+    root_fd: &OwnedFd,
+    root_path: &Path,
+    relative: &str,
+    expect_directory: bool,
+) -> Result<FileIdentity> {
+    let (_, identity) = open_relative_entry_at(root_fd, root_path, relative, expect_directory)?;
+    return Ok(identity);
+}
+
+fn open_relative_entry_at(
+    root_fd: &OwnedFd,
+    root_path: &Path,
+    relative: &str,
+    expect_directory: bool,
+) -> Result<(File, FileIdentity)> {
+    let segments = validate_relative_path(relative)?;
+    let (leaf, parents) = segments
+        .split_last()
+        .ok_or_else(|| return invalid_replay("artifact path is empty"))?;
+
+    let mut current: Option<OwnedFd> = None;
+    let mut traversed = root_path.to_path_buf();
+
+    for segment in parents {
+        traversed.push(segment);
+
+        let parent_fd = current.as_ref().unwrap_or(root_fd);
+        let next = openat(
+            parent_fd,
+            *segment,
+            OFlag::O_RDONLY
+                | OFlag::O_DIRECTORY
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|error| return nix_filesystem(&traversed, error))?;
+        current = Some(next);
+    }
+
+    traversed.push(leaf);
+
+    let parent_fd = current.as_ref().unwrap_or(root_fd);
+    let flags = if expect_directory {
+        OFlag::O_RDONLY
+            | OFlag::O_DIRECTORY
+            | OFlag::O_CLOEXEC
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+    } else {
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK
+    };
+
+    let fd = openat(parent_fd, *leaf, flags, Mode::empty())
+        .map_err(|error| return nix_filesystem(&traversed, error))?;
+    let file = File::from(fd);
+    let metadata = file.metadata().map_err(|source| {
+        return Error::Filesystem {
+            path: traversed.clone(),
+            source,
+        };
+    })?;
+
+    if expect_directory {
+        if !metadata.is_dir() {
+            return Err(invalid_replay("artifact entry must be a directory"));
+        }
+    } else if !metadata.is_file() {
+        return Err(invalid_replay("artifact entry must be a regular file"));
+    }
+
+    return Ok((file, metadata_identity(&metadata)));
+}
+
+fn nix_filesystem(path: &Path, error: Errno) -> Error {
+    return Error::Filesystem {
+        path: path.to_path_buf(),
+        source: IoError::from_raw_os_error(error as i32),
+    };
 }
 
 pub(crate) fn metadata_identity(metadata: &Metadata) -> FileIdentity {
@@ -384,25 +518,28 @@ fn authenticate<T: DeserializeOwned>(session: &Path, bytes: &[u8]) -> Result<(So
     return Ok((authenticated.source, payload));
 }
 
-fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(Error::Filesystem {
-                path: path.to_path_buf(),
-                source,
-            });
+fn read_private_file(session: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = SessionLayout::new(session).derived_cache().join(name);
+    let session_fd = match open_directory(session) {
+        Ok(fd) => fd,
+        Err(Error::Filesystem { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(None);
         }
+        Err(error) => return Err(error),
+    };
+
+    let relative = format!("{}/{name}", layout::DERIVED_CACHE);
+    let (mut file, _) = match open_relative_regular_at(&session_fd, session, &relative) {
+        Ok(opened) => opened,
+        Err(Error::Filesystem { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
 
     let metadata = file.metadata().map_err(|source| {
         return Error::Filesystem {
-            path: path.to_path_buf(),
+            path: path.clone(),
             source,
         };
     })?;
@@ -422,10 +559,7 @@ fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>> {
 
     let mut bytes = vec![0; length];
     file.read_exact(&mut bytes).map_err(|source| {
-        return Error::Filesystem {
-            path: path.to_path_buf(),
-            source,
-        };
+        return Error::Filesystem { path, source };
     })?;
 
     return Ok(Some(bytes));
@@ -530,16 +664,13 @@ fn verification_key(session: &Path) -> Result<[u8; 32]> {
         result?;
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(&path)
-        .map_err(|source| {
-            return Error::Filesystem {
-                path: path.clone(),
-                source,
-            };
-        })?;
+    let fd = open(
+        &path,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|error| return nix_filesystem(&path, error))?;
+    let mut file = File::from(fd);
     let before = file.metadata().map_err(|source| {
         return Error::Filesystem {
             path: path.clone(),
