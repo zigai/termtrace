@@ -6,14 +6,22 @@ use super::{
     ArtifactService,
 };
 use crate::{error::Error, Result};
+use nix::{
+    errno::Errno,
+    fcntl::{open, openat, renameat2, OFlag, RenameFlags},
+    sys::stat::{fchmod, fstat, Mode, SFlag},
+    unistd::{unlinkat, UnlinkatFlags},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     fmt,
-    io::{self, ErrorKind as IoErrorKind},
-    iter,
+    fs::File,
+    io, iter,
+    os::fd::OwnedFd,
     os::unix::ffi::OsStrExt as _,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 use termtrace_engine::{
@@ -22,9 +30,7 @@ use termtrace_engine::{
     Error as EngineError,
 };
 use termtrace_evidence::{
-    artifact::{commit_directory, open_regular_file_nofollow},
-    event_log::EventLogSummary,
-    session::validate_completed_session,
+    artifact::commit_directory, event_log::EventLogSummary, session::validate_completed_session,
 };
 use termtrace_media::{
     native_capture::{
@@ -946,57 +952,106 @@ fn require_render_capabilities(
     return require(PRESENTATION_CAPABILITY);
 }
 
-/// Replace `out` with the rendered video, hard-linking when the filesystem allows it.
-fn publish(video: &Path, out: &Path) -> Result<()> {
-    let filesystem = |source| {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PublishSourceMode {
+    MoveDisposable,
+    CopyRetained,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PublishReplaceMode {
+    PreserveExisting,
+    ReplaceExisting,
+}
+
+fn open_directory_nofollow(directory: &Path, error_path: &Path) -> Result<OwnedFd> {
+    let nix_error = |error: Errno| {
         return Error::Filesystem {
-            path: out.to_path_buf(),
-            source,
+            path: error_path.into(),
+            source: io::Error::from_raw_os_error(error as i32),
         };
     };
 
-    let parent = out
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut handle = open(
+        if directory.is_absolute() { "/" } else { "." },
+        flags,
+        Mode::empty(),
+    )
+    .map_err(nix_error)?;
+
+    // Descriptor-relative traversal rejects symlinks in every parent component.
+    for component in directory.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                handle = openat(&handle, name, flags, Mode::empty()).map_err(nix_error)?;
+            }
+            _ => return Err(invalid("video path must not contain '..'")),
+        }
+    }
+
+    return Ok(handle);
+}
+
+fn open_source_nofollow(video: &Path) -> Result<(OwnedFd, OsString, File)> {
+    let nix_error = |error: Errno| {
+        return Error::Filesystem {
+            path: video.into(),
+            source: io::Error::from_raw_os_error(error as i32),
+        };
+    };
+
+    let parent = video
         .parent()
         .filter(|path| return !path.as_os_str().is_empty())
         .unwrap_or_else(|| return Path::new("."));
-    let directory = fs_err::File::open(parent).map_err(filesystem)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".video-")
-        .tempdir_in(parent)
-        .map_err(filesystem)?;
+    let source_name = video
+        .file_name()
+        .ok_or_else(|| return invalid("source video has no basename"))?
+        .to_os_string();
 
-    let staged = staging.path().join("video.mp4");
-
-    match fs_err::hard_link(video, &staged) {
-        Ok(()) => {}
-        Err(source) if source.kind() == IoErrorKind::CrossesDevices => {
-            fs_err::copy(video, &staged).map_err(filesystem)?;
-        }
-        Err(source) => return Err(filesystem(source)),
+    let source_directory = open_directory_nofollow(parent, video)?;
+    let fd = openat(
+        &source_directory,
+        source_name.as_os_str(),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(nix_error)?;
+    let stat = fstat(&fd).map_err(nix_error)?;
+    if !SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFREG) || stat.st_size < 0 {
+        return Err(invalid("source video is not a regular file"));
     }
+    return Ok((source_directory, source_name, File::from(fd)));
+}
 
-    fs_err::File::open(&staged)
-        .map_err(filesystem)?
-        .sync_all()
-        .map_err(filesystem)?;
-    fs_err::rename(&staged, out).map_err(filesystem)?;
-    directory.sync_all().map_err(filesystem)?;
+fn sync_parent_directory(directory: &OwnedFd, out: &Path) -> Result<()> {
+    let cloned = directory.try_clone().map_err(|source| {
+        return Error::Filesystem {
+            path: out.into(),
+            source,
+        };
+    })?;
 
+    File::from(cloned).sync_all().map_err(|error| {
+        return invalid(format!(
+            "video published at {} but parent sync failed: {error}",
+            out.display()
+        ));
+    })?;
     return Ok(());
 }
 
-/// Same-parent staged file and atomic no-replace rename, unlike legacy MP4 publish.
-fn publish_no_replace(video: &Path, out: &Path) -> Result<()> {
-    use nix::{
-        errno::Errno,
-        fcntl::{open, openat, renameat2, AtFlags, OFlag, RenameFlags, AT_FDCWD},
-        sys::stat::{fchmod, fstat, fstatat, Mode},
-        unistd::{linkat, unlinkat, UnlinkatFlags},
-    };
-    use std::{fs::File, path::Component};
+fn publish_with_policy(
+    video: &Path,
+    out: &Path,
+    source_mode: PublishSourceMode,
+    replace_mode: PublishReplaceMode,
+) -> Result<()> {
     let parent = out
         .parent()
-        .filter(|p| return !p.as_os_str().is_empty())
+        .filter(|path| return !path.as_os_str().is_empty())
         .unwrap_or_else(|| return Path::new("."));
 
     let filesystem = |source| {
@@ -1006,103 +1061,69 @@ fn publish_no_replace(video: &Path, out: &Path) -> Result<()> {
         };
     };
 
-    let nix_error = |e: Errno| return filesystem(io::Error::from_raw_os_error(e as i32));
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut directory = open(
-        if parent.is_absolute() { "/" } else { "." },
-        flags,
-        Mode::empty(),
-    )
-    .map_err(nix_error)?;
+    let nix_error = |error: Errno| return filesystem(io::Error::from_raw_os_error(error as i32));
 
-    // Descriptor-relative traversal rejects symlinks in every parent component.
-    for component in parent.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
-                directory = openat(&directory, name, flags, Mode::empty()).map_err(nix_error)?;
-            }
-            _ => return Err(invalid("derivative output parent must not contain '..'")),
-        }
-    }
-
+    let directory = open_directory_nofollow(parent, out)?;
     let name = out
         .file_name()
         .ok_or_else(|| return invalid("output has no basename"))?;
 
-    let temporary = format!(".video-{}.tmp", uuid::Uuid::now_v7());
+    let (source_directory, source_name, mut source) = open_source_nofollow(video)?;
+    let rename_flags = match replace_mode {
+        PublishReplaceMode::PreserveExisting => RenameFlags::RENAME_NOREPLACE,
+        PublishReplaceMode::ReplaceExisting => RenameFlags::empty(),
+    };
 
-    let primary = (|| {
-        let (mut source, _) = open_regular_file_nofollow(video)?;
+    if source_mode == PublishSourceMode::MoveDisposable {
+        fchmod(&source, Mode::from_bits_truncate(0o600)).map_err(nix_error)?;
+        source.sync_all().map_err(filesystem)?;
 
-        // A same-filesystem render is hard-linked, not copied; the link is checked to name the
-        // regular file opened above, since `linkat` does not refuse a swapped-in symlink.
-        match linkat(
-            AT_FDCWD,
-            video,
+        match renameat2(
+            &source_directory,
+            source_name.as_os_str(),
             &directory,
-            temporary.as_str(),
-            AtFlags::empty(),
+            name,
+            rename_flags,
         ) {
             Ok(()) => {
-                let opened = fstat(&source).map_err(nix_error)?;
-                let linked = fstatat(&directory, temporary.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-                    .map_err(nix_error)?;
-
-                if (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino) {
-                    return Err(invalid(format!(
-                        "rendered video {} changed while it was published",
-                        video.display()
-                    )));
-                }
-
-                fchmod(&source, Mode::from_bits_truncate(0o600)).map_err(nix_error)?;
-                source.sync_all().map_err(filesystem)?;
+                sync_parent_directory(&directory, out)?;
+                return Ok(());
             }
-            // Filesystems without hard links between these paths keep the copying publish.
-            Err(Errno::EXDEV | Errno::EPERM | Errno::EOPNOTSUPP | Errno::EMLINK) => {
-                let fd = openat(
-                    &directory,
-                    temporary.as_str(),
-                    OFlag::O_WRONLY
-                        | OFlag::O_CREAT
-                        | OFlag::O_EXCL
-                        | OFlag::O_NOFOLLOW
-                        | OFlag::O_CLOEXEC,
-                    Mode::from_bits_truncate(0o600),
-                )
-                .map_err(nix_error)?;
-                let mut destination = File::from(fd);
-                io::copy(&mut source, &mut destination).map_err(filesystem)?;
-                destination.sync_all().map_err(filesystem)?;
-            }
+            Err(Errno::EXDEV) => {}
             Err(error) => return Err(nix_error(error)),
         }
+    }
+
+    let temporary = format!(".video-{}.tmp", uuid::Uuid::now_v7());
+    let primary = (|| {
+        let fd = openat(
+            &directory,
+            temporary.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(nix_error)?;
+        let mut destination = File::from(fd);
+        fchmod(&destination, Mode::from_bits_truncate(0o600)).map_err(nix_error)?;
+        io::copy(&mut source, &mut destination).map_err(filesystem)?;
+        destination.sync_all().map_err(filesystem)?;
 
         renameat2(
             &directory,
             temporary.as_str(),
             &directory,
             name,
-            RenameFlags::RENAME_NOREPLACE,
+            rename_flags,
         )
         .map_err(nix_error)?;
 
-        File::from(directory.try_clone().map_err(filesystem)?)
-            .sync_all()
-            .map_err(|e| {
-                return invalid(format!(
-                    "video published at {} but parent sync failed: {e}",
-                    out.display()
-                ));
-            })?;
-
+        sync_parent_directory(&directory, out)?;
         return Ok(());
     })();
 
     let cleanup = match unlinkat(&directory, temporary.as_str(), UnlinkatFlags::NoRemoveDir) {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
-        Err(e) => Err(nix_error(e)),
+        Err(error) => Err(nix_error(error)),
     };
 
     match (primary, cleanup) {
@@ -1110,10 +1131,25 @@ fn publish_no_replace(video: &Path, out: &Path) -> Result<()> {
         (Err(primary), Err(cleanup)) => {
             return Err(invalid(format!(
                 "{primary}; cleanup also failed: {cleanup}"
-            )))
+            )));
         }
         (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
     }
+}
+
+/// Replace `out` with the rendered video without aliasing retained sidecar members.
+fn publish(video: &Path, out: &Path, source_mode: PublishSourceMode) -> Result<()> {
+    return publish_with_policy(video, out, source_mode, PublishReplaceMode::ReplaceExisting);
+}
+
+/// Same-parent staged file and atomic no-replace rename, unlike legacy MP4 publish.
+fn publish_no_replace(video: &Path, out: &Path, source_mode: PublishSourceMode) -> Result<()> {
+    return publish_with_policy(
+        video,
+        out,
+        source_mode,
+        PublishReplaceMode::PreserveExisting,
+    );
 }
 
 fn check_destinations(out: &Path, sidecar: bool, overwrite: bool) -> Result<()> {
@@ -1169,10 +1205,16 @@ fn publish_render(
     sidecar: bool,
     overwrite: bool,
 ) -> Result<Option<PathBuf>> {
-    if overwrite {
-        publish(rendered, out)?;
+    let source_mode = if sidecar && rendered.starts_with(&staging.0) {
+        PublishSourceMode::CopyRetained
     } else {
-        publish_no_replace(rendered, out)?;
+        PublishSourceMode::MoveDisposable
+    };
+
+    if overwrite {
+        publish(rendered, out, source_mode)?;
+    } else {
+        publish_no_replace(rendered, out, source_mode)?;
     }
 
     if !sidecar {
@@ -1217,6 +1259,7 @@ fn invalid(reason: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind as IoErrorKind;
 
     #[test]
     fn failed_video_publication_preserves_the_previous_file() {
@@ -1224,8 +1267,12 @@ mod tests {
         let out = temporary.path().join("output.mp4");
         fs_err::write(&out, b"previous video").expect("previous output");
 
-        let error = publish(&temporary.path().join("missing.mp4"), &out)
-            .expect_err("missing source must fail");
+        let error = publish(
+            &temporary.path().join("missing.mp4"),
+            &out,
+            PublishSourceMode::MoveDisposable,
+        )
+        .expect_err("missing source must fail");
         assert!(matches!(error, Error::Filesystem { source, .. }
             if source.kind() == IoErrorKind::NotFound));
         assert_eq!(
@@ -1246,7 +1293,7 @@ mod tests {
         fs_err::write(out.join("keep"), b"unrelated data").expect("directory contents");
 
         assert!(matches!(
-            publish(&video, &out),
+            publish(&video, &out, PublishSourceMode::MoveDisposable),
             Err(Error::Filesystem { .. })
         ));
         assert_eq!(
@@ -1265,7 +1312,7 @@ mod tests {
 
         fs_err::write(&out, b"previous video").expect("previous output");
 
-        publish(&video, &out).expect("publish video");
+        publish(&video, &out, PublishSourceMode::MoveDisposable).expect("publish video");
         assert_eq!(
             fs_err::read(out).expect("published video"),
             b"new complete video"
@@ -1324,7 +1371,7 @@ mod derivative_publication_tests {
                 fs_err::create_dir(&out).unwrap();
             }
 
-            assert!(publish_no_replace(&video, &out).is_err());
+            assert!(publish_no_replace(&video, &out, PublishSourceMode::MoveDisposable).is_err());
         }
 
         assert_eq!(fs_err::read(temp.path().join("file.gif")).unwrap(), b"old");
@@ -1333,7 +1380,12 @@ mod derivative_publication_tests {
             .is_symlink());
         assert!(temp.path().join("directory.gif").is_dir());
 
-        publish(&video, &temp.path().join("file.gif")).unwrap(); // legacy only
+        publish(
+            &video,
+            &temp.path().join("file.gif"),
+            PublishSourceMode::MoveDisposable,
+        )
+        .unwrap(); // legacy only
 
         assert_eq!(fs_err::read(temp.path().join("file.gif")).unwrap(), b"new");
     }
@@ -1348,7 +1400,12 @@ mod derivative_publication_tests {
         let source = temp.path().join("source");
         fs_err::write(&source, b"pixels").unwrap();
 
-        assert!(publish_no_replace(&source, &link.join("out.gif")).is_err());
+        assert!(publish_no_replace(
+            &source,
+            &link.join("out.gif"),
+            PublishSourceMode::MoveDisposable
+        )
+        .is_err());
         assert!(!target.join("out.gif").exists());
     }
 
@@ -1372,7 +1429,11 @@ mod derivative_publication_tests {
                 return thread::spawn(move || {
                     barrier.wait();
 
-                    return (i, publish_no_replace(&source, &out).is_ok());
+                    return (
+                        i,
+                        publish_no_replace(&source, &out, PublishSourceMode::MoveDisposable)
+                            .is_ok(),
+                    );
                 });
             })
             .collect();
@@ -1508,5 +1569,51 @@ mod render_publication_tests {
         check_destinations(&out, false, false).expect("sidecar not requested");
         let error = check_destinations(&out, true, false).expect_err("requested sidecar exists");
         assert!(error.to_string().contains("pass overwrite"), "{error}");
+    }
+
+    #[test]
+    fn retained_sidecar_publication_uses_distinct_inode_and_private_mode() {
+        use std::{
+            fs::Permissions,
+            os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        };
+
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        for (name, overwrite) in [("out.gif", false), ("out.webm", true)] {
+            let out = temporary.path().join(name);
+            let (staging, video) = staged(&out, b"original");
+            fs_err::set_permissions(&video, Permissions::from_mode(0o644))
+                .expect("set permissive source mode");
+
+            let sidecar = publish_render(&video, &out, staging, true, overwrite)
+                .expect("publish with sidecar")
+                .expect("sidecar path");
+            let sidecar_video = sidecar.join("presentation.video");
+            let out_meta = fs_err::metadata(&out).expect("output metadata");
+            let sidecar_meta = fs_err::metadata(&sidecar_video).expect("sidecar metadata");
+            assert_ne!(out_meta.ino(), sidecar_meta.ino());
+            assert_eq!(out_meta.mode() & 0o777, 0o600);
+
+            fs_err::write(&out, b"mutated").expect("mutate published output");
+
+            assert_eq!(
+                fs_err::read(&sidecar_video).expect("sidecar remains intact"),
+                b"original"
+            );
+        }
+
+        let disposable_out = temporary.path().join("disposable.gif");
+        let (staging, video) = staged(&disposable_out, b"disposable");
+        fs_err::set_permissions(&video, Permissions::from_mode(0o644))
+            .expect("set permissive source mode");
+
+        publish_render(&video, &disposable_out, staging, false, false).expect("publish disposable");
+        assert_eq!(
+            fs_err::metadata(&disposable_out)
+                .expect("disposable metadata")
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 }
