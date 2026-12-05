@@ -2,10 +2,11 @@ use super::{
     action, actor_boundaries, admitted_postcondition, control_error_code, control_error_message,
     control_error_response, control_rejected, deliver_response, is_lowercase_blake3_hex,
     mutation_failure_effect, presented_state_hash, reaction_window, screen_frame_error,
-    terminal_error, validate_screen_region, AdmittedAction, ControlCommand, ControlErrorDetails,
-    ControlRequest, ControlResponse, ControlResult, Duration, Error, FrameVerdict,
-    InputSequenceExecution, Instant, MutationEffect, PendingInputSequence, ResponseSender, Result,
-    ScreenWaiter, SessionActor, WaiterReaction, CONTROL_PROTOCOL_VERSION, MAX_SCREEN_WAITERS,
+    terminal_error, validate_screen_region, AdmittedAction, CachedTextBaseline, ControlCommand,
+    ControlErrorDetails, ControlRequest, ControlResponse, ControlResult, Duration, Error,
+    FrameVerdict, InputSequenceExecution, Instant, MutationEffect, PendingInputSequence,
+    ResponseSender, Result, ScreenWaiter, SessionActor, WaiterReaction, CONTROL_PROTOCOL_VERSION,
+    MAX_SCREEN_WAITERS,
 };
 use termtrace_model::protocol::control::{is_text_match, typed_text, TextMatchBaseline};
 
@@ -25,7 +26,7 @@ impl SessionActor<'_> {
                 MutationEffect::NotApplied,
             );
 
-            deliver_response(&response_sender, response);
+            deliver_response(response_sender, response);
             return Ok(());
         }
 
@@ -39,7 +40,7 @@ impl SessionActor<'_> {
                     MutationEffect::NotApplied,
                 );
 
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
         };
@@ -53,12 +54,12 @@ impl SessionActor<'_> {
                 request.expected_presented_state_hash.as_deref(),
             )?;
             if let Some(response) = prior {
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
             if let Some(response) = self.pending_outer_resize_retry(&request, &hash) {
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
@@ -70,7 +71,7 @@ impl SessionActor<'_> {
                     MutationEffect::NotApplied,
                 );
 
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
@@ -92,7 +93,7 @@ impl SessionActor<'_> {
                 MutationEffect::NotApplied,
             );
 
-            deliver_response(&response_sender, response);
+            deliver_response(response_sender, response);
             return Ok(());
         }
 
@@ -118,7 +119,7 @@ impl SessionActor<'_> {
                     MutationEffect::NotApplied,
                 );
 
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
@@ -130,14 +131,14 @@ impl SessionActor<'_> {
                     MutationEffect::NotApplied,
                 );
 
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
             self.screen_waiters.push(ScreenWaiter {
                 request_id: request.request_id,
                 predicate: validated.into_predicate(),
-                text_baseline: text_baseline.clone(),
+                text_baseline: text_baseline.clone().map(CachedTextBaseline::new),
                 stable_for: Duration::from_nanos(*stable_for_ns),
                 deadline: Instant::now() + Duration::from_nanos(*timeout_ns),
                 matching_state: None,
@@ -170,7 +171,7 @@ impl SessionActor<'_> {
                     MutationEffect::NotApplied,
                 );
 
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
@@ -182,7 +183,7 @@ impl SessionActor<'_> {
                     MutationEffect::NotApplied,
                 );
 
-                deliver_response(&response_sender, response);
+                deliver_response(response_sender, response);
                 return Ok(());
             }
 
@@ -221,7 +222,7 @@ impl SessionActor<'_> {
                 MutationEffect::NotApplied,
             );
 
-            deliver_response(&response_sender, response);
+            deliver_response(response_sender, response);
             return Ok(());
         }
 
@@ -287,7 +288,8 @@ impl SessionActor<'_> {
                                 })
                             }
                             _ => None,
-                        };
+                        }
+                        .map(CachedTextBaseline::new);
 
                         validate_screen_region(
                             projection,
@@ -377,7 +379,7 @@ impl SessionActor<'_> {
                             )?;
                         }
 
-                        deliver_response(&response_sender, response);
+                        deliver_response(response_sender, response);
 
                         return match error {
                             Error::ControlRejected { .. } | Error::ScreenFrame(_) => Ok(()),

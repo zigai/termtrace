@@ -177,6 +177,7 @@ impl SessionActor<'_> {
                         self.progress.output_bytes,
                         child_exited,
                         output_closed,
+                        output_burst,
                     ) {
                         Ok(Some(postcondition)) => {
                             break Ok(ControlPayload::ActionApplied {

@@ -7,11 +7,12 @@ use super::{
     ScreenProjectionRequest, SessionActor, StableCaptureQuality, Uuid,
 };
 use nix::time::{clock_gettime, ClockId};
+use std::sync::OnceLock;
 use termtrace_model::protocol::control::{
     ClockSample, ReactionRequirement, TextMatch, TextMatchBaseline,
 };
-use termtrace_model::terminal::screen::screen_match_text;
-use termtrace_model::terminal::screen::FrameDetail;
+use termtrace_model::terminal::screen::{screen_match_text, FrameDetail};
+use termtrace_model::terminal::state::SemanticState;
 
 fn system_monotonic_ns() -> Result<u64> {
     let time = clock_gettime(ClockId::CLOCK_MONOTONIC)
@@ -49,12 +50,39 @@ pub(super) enum AdmittedPostcondition {
     },
 }
 
+pub(in crate::recording::control) struct CachedTextBaseline {
+    baseline: TextMatchBaseline,
+    row_texts: OnceLock<Vec<String>>,
+}
+
+impl CachedTextBaseline {
+    pub(in crate::recording::control) const fn new(baseline: TextMatchBaseline) -> Self {
+        return Self {
+            baseline,
+            row_texts: OnceLock::new(),
+        };
+    }
+
+    pub(in crate::recording::control) fn new_match(
+        &self,
+        after: &SemanticState,
+        predicate: &CompiledScreenPredicate,
+    ) -> Option<TextMatch> {
+        let rows = self
+            .row_texts
+            .get_or_init(|| return self.baseline.screen.row_texts());
+        return self
+            .baseline
+            .new_match_with_rows(after, predicate, Some(rows));
+    }
+}
+
 pub(super) struct AdmittedAction {
     pub(super) postcondition: AdmittedPostcondition,
     pub(super) projection: ScreenProjectionRequest,
     pub(super) baseline_state_hash: String,
     pub(super) baseline_output_bytes: u64,
-    pub(super) text_baseline: Option<TextMatchBaseline>,
+    pub(super) text_baseline: Option<CachedTextBaseline>,
 }
 
 pub(super) fn admitted_postcondition(
@@ -94,6 +122,10 @@ pub(super) fn admitted_postcondition(
     };
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "postcondition evaluation receives actor state slices without borrowing the whole actor"
+)]
 pub(super) fn evaluate_action_postcondition(
     waiting: &mut action::WaitingAction,
     event_log: &EventLogWriter,
@@ -102,6 +134,7 @@ pub(super) fn evaluate_action_postcondition(
     output_bytes: u64,
     child_exited: bool,
     output_closed: bool,
+    output_pending: bool,
 ) -> Result<Option<ActionPostconditionResult>> {
     let now = Instant::now();
     let child_completed = child_exited && output_closed;
@@ -156,11 +189,13 @@ pub(super) fn evaluate_action_postcondition(
                 _ => waiting.matching_state = Some((state_hash.clone(), now)),
             }
 
-            let stable = waiting.matching_state.as_ref().is_some_and(|(_, since)| {
-                return since.elapsed() >= Duration::from_nanos(*stable_for_ns);
-            });
+            let stable = (!output_pending || *stable_for_ns == 0)
+                && waiting.matching_state.as_ref().is_some_and(|(_, since)| {
+                    return since.elapsed() >= Duration::from_nanos(*stable_for_ns);
+                });
 
             let unchanged = !reacted
+                && !output_pending
                 && now >= started_at + reaction_window(*stable_for_ns, reaction.timeout_ns);
             let deadline = now >= started_at + Duration::from_nanos(*timeout_ns);
 
@@ -239,6 +274,7 @@ pub(super) fn evaluate_action_postcondition(
             }
 
             let settled = matched
+                && (!output_pending || *stable_for_ns == 0)
                 && waiting.matching_state.as_ref().is_some_and(|(_, since)| {
                     return since.elapsed() >= Duration::from_nanos(*stable_for_ns);
                 });

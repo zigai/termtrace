@@ -3,7 +3,7 @@
 use super::{
     control::{spawn, ControlWorker},
     environment::EffectiveEnvironment,
-    inbox::{OutputSender, RuntimeInbox},
+    inbox::{OutputSender, RuntimeInbox, RuntimeSender},
     model::{RecordOptions, RuntimeMessage, SpawnedCommand, TerminalGeometry},
     support::{finish_with_cleanup, poll_ready, terminal_error, thread_panicked},
 };
@@ -27,10 +27,6 @@ use std::{
     os::fd::{AsFd as _, OwnedFd},
     os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
-    },
     thread,
     time::Instant,
 };
@@ -45,7 +41,6 @@ fn spawn_reader(
     master_raw_fd: Option<i32>,
     cancel_read: OwnedFd,
     sender: OutputSender,
-    pty_reads: Arc<AtomicU64>,
 ) -> Result<thread::JoinHandle<()>> {
     let thread = thread::Builder::new()
         .name("termtrace-pty-reader".to_owned())
@@ -111,11 +106,6 @@ fn spawn_reader(
                         let Some(slice) = buffer.get(..length) else {
                             continue;
                         };
-
-                        // Counted before the send so the actor can tell that output it has
-                        // not yet applied exists even while the inbox is full.
-                        pty_reads.fetch_add(1, Ordering::Release);
-
                         if sender
                             .send(RuntimeMessage::Output {
                                 data: slice.to_vec(),
@@ -144,7 +134,7 @@ fn spawn_reader(
     return Ok(thread);
 }
 
-fn spawn_input(sender: mpsc::SyncSender<RuntimeMessage>) -> Result<InputWorker> {
+fn spawn_input(sender: RuntimeSender) -> Result<InputWorker> {
     let (cancel_read, cancel) = pipe().map_err(|error| {
         return terminal_error("create input cancellation pipe", error.to_string());
     })?;
@@ -157,10 +147,7 @@ fn spawn_input(sender: mpsc::SyncSender<RuntimeMessage>) -> Result<InputWorker> 
     return Ok(InputWorker { cancel, thread });
 }
 
-fn spawn_resize(
-    sender: mpsc::SyncSender<RuntimeMessage>,
-    initial: TerminalGeometry,
-) -> Result<Option<ResizeWorker>> {
+fn spawn_resize(sender: RuntimeSender, initial: TerminalGeometry) -> Result<Option<ResizeWorker>> {
     let stdin = io::stdin();
     if !isatty(&stdin)
         .map_err(|error| return terminal_error("inspect standard input", error.to_string()))?
@@ -211,10 +198,7 @@ pub(super) fn register_host_signals() -> Result<Signals> {
         .map_err(|error| return terminal_error("listen for recorder signals", error.to_string()));
 }
 
-fn spawn_host_signals(
-    mut signals: Signals,
-    sender: mpsc::SyncSender<RuntimeMessage>,
-) -> Result<SignalWorker> {
+fn spawn_host_signals(mut signals: Signals, sender: RuntimeSender) -> Result<SignalWorker> {
     let handle = signals.handle();
     let thread = thread::Builder::new()
         .name("termtrace-signal-listener".to_owned())
@@ -266,7 +250,7 @@ fn geometry_from_winsize(size: Winsize, fallback: TerminalGeometry) -> Option<Te
 ///
 /// A send fails only once the runtime has dropped its receiver and stopped consuming worker
 /// notifications, so the undelivered notification is traced instead.
-fn notify_runtime(sender: &mpsc::SyncSender<RuntimeMessage>, message: RuntimeMessage) {
+fn notify_runtime(sender: &RuntimeSender, message: RuntimeMessage) {
     if sender.send(message).is_err() {
         tracing::debug!("recording runtime stopped before a worker notification was delivered");
     }
@@ -278,7 +262,7 @@ fn notify_output(sender: &OutputSender, message: RuntimeMessage) {
     }
 }
 
-fn input_loop(cancel: &OwnedFd, sender: &mpsc::SyncSender<RuntimeMessage>) {
+fn input_loop(cancel: &OwnedFd, sender: &RuntimeSender) {
     let stdin = io::stdin();
     let terminal = match isatty(&stdin) {
         Ok(terminal) => terminal,
@@ -583,14 +567,13 @@ impl RuntimeWorkers {
     pub(super) fn start(
         reader: Box<dyn Read + Send>,
         master_fd: Option<i32>,
-        sender: &mpsc::SyncSender<RuntimeMessage>,
+        sender: &RuntimeSender,
         output: OutputSender,
         receiver: RuntimeInbox,
         forward_stdin: bool,
         initial_geometry: TerminalGeometry,
         control_socket: &str,
         host_signals: Signals,
-        pty_reads: Arc<AtomicU64>,
     ) -> Result<(Self, RuntimeInbox)> {
         let signals = spawn_host_signals(host_signals, sender.clone())?;
         let control = match spawn(control_socket, sender.clone()) {
@@ -634,7 +617,7 @@ impl RuntimeWorkers {
                 return terminal_error("create PTY reader cancellation pipe", error.to_string());
             })
             .and_then(|(cancel_read, reader_cancel)| {
-                return spawn_reader(reader, master_fd, cancel_read, output, pty_reads)
+                return spawn_reader(reader, master_fd, cancel_read, output)
                     .map(|reader| return (reader, reader_cancel));
             });
 
@@ -790,7 +773,10 @@ pub(super) fn invalid_geometry(options: &RecordOptions) -> Error {
 mod tests {
     use super::*;
     use crate::recording::inbox::runtime_inbox;
-    use std::time::Duration;
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
 
     struct NotifyingReader(mpsc::SyncSender<()>);
 
@@ -808,7 +794,7 @@ mod tests {
     fn runtime_workers_error_closes_full_inbox_before_joining_reader() {
         let (completed_sender, completed) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
-            let (sender, output, receiver) = runtime_inbox(1);
+            let (sender, output, receiver) = runtime_inbox(1, Arc::default());
             output
                 .send(RuntimeMessage::Output {
                     data: vec![b'a'],
@@ -832,7 +818,6 @@ mod tests {
                 },
                 &format!("termtrace-worker-test-{}", uuid::Uuid::now_v7()),
                 register_host_signals().expect("register host signals"),
-                Arc::default(),
             )
             .expect("start real runtime workers");
 
@@ -864,7 +849,7 @@ mod tests {
 
     #[test]
     fn runtime_workers_partial_startup_failure_disconnects_full_inbox() {
-        let (sender, output, receiver) = runtime_inbox(1);
+        let (sender, output, receiver) = runtime_inbox(1, Arc::default());
         sender
             .send(RuntimeMessage::ChildStateChanged)
             .expect("fill inbox");
@@ -894,7 +879,6 @@ mod tests {
             },
             &"x".repeat(256),
             register_host_signals().expect("register host signals"),
-            Arc::default(),
         );
         assert!(started.is_err());
 
@@ -935,16 +919,10 @@ mod tests {
     fn pty_reader_cancellation_exits_thread_promptly() {
         let (read_pipe, _write_pipe) = pipe().expect("create pipe");
         let (cancel_read, cancel_write) = pipe().expect("create cancel pipe");
-        let (_sender, output, receiver) = runtime_inbox(16);
+        let (_sender, output, receiver) = runtime_inbox(16, Arc::default());
 
-        let thread = spawn_reader(
-            Box::new(File::from(read_pipe)),
-            None,
-            cancel_read,
-            output,
-            Arc::default(),
-        )
-        .expect("spawn reader");
+        let thread = spawn_reader(Box::new(File::from(read_pipe)), None, cancel_read, output)
+            .expect("spawn reader");
 
         fd_write(&cancel_write, b"x").expect("signal reader cancellation");
 

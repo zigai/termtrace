@@ -52,7 +52,7 @@ pub(super) fn run(
     startup_error: Option<Error>,
     resize_authority: &ResizeAuthority,
 ) -> Result<RuntimeOutcome> {
-    let (sender, output, receiver) = runtime_inbox(64);
+    let (sender, output, receiver) = runtime_inbox(64, Arc::clone(&actor.progress.pty_reads));
     let reader = replace(&mut actor.spawned.reader, Box::new(io::empty()));
     let master_fd = actor.spawned.master.as_raw_fd();
     actor.outer_resize = match OuterResize::start(resize_authority, &sender) {
@@ -72,7 +72,6 @@ pub(super) fn run(
         initial_geometry,
         control_socket,
         host_signals,
-        Arc::clone(&actor.progress.pty_reads),
     );
     let (workers, receiver) = match started {
         Ok(started) => started,

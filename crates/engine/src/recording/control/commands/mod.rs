@@ -55,6 +55,7 @@ mod response;
 
 pub(in crate::recording) use action::PendingInputSequence;
 pub(in crate::recording) use mutations::apply_signal;
+pub(in crate::recording::control) use observation::CachedTextBaseline;
 use observation::{
     admitted_postcondition, evaluate_action_postcondition, AdmittedAction, AdmittedPostcondition,
 };

@@ -10,7 +10,7 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{fmt, ops::Range, sync::OnceLock};
+use std::ops::Range;
 
 /// The presented screen at an actor ordering point, before some input.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -28,28 +28,6 @@ pub struct ScreenBaseline {
     /// Whether typed input can appear on screen: the terminal echoes it, or the program reads
     /// it unbuffered and may echo it itself.
     pub echoes_input: bool,
-    #[serde(skip)]
-    #[schemars(skip)]
-    row_texts: RowTexts,
-}
-
-// Trimmed row texts, joined on first use because a waiter matches every later frame against
-// the same baseline. Derived from `rows`, so it takes no part in equality.
-#[derive(Clone, Default)]
-struct RowTexts(OnceLock<Vec<String>>);
-
-impl PartialEq for RowTexts {
-    fn eq(&self, _other: &Self) -> bool {
-        return true;
-    }
-}
-
-impl Eq for RowTexts {}
-
-impl fmt::Debug for RowTexts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        return f.write_str("RowTexts");
-    }
 }
 
 impl ScreenBaseline {
@@ -77,23 +55,16 @@ impl ScreenBaseline {
             cursor_column: state.cursor.column,
             alternate_screen: state.modes.alternate_screen,
             echoes_input,
-            row_texts: RowTexts::default(),
         };
     }
 
-    fn row_text(&self, row: usize) -> Option<&str> {
+    /// Join each baseline row into a right-trimmed string.
+    pub fn row_texts(&self) -> Vec<String> {
         return self
-            .row_texts
-            .0
-            .get_or_init(|| {
-                return self
-                    .rows
-                    .iter()
-                    .map(|cells| return cells.concat().trim_end_matches(' ').to_owned())
-                    .collect();
-            })
-            .get(row)
-            .map(String::as_str);
+            .rows
+            .iter()
+            .map(|cells| return cells.concat().trim_end_matches(' ').to_owned())
+            .collect();
     }
 
     /// How many rows the screen has scrolled up since the baseline.
@@ -107,7 +78,12 @@ impl ScreenBaseline {
     ///
     /// Only the two snapshots are compared, so text cleared and printed again at the same
     /// place, or a scroll whose new rows repeat the old ones exactly, reads as unchanged.
-    fn scroll_shift(&self, after: &SemanticState, after_rows: &[String]) -> usize {
+    fn scroll_shift(
+        &self,
+        after: &SemanticState,
+        before_rows: &[String],
+        after_rows: &[String],
+    ) -> usize {
         if self.alternate_screen && after.modes.alternate_screen {
             return 0;
         }
@@ -115,9 +91,12 @@ impl ScreenBaseline {
         let history = self
             .cursor_row
             .map_or(self.rows.len(), usize::from)
-            .min(self.rows.len());
+            .min(before_rows.len());
+
         let before = (0..history)
-            .filter_map(|row| return self.row_text(row).map(|text| return (row, text)))
+            .filter_map(|row| {
+                return before_rows.get(row).map(|text| return (row, text.as_str()));
+            })
             .filter(|(_, text)| return !text.is_empty())
             .collect::<Vec<_>>();
 
@@ -186,19 +165,39 @@ impl TextMatchBaseline {
         after: &SemanticState,
         predicate: &CompiledScreenPredicate,
     ) -> Option<TextMatch> {
+        return self.new_match_with_rows(after, predicate, None);
+    }
+
+    /// Last match of `predicate` in `after` using precomputed trimmed baseline row strings when
+    /// available.
+    pub fn new_match_with_rows(
+        &self,
+        after: &SemanticState,
+        predicate: &CompiledScreenPredicate,
+        cached_before_rows: Option<&[String]>,
+    ) -> Option<TextMatch> {
         let (text, graphemes) = screen_match_graphemes(after);
         let matches = predicate.text_matches(&text)?;
         if matches.is_empty() {
             return None;
         }
 
+        let owned_before_rows;
+        let before_rows = if let Some(rows) = cached_before_rows {
+            rows
+        } else {
+            owned_before_rows = self.screen.row_texts();
+
+            &owned_before_rows
+        };
+
         let after_rows = after
             .grid
             .iter()
             .map(|row| return row_text(&row.cells).trim_end_matches(' ').to_owned())
             .collect::<Vec<_>>();
-        let shift = self.screen.scroll_shift(after, &after_rows);
-        let echo = self.echo(after, &text, &graphemes, &after_rows, shift);
+        let shift = self.screen.scroll_shift(after, before_rows, &after_rows);
+        let echo = self.echo(after, &text, &graphemes, before_rows, &after_rows, shift);
 
         return matches.into_iter().rev().find_map(|range| {
             let first =
@@ -231,6 +230,7 @@ impl TextMatchBaseline {
         after: &SemanticState,
         text: &str,
         graphemes: &[ScreenGrapheme],
+        before_rows: &[String],
         after_rows: &[String],
         shift: usize,
     ) -> Vec<bool> {
@@ -287,8 +287,8 @@ impl TextMatchBaseline {
                     .get(row)
                     .is_some_and(|state| return state.wrap_continuation);
 
-                let shown =
-                    self.screen.row_text(row + shift) == after_rows.get(row).map(String::as_str);
+                let shown = before_rows.get(row + shift).map(String::as_str)
+                    == after_rows.get(row).map(String::as_str);
 
                 let fits = after_rows.get(row).is_some_and(|after| {
                     return if last { after.starts_with(line) } else { after == line };
@@ -375,4 +375,29 @@ pub fn typed_text(atoms: &[InputSequenceAtom]) -> String {
     }
 
     return typed;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_baseline_row_texts_reflect_post_capture_mutation() {
+        let mut baseline = ScreenBaseline {
+            rows: vec![vec!["a".to_owned(), "b".to_owned(), " ".to_owned()]],
+            cursor_row: Some(0),
+            cursor_column: Some(2),
+            alternate_screen: false,
+            echoes_input: true,
+        };
+        assert_eq!(baseline.row_texts(), vec!["ab".to_owned()]);
+
+        if let Some(row) = baseline.rows.get_mut(0)
+            && let Some(cell) = row.get_mut(1)
+        {
+            "z".clone_into(cell);
+        }
+
+        assert_eq!(baseline.row_texts(), vec!["az".to_owned()]);
+    }
 }

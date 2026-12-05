@@ -6,7 +6,7 @@ use super::super::{
     presentation::LiveTerminal,
     support::{actor_boundaries, control_error_response, deliver_response, terminal_error},
 };
-use super::commands::screen_frame_error;
+use super::commands::{screen_frame_error, CachedTextBaseline};
 use crate::Result;
 use std::{
     mem::take,
@@ -16,7 +16,7 @@ use termtrace_model::terminal::screen;
 use termtrace_model::{
     protocol::control::{
         CompiledScreenPredicate, ControlPayload, ControlResponse, ControlResult, ScreenWaitQuality,
-        StableCaptureQuality, TextMatchBaseline, CONTROL_PROTOCOL_VERSION,
+        StableCaptureQuality, CONTROL_PROTOCOL_VERSION,
     },
     protocol::mutation::MutationEffect,
     terminal::observation::CaptureQuality,
@@ -32,7 +32,7 @@ pub(super) const MAX_SCREEN_WAITERS: usize = 128;
 pub(in crate::recording) struct ScreenWaiter {
     pub(in crate::recording) request_id: Uuid,
     pub(super) predicate: Option<CompiledScreenPredicate>,
-    pub(super) text_baseline: Option<TextMatchBaseline>,
+    pub(super) text_baseline: Option<CachedTextBaseline>,
     pub(super) stable_for: Duration,
     pub(super) deadline: Instant,
     pub(super) projection: ScreenProjectionRequest,
@@ -251,7 +251,7 @@ impl SessionActor<'_> {
                         MutationEffect::NotApplied,
                     );
 
-                    deliver_response(&waiter.response, response);
+                    deliver_response(waiter.response, response);
                     continue;
                 }
             };
@@ -320,7 +320,7 @@ impl SessionActor<'_> {
                 result: ControlResult::Ok { data },
             };
 
-            deliver_response(&waiter.response, response);
+            deliver_response(waiter.response, response);
         }
 
         return Ok(());
@@ -337,7 +337,7 @@ impl SessionActor<'_> {
                 MutationEffect::NotApplied,
             );
 
-            deliver_response(&waiter.response, response);
+            deliver_response(waiter.response, response);
         }
     }
 }

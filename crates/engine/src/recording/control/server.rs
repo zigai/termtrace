@@ -5,6 +5,7 @@
 //! response, so idle connections cost no wake-ups.
 
 use super::super::{
+    inbox::RuntimeSender,
     model::{ResponseSender, RuntimeMessage},
     support::{finish_with_cleanup, terminal_error, thread_panicked},
 };
@@ -78,7 +79,7 @@ impl Drop for ConnectionPermit<'_> {
 
 pub(in crate::recording) fn spawn(
     socket_name: &str,
-    sender: mpsc::SyncSender<RuntimeMessage>,
+    sender: RuntimeSender,
 ) -> Result<ControlWorker> {
     let address = control_socket_address(socket_name)?;
     let listener = UnixListener::bind_addr(&address).map_err(|error| {
@@ -152,7 +153,7 @@ struct ControlServer<'server> {
     cancel: &'server OwnedFd,
     wake_read: &'server OwnedFd,
     wake: Arc<OwnedFd>,
-    sender: &'server mpsc::SyncSender<RuntimeMessage>,
+    sender: &'server RuntimeSender,
 }
 
 struct Connection<'counter> {
@@ -521,6 +522,17 @@ impl ControlServer<'_> {
             return Transition::Close;
         }
 
+        if wakeup.now >= exchange.deadline {
+            return actor_failure(
+                &exchange,
+                "actor_unresponsive",
+                "recording actor is unresponsive",
+                MutationEffect::NotApplied,
+                "dispatch control request",
+                wakeup.now,
+            );
+        }
+
         if wakeup.now < retry_at {
             return Transition::Wait(Phase::Dispatching {
                 message,
@@ -531,22 +543,15 @@ impl ControlServer<'_> {
         }
         return match self.sender.try_send(*message) {
             Ok(()) => Transition::Next(Phase::Awaiting { response, exchange }),
-            Err(mpsc::TrySendError::Full(message)) if wakeup.now < exchange.deadline => {
+            Err(mpsc::TrySendError::Full(message)) => {
+                let retry_at = (wakeup.now + DISPATCH_RETRY).min(exchange.deadline);
                 Transition::Wait(Phase::Dispatching {
                     message: Box::new(message),
                     response,
                     exchange,
-                    retry_at: wakeup.now + DISPATCH_RETRY,
+                    retry_at,
                 })
             }
-            Err(mpsc::TrySendError::Full(_)) => actor_failure(
-                &exchange,
-                "actor_unresponsive",
-                "recording actor is unresponsive",
-                MutationEffect::NotApplied,
-                "dispatch control request",
-                wakeup.now,
-            ),
             Err(mpsc::TrySendError::Disconnected(_)) => actor_failure(
                 &exchange,
                 "actor_disconnected",
@@ -964,10 +969,13 @@ impl ControlWorker {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::inbox::runtime_inbox;
     use super::*;
     use std::sync::Barrier;
     use termtrace_evidence::event_log::CanonicalBoundary;
-    use termtrace_model::protocol::control::{ActionInputResult, ScreenPostconditionQuality};
+    use termtrace_model::protocol::control::{
+        ActionInputResult, ControlCommand, ScreenPostconditionQuality,
+    };
     use termtrace_model::{
         terminal::observation::ActorBoundaries, terminal::observation::CaptureQuality,
         terminal::screen::ScreenProjectionRequest,
@@ -1225,7 +1233,7 @@ mod tests {
 
     #[test]
     fn incomplete_request_read_is_interrupted_promptly_on_shutdown() {
-        let (sender, _receiver) = mpsc::sync_channel(1);
+        let (sender, _output, _receiver) = runtime_inbox(1, Arc::default());
         let socket_name = format!("termtrace-test-h1-{}", Uuid::now_v7());
         let worker = spawn(&socket_name, sender).expect("control server");
         let socket = control_socket_address(&socket_name).expect("socket address");
@@ -1242,5 +1250,111 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "shutdown took {elapsed:?}, expected < 1s"
         );
+    }
+
+    #[test]
+    fn dropping_response_sender_wakes_control_reactor_promptly() {
+        let (sender, _output, receiver) = runtime_inbox(1, Arc::default());
+        let socket_name = format!("termtrace-test-drop-{}", Uuid::now_v7());
+        let worker = spawn(&socket_name, sender).expect("control server");
+        let socket = control_socket_address(&socket_name).expect("socket address");
+
+        let client = thread::spawn(move || {
+            let mut stream = UnixStream::connect_addr(&socket).expect("connect client");
+            let request = ControlRequest::new(ControlCommand::Ping);
+            serde_json::to_writer(&mut stream, &request).expect("encode request");
+            stream.write_all(b"\n").expect("terminate request");
+
+            let mut encoded = Vec::new();
+            stream.read_to_end(&mut encoded).expect("read response");
+            return serde_json::from_slice::<ControlResponse>(&encoded).expect("decode response");
+        });
+
+        let pending = receiver
+            .recv(Some(Instant::now() + Duration::from_secs(1)))
+            .expect("receive control message");
+
+        let start = Instant::now();
+
+        drop(pending);
+
+        let response = client.join().expect("join client");
+
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "reactor wakeup after dropped ResponseSender took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(
+            &response.result,
+            ControlResult::Error { code, .. } if code == "actor_disconnected"
+        ));
+
+        worker.stop().expect("stop control server");
+    }
+
+    #[test]
+    fn dispatch_rejects_expired_deadline_before_retry_or_enqueue() {
+        let (sender, _output, receiver) = runtime_inbox(1, Arc::default());
+        let (wake_read, wake_write) =
+            pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).expect("wake pipe");
+
+        let (_stop_r, stop_w) = pipe().expect("stop pipe");
+        let (_cancel_r, cancel_w) = pipe().expect("cancel pipe");
+        let listener = UnixListener::bind_addr(
+            &control_socket_address(&format!("termtrace-test-exp-{}", Uuid::now_v7()))
+                .expect("addr"),
+        )
+        .expect("bind");
+
+        let server = ControlServer {
+            listener: &listener,
+            stop_accepting: &stop_w,
+            cancel: &cancel_w,
+            wake_read: &wake_read,
+            wake: Arc::new(wake_write),
+            sender: &sender,
+        };
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let now = started + Duration::from_millis(1);
+        let exchange = Exchange {
+            request_id: Uuid::now_v7(),
+            deadline: started,
+            response_timeout: Duration::from_secs(1),
+            unanswered: MutationEffect::Unknown,
+            success_effect: MutationEffect::Applied,
+        };
+
+        let message = Box::new(RuntimeMessage::Control {
+            request: Box::new(ControlRequest::new(ControlCommand::Ping)),
+            response: ResponseSender::new(resp_tx, Arc::clone(&server.wake)),
+        });
+
+        let mut buffer = [0_u8; 64];
+        let mut disconnected = VecDeque::new();
+        let wakeup = Wakeup {
+            revents: PollFlags::empty(),
+            now,
+            buffer: &mut buffer,
+            disconnected: &mut disconnected,
+        };
+
+        // Even though `retry_at` is in the future and the inbox has space, expiration wins.
+        let transition = server.dispatch(
+            message,
+            resp_rx,
+            exchange,
+            now + Duration::from_secs(5),
+            &wakeup,
+        );
+        assert!(matches!(
+            transition,
+            Transition::Next(Phase::Writing { .. })
+        ));
+        assert!(receiver
+            .recv(Some(now + Duration::from_millis(20)))
+            .is_err());
     }
 }

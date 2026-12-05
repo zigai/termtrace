@@ -1,5 +1,6 @@
 use super::super::{
     control::{spawn, MutationHistory},
+    inbox::runtime_inbox,
     input::encode_paste,
     model::RuntimeMessage,
 };
@@ -15,7 +16,7 @@ use std::{
         net::{SocketAddr, UnixStream},
     },
     path::PathBuf,
-    sync::{atomic::Ordering, mpsc},
+    sync::{atomic::Ordering, mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -1030,7 +1031,7 @@ fn preserves_complete_osc_query_when_response_precedes_st() {
 
 #[test]
 fn graceful_control_shutdown_drains_an_inflight_request() {
-    let (sender, receiver) = mpsc::sync_channel(1);
+    let (sender, _output, receiver) = runtime_inbox(1, Arc::default());
     let socket_name = control_socket_name(Uuid::now_v7());
     let worker = spawn(&socket_name, sender).expect("control server");
     let socket = control_socket_address(&socket_name);
@@ -1046,7 +1047,7 @@ fn graceful_control_shutdown_drains_an_inflight_request() {
     });
 
     let pending = receiver
-        .recv_timeout(Duration::from_secs(1))
+        .recv(Some(Instant::now() + Duration::from_secs(1)))
         .expect("inflight request");
 
     worker.begin_shutdown().expect("begin graceful shutdown");
@@ -1068,7 +1069,7 @@ fn graceful_control_shutdown_drains_an_inflight_request() {
 
 #[test]
 fn control_server_accepts_a_second_request_while_the_first_is_pending() {
-    let (sender, receiver) = mpsc::sync_channel(1);
+    let (sender, _output, receiver) = runtime_inbox(1, Arc::default());
     let socket_name = control_socket_name(Uuid::now_v7());
     let worker = spawn(&socket_name, sender).expect("control server");
     let socket = control_socket_address(&socket_name);
@@ -1086,7 +1087,7 @@ fn control_server_accepts_a_second_request_while_the_first_is_pending() {
     });
 
     let first = receiver
-        .recv_timeout(Duration::from_secs(1))
+        .recv(Some(Instant::now() + Duration::from_secs(1)))
         .expect("first inflight request");
 
     let second_client = thread::spawn(move || {
@@ -1102,7 +1103,7 @@ fn control_server_accepts_a_second_request_while_the_first_is_pending() {
     });
 
     let second = receiver
-        .recv_timeout(Duration::from_secs(1))
+        .recv(Some(Instant::now() + Duration::from_secs(1)))
         .expect("second concurrent request");
 
     worker.stop().expect("cancel control server");

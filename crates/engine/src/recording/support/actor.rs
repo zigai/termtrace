@@ -105,7 +105,7 @@ pub(in crate::recording) fn thread_panicked(
 ///
 /// A requester that stopped waiting has dropped its receiver, leaving the response undeliverable;
 /// the loss is traced because no other party can observe it.
-pub(in crate::recording) fn deliver_response(sender: &ResponseSender, response: ControlResponse) {
+pub(in crate::recording) fn deliver_response(sender: ResponseSender, response: ControlResponse) {
     let request_id = response.request_id;
 
     if sender.send(response).is_err() {

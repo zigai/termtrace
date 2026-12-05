@@ -17,6 +17,7 @@
 
 use super::{
     actor::SessionActor,
+    inbox::RuntimeSender,
     input::apply_resize,
     model::{ResponseSender, RuntimeMessage, TerminalGeometry},
     support::{actor_boundaries, control_error_response, deliver_response, terminal_error},
@@ -85,7 +86,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(socket: String, sender: mpsc::SyncSender<RuntimeMessage>) -> Result<Self> {
+    fn start(socket: String, sender: RuntimeSender) -> Result<Self> {
         let (requests, inbox) = mpsc::channel::<OuterResizeRequest>();
 
         // Each exchange is bounded, and the thread exits once the actor drops its sender.
@@ -205,7 +206,7 @@ pub(super) struct OuterResize {
 impl OuterResize {
     pub(super) fn start(
         authority: &ResizeAuthority,
-        sender: &mpsc::SyncSender<RuntimeMessage>,
+        sender: &RuntimeSender,
     ) -> Result<Option<Self>> {
         let ResizeAuthority::OuterTerminal { socket } = authority else {
             return Ok(None);
@@ -339,7 +340,7 @@ impl SessionActor<'_> {
                 command_hash,
                 None,
                 answer,
-                &response,
+                response,
             );
         }
 
@@ -371,7 +372,7 @@ impl SessionActor<'_> {
                 command_hash,
                 None,
                 answer,
-                &response,
+                response,
             );
         }
 
@@ -394,7 +395,7 @@ impl SessionActor<'_> {
         command_hash: String,
         intent_event_seq: Option<u64>,
         answer: ControlResponse,
-        response: &ResponseSender,
+        response: ResponseSender,
     ) -> Result<()> {
         let end = self.event_log.next_seq();
         self.mutation_history.remember(
@@ -449,7 +450,7 @@ impl SessionActor<'_> {
                 pending.command_hash,
                 None,
                 answer,
-                &response,
+                response,
             ),
             None => {
                 self.mutation_history
@@ -534,7 +535,7 @@ impl SessionActor<'_> {
                 pending.command_hash,
                 Some(intent_event_seq),
                 answer,
-                &response,
+                response,
             ),
             None => {
                 self.mutation_history
@@ -594,7 +595,7 @@ impl SessionActor<'_> {
             command_hash,
             None,
             answer,
-            &response,
+            response,
         );
     }
 }

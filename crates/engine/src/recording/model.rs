@@ -26,7 +26,7 @@ use termtrace_model::{
         ResourceLimits, SessionLineage, TmuxPaneProvenance,
     },
     execution::visual_profile::RecordedVisualProfile,
-    protocol::control::{ControlRequest, ControlResponse, ProcessSignal},
+    protocol::control::{ControlCommand, ControlRequest, ControlResponse, ProcessSignal},
 };
 use termtrace_process::ProcessGroup;
 
@@ -172,13 +172,38 @@ pub(super) enum RuntimeMessage {
     },
 }
 
+impl RuntimeMessage {
+    pub(super) fn needs_output_ordering(&self) -> bool {
+        return match self {
+            Self::Resize(_) | Self::Input(_) => true,
+            Self::Control { request, .. } => {
+                request.expected_presented_state_hash.is_some()
+                    || matches!(
+                        request.command,
+                        ControlCommand::Resize { .. }
+                            | ControlCommand::Input { .. }
+                            | ControlCommand::Key { .. }
+                            | ControlCommand::Paste { .. }
+                            | ControlCommand::Pointer { .. }
+                            | ControlCommand::Focus { .. }
+                            | ControlCommand::InputSequence { .. }
+                            | ControlCommand::Act { .. }
+                            | ControlCommand::Activate { .. }
+                    )
+            }
+            _ => false,
+        };
+    }
+}
+
 /// The requester stopped waiting for its response.
 #[derive(Debug)]
 pub(in crate::recording) struct ResponseUndelivered;
 
-/// Reply path for one control request, waking the control server once a response is queued.
+/// Reply path for one control request, waking the control server once a response is queued or
+/// the sender is dropped unanswered.
 pub(in crate::recording) struct ResponseSender {
-    response: mpsc::SyncSender<ControlResponse>,
+    response: Option<mpsc::SyncSender<ControlResponse>>,
     wake: Option<Arc<OwnedFd>>,
 }
 
@@ -188,28 +213,52 @@ impl ResponseSender {
         wake: Arc<OwnedFd>,
     ) -> Self {
         return Self {
-            response,
+            response: Some(response),
             wake: Some(wake),
         };
     }
 
     pub(in crate::recording) fn send(
-        &self,
+        mut self,
         response: ControlResponse,
     ) -> Result<(), ResponseUndelivered> {
-        self.response
+        let result = self
+            .response
+            .take()
+            .ok_or(ResponseUndelivered)?
             .send(response)
-            .map_err(|_undelivered| return ResponseUndelivered)?;
+            .map_err(|_undelivered| return ResponseUndelivered);
 
-        if let Some(wake) = &self.wake {
-            // A full nonblocking pipe already holds a pending wake-up.
-            match fd_write(wake.as_ref(), b"x") {
-                Ok(_) | Err(Errno::EAGAIN | Errno::EPIPE) => {}
-                Err(error) => tracing::warn!(%error, "could not wake the control server"),
-            }
+        if let Some(wake) = self.wake.take() {
+            trigger_wake(wake.as_ref());
         }
 
-        return Ok(());
+        return result;
+    }
+}
+
+impl Drop for ResponseSender {
+    fn drop(&mut self) {
+        // Drop the channel sender before waking the reactor so try_recv observes Disconnected.
+        drop(self.response.take());
+
+        if let Some(wake) = self.wake.take() {
+            trigger_wake(wake.as_ref());
+        }
+    }
+}
+
+fn trigger_wake(wake: &OwnedFd) {
+    loop {
+        // A full nonblocking pipe already holds a pending wake-up.
+        match fd_write(wake, b"x") {
+            Ok(_) | Err(Errno::EAGAIN | Errno::EPIPE) => break,
+            Err(Errno::EINTR) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not wake the control server");
+                break;
+            }
+        }
     }
 }
 
@@ -217,7 +266,7 @@ impl ResponseSender {
 impl From<mpsc::SyncSender<ControlResponse>> for ResponseSender {
     fn from(response: mpsc::SyncSender<ControlResponse>) -> Self {
         return Self {
-            response,
+            response: Some(response),
             wake: None,
         };
     }
