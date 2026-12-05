@@ -11,6 +11,7 @@ use crate::{
     reducer::{self, Input},
 };
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs::{OpenOptions, Permissions},
     io::{self, Write as _},
@@ -256,6 +257,38 @@ impl RecordingStore {
         session: &ByteString,
         now: u64,
     ) -> Result<TmuxPaneTrack> {
+        return self.resolve_with(&mut None, manifest, pane_id, session, now);
+    }
+
+    /// Resolve published pane recordings, as `(pane ID, session path)`, like
+    /// [`Self::resolve_track`], keyed by pane ID.
+    ///
+    /// # Errors
+    /// Returns unreadable session evidence or a rebound identity.
+    pub fn resolve_tracks(
+        &self,
+        manifest: &TmuxRecordingManifest,
+        recordings: Vec<(String, ByteString)>,
+        now: u64,
+    ) -> Result<BTreeMap<String, TmuxPaneTrack>> {
+        let mut catalog = None;
+        let mut tracks = BTreeMap::new();
+        for (pane_id, session) in recordings {
+            let track = self.resolve_with(&mut catalog, manifest, &pane_id, &session, now)?;
+            tracks.insert(pane_id, track);
+        }
+
+        return Ok(tracks);
+    }
+
+    fn resolve_with(
+        &self,
+        catalog: &mut Option<TmuxCatalog>,
+        manifest: &TmuxRecordingManifest,
+        pane_id: &str,
+        session: &ByteString,
+        now: u64,
+    ) -> Result<TmuxPaneTrack> {
         let canonical = read_manifest(&path_from_bytes(session))?;
         let mut track = TmuxPaneTrack {
             pane_id: pane_id.to_owned(),
@@ -264,7 +297,12 @@ impl RecordingStore {
             linked_unix_ns: now,
         };
 
-        if let Some(existing) = self.catalog(manifest)?.track(canonical.session_id)? {
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => catalog.insert(self.catalog(manifest)?),
+        };
+
+        if let Some(existing) = catalog.track(canonical.session_id)? {
             let existing = existing.track;
 
             if existing.pane_id != track.pane_id || existing.session != track.session {
@@ -321,6 +359,10 @@ impl LockedRecording<'_> {
     /// Returns reducer rejections or commit failures; nothing is committed on error.
     pub fn apply(&mut self, input: Input, now: u64) -> Result<()> {
         let step = reducer::reduce(&self.manifest.name, &self.manifest.state, input, now)?;
+
+        if step.events.is_empty() && step.state == self.manifest.state {
+            return Ok(());
+        }
         return self.commit(step.state, step.events, now);
     }
 

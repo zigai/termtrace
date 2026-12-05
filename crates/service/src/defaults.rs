@@ -1,6 +1,11 @@
 //! The one set of defaults every Termtrace interface uses.
 
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
 
 /// Initial terminal columns for a fresh recording.
 pub const COLS: u16 = 160;
@@ -49,7 +54,12 @@ pub fn binary() -> PathBuf {
 
 // Language packages ship the CLI next to their native library, which `current_exe` (the
 // interpreter) cannot locate.
-fn containing_object() -> Option<PathBuf> {
+fn containing_object() -> Option<&'static Path> {
+    static OBJECT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    return OBJECT.get_or_init(read_containing_object).as_deref();
+}
+
+fn read_containing_object() -> Option<PathBuf> {
     let address = (binary as fn() -> PathBuf as *const ()).addr();
     let maps = fs::read_to_string("/proc/self/maps").ok()?;
 

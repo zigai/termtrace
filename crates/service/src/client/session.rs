@@ -1,6 +1,7 @@
 use super::{client_error, Events, Evidence, Native, Output, Pointer, Semantic};
 use crate::{
     actions::{duration_ns, ActOutcome, ActRequest, MutationGuard, Reaction},
+    backoff::Backoff,
     defaults,
     screen::{StableCaptureOptions, StableScreenCapture},
     Error, Result,
@@ -755,15 +756,17 @@ impl Session {
     /// Returns the actor's rejection, a transport failure, or, unless incomplete captures are
     /// allowed, [`Error::StableCaptureIncomplete`] when the frame did not settle.
     pub fn capture_stable(&self, options: StableCaptureOptions) -> Result<StableScreenCapture> {
-        return self.capture_stable_by(options, None);
+        return self.capture_stable_by(options, None, true);
     }
 
     /// [`Self::capture_stable`], abandoning the exchange at `deadline` when one is given and the
-    /// command's client response bound is later.
+    /// command's client response bound is later, and sampling `changing_rows` of an unsettled
+    /// capture only when `sample_changing_rows` is set.
     pub(crate) fn capture_stable_by(
         &self,
         options: StableCaptureOptions,
         deadline: Option<Instant>,
+        sample_changing_rows: bool,
     ) -> Result<StableScreenCapture> {
         let stable_for_ns = duration_ns(options.stable_for);
         let request = ControlRequest::new(ControlCommand::CaptureStable {
@@ -825,7 +828,7 @@ impl Session {
             }
         };
 
-        if capture.quality == StableCaptureQuality::Deadline {
+        if sample_changing_rows && capture.quality == StableCaptureQuality::Deadline {
             capture.changing_rows = self.changing_rows(options.projection, &capture.frame);
         }
 
@@ -1082,6 +1085,7 @@ impl Session {
         let _operation = self.lifecycle_operation()?;
         let deadline = lifecycle_deadline(timeout)?;
         let completion_path = SessionLayout::new(&self.path).completion();
+        let mut backoff = Backoff::new();
 
         loop {
             if completion_path.is_file() || Instant::now() >= deadline {
@@ -1099,7 +1103,9 @@ impl Session {
             }
 
             thread::sleep(
-                Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+                backoff
+                    .next_delay()
+                    .min(deadline.saturating_duration_since(Instant::now())),
             );
         }
     }
@@ -1109,6 +1115,7 @@ impl Session {
             return Ok(());
         };
 
+        let mut backoff = Backoff::new();
         loop {
             {
                 let mut recorder = owner
@@ -1149,7 +1156,7 @@ impl Session {
                 ));
             }
 
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(backoff.next_delay());
         }
     }
 
@@ -1186,6 +1193,8 @@ impl Session {
         owner.forced.store(true, Ordering::Release);
 
         let deadline = lifecycle_deadline(Self::FORCE_REAP_TIMEOUT)?;
+
+        let mut backoff = Backoff::new();
 
         loop {
             {
@@ -1277,7 +1286,7 @@ impl Session {
                 return Err(client_error("force-close reap deadline expired; original recorder authority retained for eventual reaping"));
             }
 
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(backoff.next_delay());
         }
     }
 

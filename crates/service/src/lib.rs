@@ -8,6 +8,7 @@ pub mod actions;
 pub mod analysis;
 pub mod artifacts;
 pub mod assertions;
+mod backoff;
 pub mod client;
 pub mod defaults;
 pub mod error;

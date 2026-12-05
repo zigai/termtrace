@@ -25,6 +25,8 @@ use termtrace_model::value::ByteString;
 pub const MINIMUM_VERSION: (u32, u32) = (3, 6);
 const FIELD: u8 = 0x1f;
 const ROW_END: &[u8] = b"\x1e\n";
+// tmux rejects a client command whose arguments exceed its 16 KiB message limit.
+const BATCH_BYTES: usize = 8 * 1024;
 
 /// One tmux client invocation target.
 #[derive(Clone, Debug)]
@@ -204,11 +206,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures or non-UTF-8 values.
     pub fn option_text(&self, name: &str) -> Result<String> {
-        let bytes = self.option(name)?;
-
-        return String::from_utf8(bytes).map_err(|error| {
-            return Error::Tmux(format!("tmux option {name} is not UTF-8: {error}"));
-        });
+        return option_text(name, self.option(name)?);
     }
 
     /// Read a global option as a path, or none when empty.
@@ -216,9 +214,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn option_path(&self, name: &str) -> Result<Option<PathBuf>> {
-        let bytes = self.option(name)?;
-
-        return Ok((!bytes.is_empty()).then(|| return PathBuf::from(OsString::from_vec(bytes))));
+        return Ok(option_path(self.option(name)?));
     }
 
     /// Parse a global option.
@@ -230,10 +226,91 @@ impl TmuxClient {
         T: str::FromStr,
         T::Err: Display,
     {
+        return parse_option(name, self.option(name)?);
+    }
+
+    /// Read global user options and the server identity with one tmux command.
+    ///
+    /// Values come from format expansion, so `names` must be global user options that no
+    /// session, window, or pane overrides; unset and empty options both read as empty.
+    ///
+    /// # Errors
+    /// Returns tmux failures or malformed output.
+    pub fn options(&self, names: &[&'static str]) -> Result<OptionValues> {
         return self
-            .option_text(name)?
-            .parse()
-            .map_err(|error| return Error::Tmux(format!("invalid tmux option {name}: {error}")));
+            .read_options(names, None)
+            .map(|(values, _)| return values);
+    }
+
+    /// Like [`Self::options`], also returning global option `name` read as by [`Self::option`].
+    ///
+    /// # Errors
+    /// Returns tmux failures or malformed output.
+    pub fn options_with_global(
+        &self,
+        names: &[&'static str],
+        name: &str,
+    ) -> Result<(OptionValues, Vec<u8>)> {
+        return self.read_options(names, Some(name));
+    }
+
+    fn read_options(
+        &self,
+        names: &[&'static str],
+        global: Option<&str>,
+    ) -> Result<(OptionValues, Vec<u8>)> {
+        let format = encoded_format(
+            ["#{pid}".to_owned(), "#{socket_path}".to_owned()]
+                .into_iter()
+                .chain(names.iter().map(|name| return format!("#{{{name}}}"))),
+        );
+
+        // `display-message` passes its format through strftime, which corrupts the percent
+        // encoding; `list-commands` expands it once, for its single named command.
+        let mut arguments = vec!["list-commands", "-F", format.as_str(), "display-message"];
+        if let Some(name) = global {
+            arguments.extend([";", "show-options", "-gqv", name]);
+        }
+
+        let mut output = self.output(arguments)?;
+
+        if global.is_none() {
+            output.push(b'\n');
+        }
+
+        let end = output
+            .windows(ROW_END.len())
+            .position(|window| return window == ROW_END)
+            .ok_or_else(|| {
+                return Error::Tmux("tmux returned an unterminated option row".to_owned());
+            })?;
+        let (row, tail) = output.split_at(end);
+        let tail = tail.get(ROW_END.len()..).unwrap_or_default().to_vec();
+        let mut fields = decode_fields(row).into_iter();
+        let (Some(pid), Some(socket_path)) = (fields.next(), fields.next()) else {
+            return Err(Error::Tmux(
+                "tmux returned an invalid option row".to_owned(),
+            ));
+        };
+        let values = names
+            .iter()
+            .copied()
+            .zip(fields.by_ref())
+            .collect::<Vec<_>>();
+
+        if values.len() != names.len() || fields.next().is_some() {
+            return Err(Error::Tmux(
+                "tmux returned an invalid option row".to_owned(),
+            ));
+        }
+        return Ok((
+            OptionValues {
+                pid,
+                socket_path,
+                values,
+            },
+            tail,
+        ));
     }
 
     /// Whether the current integration version is enabled.
@@ -316,14 +393,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn set_option(&self, name: &str, value: &OsStr) -> Result<()> {
-        let mut command = self.command();
-        command
-            .arg("set-option")
-            .arg("-gq")
-            .arg(name)
-            .arg(option_argument(value));
-
-        return self.checked(command).map(drop);
+        return self.run(set_option_arguments(name, value));
     }
 
     /// Remove a global option.
@@ -331,7 +401,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn unset_option(&self, name: &str) -> Result<()> {
-        return self.run(["set-option", "-gqu", name]);
+        return self.run(unset_option_arguments(name));
     }
 
     /// Set a pane option.
@@ -339,16 +409,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn set_pane_option(&self, pane: &str, name: &str, value: &OsStr) -> Result<()> {
-        let mut command = self.command();
-        command
-            .arg("set-option")
-            .arg("-pq")
-            .arg("-t")
-            .arg(pane)
-            .arg(name)
-            .arg(option_argument(value));
-
-        return self.checked(command).map(drop);
+        return self.run(set_pane_option_arguments(pane, name, value));
     }
 
     /// Remove a pane option.
@@ -356,7 +417,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn unset_pane_option(&self, pane: &str, name: &str) -> Result<()> {
-        return self.run(["set-option", "-pqu", "-t", pane, name]);
+        return self.run(unset_pane_option_arguments(pane, name));
     }
 
     /// Read Termtrace's guarded hook command.
@@ -379,14 +440,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn set_hook(&self, name: &str, value: &OsStr) -> Result<()> {
-        let mut command = self.command();
-        command
-            .arg("set-hook")
-            .arg("-g")
-            .arg(hook_name(name))
-            .arg(value);
-
-        return self.checked(command).map(drop);
+        return self.run(set_hook_arguments(name, value));
     }
 
     /// Remove Termtrace's guarded hook command.
@@ -394,7 +448,53 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures.
     pub fn unset_hook(&self, name: &str) -> Result<()> {
-        return self.run(["set-hook", "-gu", hook_name(name).as_str()]);
+        return self.run(unset_hook_arguments(name));
+    }
+
+    /// Kill a pane.
+    ///
+    /// # Errors
+    /// Returns tmux failures, including an absent pane.
+    pub fn kill_pane(&self, pane: &str) -> Result<()> {
+        return self.run(kill_pane_arguments(pane));
+    }
+
+    /// Run `batch` in order with as few tmux commands as its size allows.
+    ///
+    /// tmux abandons the rest of a command list at its first failure, so a failure leaves
+    /// later commands unrun, as running them one by one would.
+    ///
+    /// # Errors
+    /// Returns the first tmux failure.
+    pub fn run_batch(&self, batch: &CommandBatch) -> Result<()> {
+        let mut list: Vec<&OsStr> = Vec::new();
+        let mut size = 0_usize;
+
+        for command in &batch.commands {
+            let command_size = command
+                .iter()
+                .map(|argument| return argument.len().saturating_add(1))
+                .sum::<usize>();
+
+            if !list.is_empty() && size.saturating_add(command_size) > BATCH_BYTES {
+                self.run(&list)?;
+                list.clear();
+                size = 0;
+            }
+
+            if !list.is_empty() {
+                list.push(OsStr::new(";"));
+                size = size.saturating_add(2);
+            }
+
+            list.extend(command.iter().map(OsString::as_os_str));
+            size = size.saturating_add(command_size);
+        }
+
+        if list.is_empty() {
+            return Ok(());
+        }
+        return self.run(&list);
     }
 
     /// Run a shell command in the background under the tmux server.
@@ -428,42 +528,7 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures or a socket path that is not a Unix socket.
     pub fn server_identity(&self) -> Result<TmuxServerIdentity> {
-        let output = self.output(["display-message", "-p", "#{pid}\u{1f}#{socket_path}"])?;
-        let separator = output
-            .iter()
-            .position(|byte| return *byte == FIELD)
-            .ok_or_else(|| {
-                return Error::Tmux("tmux returned an invalid server identity".to_owned());
-            })?;
-        let (pid, socket) = output.split_at(separator);
-        let socket = socket.get(1..).unwrap_or_default();
-        let pid = str::from_utf8(pid)
-            .ok()
-            .and_then(|pid| return pid.parse::<u32>().ok())
-            .ok_or_else(|| return Error::Tmux("tmux returned an invalid server PID".to_owned()))?;
-
-        if socket.is_empty() {
-            return Err(Error::Tmux(
-                "tmux returned an empty server socket path".to_owned(),
-            ));
-        }
-
-        let path = Path::new(OsStr::from_bytes(socket));
-        let metadata = fs_err::symlink_metadata(path)
-            .map_err(|error| return Error::filesystem(path, error))?;
-
-        if !metadata.file_type().is_socket() {
-            return Err(Error::Tmux(format!(
-                "tmux server path is not a Unix socket: {}",
-                path.display()
-            )));
-        }
-        return Ok(TmuxServerIdentity {
-            pid,
-            socket_path: ByteString::from(socket),
-            socket_device: metadata.dev(),
-            socket_inode: metadata.ino(),
-        });
+        return self.options(&[])?.server_identity();
     }
 
     /// One snapshot of every pane on the server.
@@ -484,7 +549,12 @@ impl TmuxClient {
     /// # Errors
     /// Returns tmux failures, including an absent pane, or a malformed row.
     pub fn pane_row(&self, pane: &str) -> Result<PaneRow> {
-        let pane_id = self.resolve_target(OsStr::new(pane), "#{pane_id}", b'%', "pane")?;
+        let pane_id = if valid_identifier(pane, b'%') {
+            pane.to_owned()
+        } else {
+            self.resolve_target(OsStr::new(pane), "#{pane_id}", b'%', "pane")?
+        };
+
         let filter = format!("#{{==:#{{pane_id}},{pane_id}}}");
         let mut output = self.output([
             "list-panes",
@@ -504,6 +574,106 @@ impl TmuxClient {
     }
 }
 
+/// tmux commands for [`TmuxClient::run_batch`], kept in insertion order.
+#[derive(Clone, Debug, Default)]
+pub struct CommandBatch {
+    commands: Vec<Vec<OsString>>,
+}
+
+impl CommandBatch {
+    /// An empty batch.
+    pub fn new() -> Self {
+        return Self::default();
+    }
+
+    /// Add [`TmuxClient::set_option`].
+    pub fn set_option(&mut self, name: &str, value: &OsStr) {
+        self.commands.push(set_option_arguments(name, value));
+    }
+
+    /// Add [`TmuxClient::unset_option`].
+    pub fn unset_option(&mut self, name: &str) {
+        self.commands.push(unset_option_arguments(name));
+    }
+
+    /// Add [`TmuxClient::set_pane_option`].
+    pub fn set_pane_option(&mut self, pane: &str, name: &str, value: &OsStr) {
+        self.commands
+            .push(set_pane_option_arguments(pane, name, value));
+    }
+
+    /// Add [`TmuxClient::unset_pane_option`].
+    pub fn unset_pane_option(&mut self, pane: &str, name: &str) {
+        self.commands.push(unset_pane_option_arguments(pane, name));
+    }
+
+    /// Add [`TmuxClient::set_hook`].
+    pub fn set_hook(&mut self, name: &str, value: &OsStr) {
+        self.commands.push(set_hook_arguments(name, value));
+    }
+
+    /// Add [`TmuxClient::unset_hook`].
+    pub fn unset_hook(&mut self, name: &str) {
+        self.commands.push(unset_hook_arguments(name));
+    }
+
+    /// Add [`TmuxClient::kill_pane`].
+    pub fn kill_pane(&mut self, pane: &str) {
+        self.commands.push(kill_pane_arguments(pane));
+    }
+}
+
+fn set_option_arguments(name: &str, value: &OsStr) -> Vec<OsString> {
+    return vec![
+        OsString::from("set-option"),
+        OsString::from("-gq"),
+        OsString::from(name),
+        option_argument(value).into_owned(),
+    ];
+}
+
+fn unset_option_arguments(name: &str) -> Vec<OsString> {
+    return ["set-option", "-gqu", name].map(OsString::from).to_vec();
+}
+
+fn set_pane_option_arguments(pane: &str, name: &str, value: &OsStr) -> Vec<OsString> {
+    return vec![
+        OsString::from("set-option"),
+        OsString::from("-pq"),
+        OsString::from("-t"),
+        OsString::from(pane),
+        OsString::from(name),
+        option_argument(value).into_owned(),
+    ];
+}
+
+fn unset_pane_option_arguments(pane: &str, name: &str) -> Vec<OsString> {
+    return ["set-option", "-pqu", "-t", pane, name]
+        .map(OsString::from)
+        .to_vec();
+}
+
+fn set_hook_arguments(name: &str, value: &OsStr) -> Vec<OsString> {
+    return vec![
+        OsString::from("set-hook"),
+        OsString::from("-g"),
+        OsString::from(hook_name(name)),
+        value.to_owned(),
+    ];
+}
+
+fn unset_hook_arguments(name: &str) -> Vec<OsString> {
+    return vec![
+        OsString::from("set-hook"),
+        OsString::from("-gu"),
+        OsString::from(hook_name(name)),
+    ];
+}
+
+fn kill_pane_arguments(pane: &str) -> Vec<OsString> {
+    return ["kill-pane", "-t", pane].map(OsString::from).to_vec();
+}
+
 fn option_argument(value: &OsStr) -> Cow<'_, OsStr> {
     let Some(prefix) = value.as_bytes().strip_suffix(b";") else {
         return Cow::Borrowed(value);
@@ -511,6 +681,129 @@ fn option_argument(value: &OsStr) -> Cow<'_, OsStr> {
     let mut escaped = prefix.to_vec();
     escaped.extend_from_slice(b"\\;");
     return Cow::Owned(OsString::from_vec(escaped));
+}
+
+/// Global option values and server facts read by [`TmuxClient::options`].
+#[derive(Clone, Debug)]
+pub struct OptionValues {
+    pid: Vec<u8>,
+    socket_path: Vec<u8>,
+    values: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl OptionValues {
+    /// A read option's value.
+    ///
+    /// # Errors
+    /// Returns an option that was not read.
+    pub fn option(&self, name: &str) -> Result<&[u8]> {
+        return self
+            .values
+            .iter()
+            .find(|(read, _)| return *read == name)
+            .map(|(_, value)| return value.as_slice())
+            .ok_or_else(|| return Error::Tmux(format!("tmux option {name} was not read")));
+    }
+
+    /// A read option as UTF-8.
+    ///
+    /// # Errors
+    /// Returns an unread option or a non-UTF-8 value.
+    pub fn option_text(&self, name: &str) -> Result<String> {
+        return option_text(name, self.option(name)?.to_vec());
+    }
+
+    /// A read option as a path, or none when empty.
+    ///
+    /// # Errors
+    /// Returns an option that was not read.
+    pub fn option_path(&self, name: &str) -> Result<Option<PathBuf>> {
+        return Ok(option_path(self.option(name)?.to_vec()));
+    }
+
+    /// Parse a read option.
+    ///
+    /// # Errors
+    /// Returns an unread option or an unparsable value.
+    pub fn parse_option<T>(&self, name: &str) -> Result<T>
+    where
+        T: str::FromStr,
+        T::Err: Display,
+    {
+        return parse_option(name, self.option(name)?.to_vec());
+    }
+
+    /// The answering server's PID and socket inode.
+    ///
+    /// # Errors
+    /// Returns an invalid PID or a socket path that is not a Unix socket.
+    pub fn server_identity(&self) -> Result<TmuxServerIdentity> {
+        let pid = str::from_utf8(&self.pid)
+            .ok()
+            .and_then(|pid| return pid.parse::<u32>().ok())
+            .ok_or_else(|| return Error::Tmux("tmux returned an invalid server PID".to_owned()))?;
+
+        if self.socket_path.is_empty() {
+            return Err(Error::Tmux(
+                "tmux returned an empty server socket path".to_owned(),
+            ));
+        }
+
+        let path = Path::new(OsStr::from_bytes(&self.socket_path));
+        let metadata = fs_err::symlink_metadata(path)
+            .map_err(|error| return Error::filesystem(path, error))?;
+
+        if !metadata.file_type().is_socket() {
+            return Err(Error::Tmux(format!(
+                "tmux server path is not a Unix socket: {}",
+                path.display()
+            )));
+        }
+        return Ok(TmuxServerIdentity {
+            pid,
+            socket_path: ByteString::from(self.socket_path.as_slice()),
+            socket_device: metadata.dev(),
+            socket_inode: metadata.ino(),
+        });
+    }
+}
+
+fn option_text(name: &str, bytes: Vec<u8>) -> Result<String> {
+    return String::from_utf8(bytes).map_err(|error| {
+        return Error::Tmux(format!("tmux option {name} is not UTF-8: {error}"));
+    });
+}
+
+fn option_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    return (!bytes.is_empty()).then(|| return PathBuf::from(OsString::from_vec(bytes)));
+}
+
+fn parse_option<T>(name: &str, bytes: Vec<u8>) -> Result<T>
+where
+    T: str::FromStr,
+    T::Err: Display,
+{
+    return option_text(name, bytes)?
+        .parse()
+        .map_err(|error| return Error::Tmux(format!("invalid tmux option {name}: {error}")));
+}
+
+fn encoded_format(fields: impl IntoIterator<Item = String>) -> String {
+    let fields = fields
+        .into_iter()
+        .map(|field| {
+            return format!("#{{s|\u{1e}|%1E|:#{{s|\u{1f}|%1F|:#{{s|%|%25|:{field}}}}}}}");
+        })
+        .collect::<Vec<_>>();
+
+    return format!("{}\u{1e}", fields.join("\u{1f}"));
+}
+
+fn decode_fields(row: &[u8]) -> Vec<Vec<u8>> {
+    return row
+        .split(|byte| return *byte == FIELD)
+        .map(|field| return percent_decode(field).collect::<Vec<_>>())
+        .collect();
 }
 
 fn row_format() -> String {
@@ -535,11 +828,7 @@ fn row_format() -> String {
         "#{pane_current_command}".to_owned(),
         format!("#{{{}}}", options::PANE_SESSION),
     ];
-    let fields = fields.map(|field| {
-        return format!("#{{s|\u{1e}|%1E|:#{{s|\u{1f}|%1F|:#{{s|%|%25|:{field}}}}}}}");
-    });
-
-    return format!("{}\u{1e}", fields.join("\u{1f}"));
+    return encoded_format(fields);
 }
 
 /// Parse `list-panes` output framed by [`row_format`]; option values may contain newlines.
@@ -562,10 +851,7 @@ fn parse_rows(output: &[u8]) -> Result<Vec<PaneRow>> {
 }
 
 fn parse_row(row: &[u8]) -> Result<PaneRow> {
-    let fields = row
-        .split(|byte| return *byte == FIELD)
-        .map(|field| return percent_decode(field).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
+    let fields = decode_fields(row);
     let [dead, pane_id, pid, grandfathered, selected, excluded, session_id, session_name, window_id, window_index, window_name, layout, window_active, zoomed, pane_active, in_mode, pane_mode, current_command, recording_session] =
         fields.as_slice()
     else {

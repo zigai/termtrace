@@ -1,9 +1,10 @@
 use super::client_error;
-use crate::{defaults, Error, Result};
+use crate::{backoff::Backoff, defaults, Error, Result};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::{Child, ExitStatus},
+    thread,
     time::{Duration, Instant},
 };
 use termtrace_control::{observe_phase, read_completed};
@@ -13,7 +14,6 @@ use termtrace_model::{
     execution::visual_profile::{VisualProfile, VisualProfileFailure},
     value::ByteString,
 };
-use termtrace_process::poll_until;
 
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// How long a recorder must keep answering before it counts as ready, so a child that exits
@@ -228,42 +228,52 @@ pub enum Readiness {
 /// Returns an error when the recorder cannot be polled or published evidence is invalid.
 pub fn await_ready(session: &Path, recorder: &mut Child, deadline: Instant) -> Result<Readiness> {
     let mut live_since: Option<Instant> = None;
-    let readiness = poll_until(
-        deadline,
-        READINESS_POLL_INTERVAL,
-        || -> Result<Option<Readiness>> {
-            match observe_phase(session).phase {
-                SessionPhase::Live => {
-                    if live_since.get_or_insert_with(Instant::now).elapsed() >= READINESS_SETTLE {
-                        return Ok(Some(Readiness::Live));
-                    }
+    let mut backoff = Backoff::new();
+
+    loop {
+        match observe_phase(session).phase {
+            SessionPhase::Live => {
+                if live_since.get_or_insert_with(Instant::now).elapsed() >= READINESS_SETTLE {
+                    return Ok(Readiness::Live);
                 }
-                SessionPhase::Completed => {
-                    if let Some(completion) = read_completed(session)? {
-                        return Ok(Some(Readiness::Completed(Box::new(completion))));
-                    }
-                }
-                _ => {}
             }
+            SessionPhase::Completed => {
+                if let Some(completion) = read_completed(session)? {
+                    return Ok(Readiness::Completed(Box::new(completion)));
+                }
+            }
+            _ => {}
+        }
 
-            let Some(status) = recorder.try_wait().map_err(|source| {
-                return Error::Filesystem {
-                    path: session.to_path_buf(),
-                    source,
-                };
-            })?
-            else {
-                return Ok(None);
+        if let Some(status) = recorder.try_wait().map_err(|source| {
+            return Error::Filesystem {
+                path: session.to_path_buf(),
+                source,
             };
-
-            return Ok(Some(read_completed(session)?.map_or(
-                Readiness::Exited(status),
-                |completion| {
+        })? {
+            return Ok(
+                read_completed(session)?.map_or(Readiness::Exited(status), |completion| {
                     return Readiness::Completed(Box::new(completion));
-                },
-            )));
-        },
-    )?;
+                }),
+            );
+        }
 
-    return Ok(readiness.unwrap_or(Readiness::TimedOut));
+        let now = Instant::now();
+
+        if now >= deadline {
+            return Ok(Readiness::TimedOut);
+        }
+
+        // While settling, wake at the settle boundary instead of overshooting it.
+        let delay = live_since.map_or_else(
+            || return backoff.next_delay(),
+            |since| {
+                return READINESS_SETTLE
+                    .saturating_sub(now.saturating_duration_since(since))
+                    .min(READINESS_POLL_INTERVAL);
+            },
+        );
+
+        thread::sleep(delay.min(deadline.saturating_duration_since(now)));
+    }
 }

@@ -240,6 +240,7 @@ impl<'session> Locator<'session> {
 
         let mut matching_state: Option<(String, Instant)> = None;
         let mut last_frame: Option<Arc<ScreenFrame>> = None;
+        let mut last_evaluation: Option<QueryResult> = None;
         let cancelled = |frame: Option<Arc<ScreenFrame>>| {
             return LocatorError::Cancelled {
                 frame,
@@ -277,6 +278,7 @@ impl<'session> Locator<'session> {
                     reaction: None,
                 },
                 Some(deadline),
+                false,
             );
 
             let observed_at = Instant::now();
@@ -308,7 +310,13 @@ impl<'session> Locator<'session> {
                 return Err(timed_out(last_frame));
             }
 
-            let result = evaluate(Arc::clone(&frame), self.spec.clone());
+            let result = match &last_evaluation {
+                Some(previous) if previous.frame.state_hash == frame.state_hash => {
+                    Ok(previous.with_frame(&frame))
+                }
+                _ => evaluate(Arc::clone(&frame), self.spec.clone()),
+            };
+
             let evaluated_at = Instant::now();
 
             if cancel.as_ref().is_some_and(WaitCancellation::is_cancelled) {
@@ -316,6 +324,7 @@ impl<'session> Locator<'session> {
             }
 
             let result = result.map_err(LocatorError::Query)?;
+            last_evaluation = Some(result.clone());
 
             if evaluated_at >= deadline {
                 return Err(timed_out(Some(result.frame)));
@@ -358,7 +367,6 @@ impl<'session> Locator<'session> {
     }
 }
 
-const FORWARD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Upper bound on how long one locator poll asks the actor to wait for a capture.
 ///
 /// It bounds how long a cancelled wait can be blocked behind an exchange already sent.
@@ -445,21 +453,27 @@ impl WaitCancellation {
 
         return thread::scope(|scope| {
             scope.spawn(|| {
-                while !done.load(Ordering::Acquire) {
-                    if token.sleep(FORWARD_POLL_INTERVAL) {
-                        cancelled.store(true, Ordering::Release);
-
-                        return;
-                    }
+                if token.wait_until_cancelled_or(&done) {
+                    cancelled.store(true, Ordering::Release);
                 }
             });
 
-            let result = operation(&cancelled);
+            let _release = ForwardRelease { token, done: &done };
 
-            done.store(true, Ordering::Release);
-
-            return result;
+            return operation(&cancelled);
         });
+    }
+
+    fn wait_until_cancelled_or(&self, done: &AtomicBool) -> bool {
+        let (flag, wake) = &*self.state;
+        let guard = flag.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = wake
+            .wait_while(guard, |cancelled| {
+                return !*cancelled && !done.load(Ordering::Acquire);
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+
+        return *guard;
     }
 
     fn sleep(&self, duration: Duration) -> bool {
@@ -470,6 +484,26 @@ impl WaitCancellation {
             .unwrap_or_else(PoisonError::into_inner);
 
         return *guard;
+    }
+}
+
+// Releases the forwarding thread even when the operation unwinds. Setting `done` under the flag
+// lock means the forwarder cannot miss the wakeup between checking it and waiting.
+struct ForwardRelease<'token> {
+    token: &'token WaitCancellation,
+    done: &'token AtomicBool,
+}
+
+impl Drop for ForwardRelease<'_> {
+    fn drop(&mut self) {
+        let (flag, wake) = &*self.token.state;
+        let guard = flag.lock().unwrap_or_else(PoisonError::into_inner);
+
+        self.done.store(true, Ordering::Release);
+
+        drop(guard);
+
+        wake.notify_all();
     }
 }
 

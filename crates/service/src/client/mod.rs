@@ -45,6 +45,7 @@ pub use capabilities::{
 };
 pub use control::{ControlAcknowledgement, MarkOutcome};
 pub use launch::{await_ready, LaunchSpec, Readiness};
+pub(crate) use original::OriginalStatusReader;
 pub use original::{
     original_capture_status, OriginalFps, OriginalGeometry, OriginalLaunchSpec, OriginalRecording,
     OriginalSession,

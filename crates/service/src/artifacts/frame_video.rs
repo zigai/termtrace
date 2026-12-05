@@ -450,13 +450,19 @@ pub(super) fn frame_pane(
 
     let frames = encoding.output_frames(pane.frame_count)?;
     let previews = Previews::new(encoding, output, frames)?;
+
     let mut encoder = Encoder::start(result, plan.width(), plan.height(), encoding)?;
+    let mut composed: Option<(u64, VideoFrame)> = None;
 
     for index in 0..frames {
-        let frame = decoder.frame(encoding.source_index(index))?;
-        let composed = compose_single_video_frame(&plan, frame).map_err(render_error)?;
-        encoder.write(composed.rgba())?;
-        previews.write(index, &composed)?;
+        let version = decoder.advance(encoding.source_index(index))?;
+        let frame = match composed.take() {
+            Some((cached, frame)) if cached == version => frame,
+            _ => compose_single_video_frame(&plan, decoder.current()?).map_err(render_error)?,
+        };
+        encoder.write(frame.rgba())?;
+        previews.write(index, &frame)?;
+        composed = Some((version, frame));
     }
 
     encoder.finish()?;
@@ -576,6 +582,7 @@ pub(super) struct Decoder {
     frame_count: u64,
     decoded: u64,
     last: Option<VideoFrame>,
+    version: u64,
 }
 
 impl Decoder {
@@ -619,11 +626,19 @@ impl Decoder {
             frame_count: pane.frame_count,
             decoded: 0,
             last: None,
+            version: 0,
         });
     }
 
     /// Frame `index`, skipping frames in between; indexes must not decrease.
     pub(super) fn frame(&mut self, index: u64) -> Result<&VideoFrame> {
+        self.advance(index)?;
+        return self.current();
+    }
+
+    /// Decode through frame `index` and return a version that changes only with its pixels.
+    pub(super) fn advance(&mut self, index: u64) -> Result<u64> {
+        let mut read = false;
         while self.decoded <= index && self.decoded < self.frame_count {
             let stdout = self
                 .stdout
@@ -638,14 +653,30 @@ impl Decoder {
                 ));
             }
 
+            read = true;
+            self.decoded += 1;
+        }
+
+        // Skipped frames are never built, and an unchanged frame keeps its version.
+        if read
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|last| return last.rgba() != self.buffer.as_slice())
+        {
             self.last = Some(
                 VideoFrame::from_rgba(self.width, self.height, &self.buffer)
                     .map_err(render_error)?,
             );
 
-            self.decoded += 1;
+            self.version += 1;
         }
 
+        return Ok(self.version);
+    }
+
+    /// Last decoded frame.
+    pub(super) fn current(&self) -> Result<&VideoFrame> {
         return self
             .last
             .as_ref()

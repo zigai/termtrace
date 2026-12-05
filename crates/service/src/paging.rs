@@ -11,7 +11,10 @@ use termtrace_evidence::{
     session::{manifest_hash, read_manifest},
 };
 use termtrace_model::{
-    execution::paging::{EventPageCursor, PageSource},
+    execution::{
+        paging::{EventPageCursor, PageSource},
+        session::SessionManifest,
+    },
     value::ByteString,
 };
 
@@ -35,7 +38,22 @@ pub(crate) fn canonical_session(session: &Path) -> Result<PathBuf> {
 
 pub(crate) fn open(session: &Path) -> Result<(EventLogCursor, PageSource)> {
     let session = canonical_session(session)?;
-    let manifest = read_manifest(&session)?;
+    let manifest_path = session.join("session.json");
+    // The manifest is parsed from the same bytes that are hashed; only a failure rereads it
+    // through `read_manifest` for its path-aware diagnostics.
+    let parsed = fs_err::read(&manifest_path).ok().and_then(|bytes| {
+        let manifest = serde_json::from_slice::<SessionManifest>(&bytes).ok()?;
+        return Some((manifest, bytes));
+    });
+
+    let (manifest, manifest_bytes) = match parsed {
+        Some(parsed) => parsed,
+        None => (
+            read_manifest(&session)?,
+            fs_err::read(&manifest_path)
+                .map_err(|source| return filesystem(&manifest_path, source))?,
+        ),
+    };
     let path = session.join(&manifest.event_log);
     // Read the logical stream, not a physical chunk: headers may cross a segment boundary.
     let file = CanonicalLogFile::open(&path).map_err(|source| return filesystem(&path, source))?;
@@ -55,11 +73,6 @@ pub(crate) fn open(session: &Path) -> Result<(EventLogCursor, PageSource)> {
     let header_hash = manifest_hash(&header);
     let reader = EventLogCursor::open_snapshot(&path)?;
     reader.validate_live_source(metadata.dev(), metadata.ino(), &header_hash)?;
-
-    let manifest_path = session.join("session.json");
-    let manifest_bytes =
-        fs_err::read(&manifest_path).map_err(|source| return filesystem(&manifest_path, source))?;
-
     if reader.header().session_manifest_hash != manifest_hash(&manifest_bytes) {
         return Err(invalid(
             "event header does not bind the current manifest bytes",

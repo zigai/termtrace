@@ -4,6 +4,7 @@ use crate::failure::Failure;
 use crate::server::Call;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 use termtrace_model::terminal::screen::{ScreenFrame, ScreenRegion};
 use termtrace_sdk::defaults;
@@ -119,15 +120,17 @@ impl LocatorMatch {
 #[derive(Serialize, JsonSchema)]
 struct LocatorMatches {
     /// The frame the query ran on.
-    frame: ScreenFrame,
+    #[serde(serialize_with = "shared_frame")]
+    #[schemars(with = "ScreenFrame")]
+    frame: Arc<ScreenFrame>,
     /// Matches in screen order.
     matches: Vec<LocatorMatch>,
 }
 
 impl LocatorMatches {
-    fn of(frame: &ScreenFrame, matches: &[ScreenMatch]) -> Self {
+    fn of(frame: &Arc<ScreenFrame>, matches: &[ScreenMatch]) -> Self {
         return Self {
-            frame: frame.clone(),
+            frame: Arc::clone(frame),
             matches: matches.iter().map(LocatorMatch::of).collect(),
         };
     }
@@ -141,7 +144,9 @@ impl LocatorMatches {
 #[derive(Serialize, JsonSchema)]
 struct SelectedMatch {
     /// The frame the query ran on.
-    frame: ScreenFrame,
+    #[serde(serialize_with = "shared_frame")]
+    #[schemars(with = "ScreenFrame")]
+    frame: Arc<ScreenFrame>,
     /// The match.
     #[serde(rename = "match")]
     found: LocatorMatch,
@@ -150,10 +155,17 @@ struct SelectedMatch {
 impl SelectedMatch {
     fn of(found: &ScreenMatch) -> Self {
         return Self {
-            frame: (*found.frame).clone(),
+            frame: Arc::clone(&found.frame),
             found: LocatorMatch::of(found),
         };
     }
+}
+
+fn shared_frame<S: serde::Serializer>(
+    frame: &Arc<ScreenFrame>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    return frame.as_ref().serialize(serializer);
 }
 
 /// Which match a strict selection takes.
@@ -315,8 +327,7 @@ fn wait_for(call: &Call<'_>, params: LocatorWaitParams) -> Result<LocatorMatches
 
 fn frame_query(_call: &Call<'_>, params: FrameQueryParams) -> Result<Vec<LocatorMatch>, Failure> {
     let spec = spec(&params.locator)?;
-    let result = params
-        .frame
+    let result = Arc::new(params.frame)
         .query(spec)
         .map_err(|error| return Failure::query(&error))?;
 

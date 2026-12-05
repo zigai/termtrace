@@ -7,7 +7,7 @@ use crate::{
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
@@ -152,6 +152,15 @@ pub fn visit(
 pub(crate) fn visit_records(
     path: &Path,
     boundary: &TmuxJournalBoundary,
+    visitor: impl FnMut(&Written) -> Result<()>,
+) -> Result<()> {
+    return walk(path, boundary, |_| {}, visitor);
+}
+
+fn walk(
+    path: &Path,
+    boundary: &TmuxJournalBoundary,
+    mut frame: impl FnMut(&[u8]),
     mut visitor: impl FnMut(&Written) -> Result<()>,
 ) -> Result<()> {
     check_version(boundary)?;
@@ -183,9 +192,10 @@ pub(crate) fn visit_records(
     let mut sequence = 0_u64;
     let mut hash = String::new();
     let mut offset = 0_u64;
+    let mut bytes = Vec::new();
 
     loop {
-        let mut bytes = Vec::new();
+        bytes.clear();
         let count = reader
             .by_ref()
             .take(MAX_RECORD_BYTES + 1)
@@ -206,6 +216,7 @@ pub(crate) fn visit_records(
             ));
         }
 
+        frame(&bytes);
         let record: Record =
             serde_json::from_slice(&bytes).map_err(|error| return Error::json(path, error))?;
 
@@ -244,7 +255,15 @@ pub fn copy_committed(
     destination: &Path,
     boundary: &TmuxJournalBoundary,
 ) -> Result<()> {
-    visit(source, boundary, |_| return Ok(()))?;
+    let mut validated = blake3::Hasher::new();
+    walk(
+        source,
+        boundary,
+        |frame| {
+            validated.update(frame);
+        },
+        |_| return Ok(()),
+    )?;
 
     let mut input = OpenOptions::new()
         .read(true)
@@ -253,26 +272,46 @@ pub fn copy_committed(
         .map_err(|error| return Error::filesystem(source, error))?
         .take(boundary.bytes);
 
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(destination)
-        .map_err(|error| return Error::filesystem(destination, error))?;
+    let mut output = HashingWriter {
+        file: OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
+            .map_err(|error| return Error::filesystem(destination, error))?,
+        hasher: blake3::Hasher::new(),
+    };
     let count = io::copy(&mut input, &mut output)
         .map_err(|error| return Error::filesystem(destination, error))?;
 
-    if count != boundary.bytes {
+    // The copy matches the validated history only if the source did not change after
+    // validation.
+    if count != boundary.bytes || output.hasher.finalize() != validated.finalize() {
         return Err(Error::invalid(
             "tmux lifecycle journal changed during export",
         ));
     }
-
-    output
+    return output
+        .file
         .sync_all()
-        .map_err(|error| return Error::filesystem(destination, error))?;
+        .map_err(|error| return Error::filesystem(destination, error));
+}
 
-    return visit(destination, boundary, |_| return Ok(()));
+struct HashingWriter {
+    file: File,
+    hasher: blake3::Hasher,
+}
+
+impl io::Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.hasher.update(buf.get(..written).unwrap_or_default());
+        return Ok(written);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        return self.file.flush();
+    }
 }
 
 fn check_version(boundary: &TmuxJournalBoundary) -> Result<()> {

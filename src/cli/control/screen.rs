@@ -1,7 +1,7 @@
 use super::*;
 use crate::cli::{analysis::args::ShowFormat, output::stable_enum_label};
 use std::io::{self, Write as _};
-use termtrace_engine::observation::observe_completed_with_formats;
+use termtrace_engine::observation::{observation_from_live_frame, observe_completed_with_formats};
 use termtrace_model::terminal::{
     diff::{row_moves, RowMove},
     observation::Observation,
@@ -38,23 +38,10 @@ pub(in crate::cli) fn run_screen(
             ShowFormat::Text
         });
 
-        let engine_format = match format {
-            ShowFormat::Vt => Some(GhosttyFormat::Vt),
-            ShowFormat::Html => Some(GhosttyFormat::Html),
-            _ => None,
-        };
-
-        let (observation, formatted) = match engine_format {
+        let (observation, formatted) = match completed_format(Some(format)) {
             Some(f) => {
-                let (obs, rendered) =
-                    observe_completed_with_formats(&session, point, arguments.include_hidden, &[f])
-                        .into_diagnostic()?;
-
-                let formatted = rendered
-                    .into_iter()
-                    .next()
-                    .map(|(_, bytes)| return bytes)
-                    .ok_or_else(|| miette::miette!("selected formatter produced no output"))?;
+                let (obs, formatted) =
+                    observe_formatted(&session, point, arguments.include_hidden, f)?;
                 (obs, Some(formatted))
             }
             None => {
@@ -100,6 +87,8 @@ pub(in crate::cli) fn run_screen(
     let resolved = resolve_session(arguments.session)?;
     let session = resolved.path.clone();
     let exact = arguments.screen == ScreenEncoding::Exact;
+    let mut attached = None;
+    let mut formatted = None;
     let (mut observation, exact_rows, stable_hash) = if arguments.recover_prefix {
         let (observation, state) = observe_validated_prefix(
             &session,
@@ -119,58 +108,100 @@ pub(in crate::cli) fn run_screen(
             return write_session_lifecycle(response, &resolved, "screen", ExitCode::FAILURE);
         }
 
-        let attached = attach_session(&session)?;
-        let stable_hash = if arguments.stable_for.is_zero() {
+        // A failed formatted replay falls through so the ordinary path reports its own error.
+        let preformatted = if resolved.phase == SessionPhase::Completed {
+            completed_format(arguments.format).and_then(|format| {
+                return observe_formatted(
+                    &session,
+                    StatePoint::LatestPresented,
+                    arguments.include_hidden,
+                    format,
+                )
+                .ok();
+            })
+        } else {
             None
-        } else {
-            let capture = attached
-                .capture_stable(StableCaptureOptions {
-                    stable_for: arguments.stable_for,
-                    timeout: arguments.timeout.unwrap_or(defaults::WAIT_TIMEOUT),
-                    projection: ScreenProjectionRequest {
-                        detail: FrameDetail::Text,
-                        region: None,
-                    },
-                    allow_incomplete: false,
-                    reaction: None,
-                })
-                .map_err(|error| {
-                    let SessionError::StableCaptureIncomplete { result } = &error else {
-                        return miette::miette!("screen did not settle: {error}");
-                    };
-                    let rows = result.changing_rows.as_deref().unwrap_or_default();
-
-                    return miette::miette!("{}", changing_rows_notice(rows));
-                })?;
-
-            (capture.quality == StableCaptureQuality::Stable).then_some(capture.frame.state_hash)
         };
 
-        let observed = if exact {
-            attached
-                .observe_with_text_frame(StatePoint::LatestPresented, false)
-                .map(|(observation, frame)| return (observation, Some(frame.data)))
+        if let Some((observation, bytes)) = preformatted {
+            formatted = Some(bytes);
+            (observation, None, None)
         } else {
-            attached
-                .observe(StatePoint::LatestPresented, false)
-                .map(|observation| return (observation, None))
-        };
+            let attached = attached.insert(attach_session(&session)?);
 
-        match observed {
-            Ok((observation, None)) => (observation, None, stable_hash),
-            Ok((observation, Some(ScreenFrameContent::Text { rows }))) => {
-                let rows = rows.into_iter().map(|row| return row.text).collect();
-                (observation, Some(rows), stable_hash)
+            let mut captured = None;
+
+            if !arguments.stable_for.is_zero() {
+                let capture = attached
+                    .capture_stable(StableCaptureOptions {
+                        stable_for: arguments.stable_for,
+                        timeout: arguments.timeout.unwrap_or(defaults::WAIT_TIMEOUT),
+                        projection: ScreenProjectionRequest {
+                            detail: FrameDetail::Text,
+                            region: None,
+                        },
+                        allow_incomplete: false,
+                        reaction: None,
+                    })
+                    .map_err(|error| {
+                        let SessionError::StableCaptureIncomplete { result } = &error else {
+                            return miette::miette!("screen did not settle: {error}");
+                        };
+                        let rows = result.changing_rows.as_deref().unwrap_or_default();
+
+                        return miette::miette!("{}", changing_rows_notice(rows));
+                    })?;
+
+                if capture.quality == StableCaptureQuality::Stable {
+                    captured = Some(capture.frame);
+                }
             }
-            Ok((_, Some(_))) => {
-                return Err(miette::miette!(
-                    "text projection returned another frame detail"
-                ));
+
+            let stable_hash = captured
+                .as_ref()
+                .map(|frame| return frame.state_hash.clone());
+
+            // The settled live frame already carries the full text rows of the presented state.
+            let from_capture = captured.and_then(|frame| {
+                let observation = observation_from_live_frame(&session, &frame).ok()?;
+                return Some((observation, exact.then_some(frame.data)));
+            });
+
+            let observed = from_capture.map_or_else(
+                || {
+                    if exact {
+                        return attached
+                            .observe_with_text_frame(StatePoint::LatestPresented, false)
+                            .map(|(observation, frame)| return (observation, Some(frame.data)));
+                    }
+                    return attached
+                        .observe(StatePoint::LatestPresented, false)
+                        .map(|observation| return (observation, None));
+                },
+                Ok,
+            );
+
+            match observed {
+                Ok((observation, None)) => (observation, None, stable_hash),
+                Ok((observation, Some(ScreenFrameContent::Text { rows }))) => {
+                    let rows = rows.into_iter().map(|row| return row.text).collect();
+                    (observation, Some(rows), stable_hash)
+                }
+                Ok((_, Some(_))) => {
+                    return Err(miette::miette!(
+                        "text projection returned another frame detail"
+                    ));
+                }
+                Err(_) if resolved.phase != SessionPhase::Live => {
+                    return write_session_lifecycle(
+                        response,
+                        &resolved,
+                        "screen",
+                        ExitCode::FAILURE,
+                    );
+                }
+                Err(error) => return Err(error).into_diagnostic(),
             }
-            Err(_) if resolved.phase != SessionPhase::Live => {
-                return write_session_lifecycle(response, &resolved, "screen", ExitCode::FAILURE);
-            }
-            Err(error) => return Err(error).into_diagnostic(),
         }
     };
 
@@ -222,27 +253,18 @@ pub(in crate::cli) fn run_screen(
             ));
         }
 
-        let (mut observation, formatted) = match format {
-            ShowFormat::Vt | ShowFormat::Html => {
-                let f =
-                    if format == ShowFormat::Vt { GhosttyFormat::Vt } else { GhosttyFormat::Html };
-
-                let (obs, rendered) = observe_completed_with_formats(
+        let (mut observation, formatted) = match (completed_format(Some(format)), formatted) {
+            (Some(_), Some(bytes)) => (observation, Some(bytes)),
+            (Some(f), None) => {
+                let (obs, formatted) = observe_formatted(
                     &session,
                     StatePoint::LatestPresented,
                     arguments.include_hidden,
-                    &[f],
-                )
-                .into_diagnostic()?;
-
-                let formatted = rendered
-                    .into_iter()
-                    .next()
-                    .map(|(_, bytes)| return bytes)
-                    .ok_or_else(|| miette::miette!("selected formatter produced no output"))?;
+                    f,
+                )?;
                 (obs, Some(formatted))
             }
-            _ => (observation, None),
+            (None, _) => (observation, None),
         };
 
         if stable_hash.is_some() {
@@ -296,9 +318,11 @@ pub(in crate::cli) fn run_screen(
                 state_hash: since.clone(),
             };
             let prior = if observation.source_completed {
-                attach_session(&session)?
-                    .observe(point, false)
-                    .into_diagnostic()?
+                let attached = match attached {
+                    Some(attached) => attached,
+                    None => attach_session(&session)?,
+                };
+                attached.observe(point, false).into_diagnostic()?
             } else {
                 observe_validated_prefix(&session, point, false)
                     .into_diagnostic()?
@@ -335,6 +359,32 @@ pub(in crate::cli) fn run_screen(
         response,
         human_screen_summary(&serde_json::to_value(&output).into_diagnostic()?),
     );
+}
+
+fn completed_format(format: Option<ShowFormat>) -> Option<GhosttyFormat> {
+    return match format {
+        Some(ShowFormat::Vt) => Some(GhosttyFormat::Vt),
+        Some(ShowFormat::Html) => Some(GhosttyFormat::Html),
+        _ => None,
+    };
+}
+
+fn observe_formatted(
+    session: &Path,
+    point: StatePoint,
+    include_hidden: bool,
+    format: GhosttyFormat,
+) -> Result<(Observation, Vec<u8>)> {
+    let (observation, rendered) =
+        observe_completed_with_formats(session, point, include_hidden, &[format])
+            .into_diagnostic()?;
+
+    let formatted = rendered
+        .into_iter()
+        .next()
+        .map(|(_, bytes)| return bytes)
+        .ok_or_else(|| miette::miette!("selected formatter produced no output"))?;
+    return Ok((observation, formatted));
 }
 
 fn write_observation_metadata(observation: &Observation) -> Result<()> {

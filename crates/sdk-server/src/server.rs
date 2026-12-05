@@ -1,15 +1,17 @@
 use crate::failure::Failure;
 use crate::methods::{self, Registry};
-use crate::protocol::{self, Incoming, Responder, CANCEL, METHOD_NOT_FOUND, NOT_INITIALIZED};
+use crate::protocol::{
+    self, Encoded, Incoming, Responder, CANCEL, METHOD_NOT_FOUND, NOT_INITIALIZED,
+};
 use serde::Deserialize;
-use serde_json::value::{to_raw_value, RawValue};
+use serde_json::value::RawValue;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use termtrace_sdk::client::Terminal;
 use termtrace_sdk::instrumentation::Instrumentation;
@@ -54,14 +56,11 @@ impl Server {
 
         let registry = Arc::new(methods::registry());
         let responder = Responder::new(output);
-        let mut requests = Vec::new();
-        let served = server.serve(input, &registry, &responder, &mut requests);
+        let workers = Workers::new();
+        let served = server.serve(input, &registry, &responder, &workers);
 
         // Requests accepted before end of input still owe their responses.
-        for request in requests {
-            // A request thread already reports its own panic.
-            let _ignored = request.join();
-        }
+        workers.finish();
 
         server.recordings.clear();
         server.originals.clear();
@@ -74,7 +73,7 @@ impl Server {
         input: impl BufRead,
         registry: &Arc<Registry>,
         responder: &Responder,
-        requests: &mut Vec<JoinHandle<()>>,
+        workers: &Arc<Workers>,
     ) -> io::Result<()> {
         for line in input.lines() {
             let line = line?;
@@ -85,7 +84,7 @@ impl Server {
             match protocol::parse(&line) {
                 Ok(Incoming::Request { id, method, params }) => {
                     if method == methods::INITIALIZE {
-                        responder.respond(&id, self.initialize(&params))?;
+                        responder.respond(&id, self.initialize(&params, &id))?;
                         continue;
                     }
 
@@ -99,8 +98,7 @@ impl Server {
                         continue;
                     }
 
-                    requests.retain(|request| return !request.is_finished());
-                    requests.extend(self.spawn(registry, responder, id, method, params));
+                    self.dispatch(registry, responder, workers, id, method, params);
                 }
                 Ok(Incoming::Notification { method, params }) => {
                     if method == CANCEL
@@ -115,7 +113,7 @@ impl Server {
         return Ok(());
     }
 
-    fn initialize(&self, params: &RawValue) -> Result<Box<RawValue>, Failure> {
+    fn initialize(&self, params: &RawValue, id: &Value) -> Result<Encoded, Failure> {
         let params: methods::termtrace::InitializeParams = serde_json::from_str(params.get())
             .map_err(|error| return Failure::invalid_params(error.to_string()))?;
         let terminal = params.terminal();
@@ -123,7 +121,7 @@ impl Server {
         if self.terminal.set(terminal).is_err() {
             return Err(Failure::plain("initialize was already called".to_owned()));
         }
-        return to_raw_value(&methods::termtrace::InitializeResult::current())
+        return protocol::encode(id, &methods::termtrace::InitializeResult::current())
             .map_err(|error| return Failure::internal(error.to_string()));
     }
 
@@ -133,48 +131,51 @@ impl Server {
         });
     }
 
-    fn spawn(
+    fn dispatch(
         self: &Arc<Self>,
         registry: &Arc<Registry>,
         responder: &Responder,
+        workers: &Arc<Workers>,
         id: Value,
         method: String,
         params: Box<RawValue>,
-    ) -> Option<JoinHandle<()>> {
+    ) {
         let Some(entry) = registry.get(method.as_str()).cloned() else {
             let failure = Failure::protocol(METHOD_NOT_FOUND, format!("unknown method `{method}`"));
             if let Err(error) = responder.respond(&id, Err(failure)) {
                 report_write_failure(&error);
             }
 
-            return None;
+            return;
         };
 
         let server = Arc::clone(self);
         let responder = responder.clone();
         let cancellation = WaitCancellation::default();
+        let key = id.to_string();
         server
             .lock_cancellations()
-            .insert(id.to_string(), cancellation.clone());
+            .insert(key.clone(), cancellation.clone());
 
-        return Some(thread::spawn(move || {
+        workers.submit(Box::new(move || {
             let call = Call {
                 server: &server,
                 cancellation,
             };
 
-            let outcome =
-                panic::catch_unwind(AssertUnwindSafe(|| return (entry.invoke)(&call, &params)))
-                    .unwrap_or_else(|panic| {
-                        let reason = panic
-                            .downcast_ref::<&str>()
-                            .map(|text| return (*text).to_owned())
-                            .or_else(|| return panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| return "method panicked".to_owned());
-                        return Err(Failure::internal(format!("{method} panicked: {reason}")));
-                    });
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+                return (entry.invoke)(&call, &params, &id);
+            }))
+            .unwrap_or_else(|panic| {
+                let reason = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| return (*text).to_owned())
+                    .or_else(|| return panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| return "method panicked".to_owned());
+                return Err(Failure::internal(format!("{method} panicked: {reason}")));
+            });
 
-            server.lock_cancellations().remove(&id.to_string());
+            server.lock_cancellations().remove(&key);
 
             if let Err(error) = responder.respond(&id, outcome) {
                 report_write_failure(&error);
@@ -203,6 +204,98 @@ fn report_write_failure(error: &io::Error) {
         stderr,
         "termtrace sdk-server: cannot write response: {error}"
     );
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+// Each request gets a worker of its own: an idle one when available, otherwise a new one, so a
+// blocking call never delays another, including the cancellation it waits for.
+struct Workers {
+    state: Mutex<WorkerState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    jobs: VecDeque<Job>,
+    // Never more than the workers waiting, so a queued job always has a worker coming for it.
+    idle: usize,
+    finished: bool,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Workers {
+    fn new() -> Arc<Self> {
+        return Arc::new(Self {
+            state: Mutex::new(WorkerState::default()),
+            wake: Condvar::new(),
+        });
+    }
+
+    fn lock(&self) -> MutexGuard<'_, WorkerState> {
+        return self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| return poisoned.into_inner());
+    }
+
+    fn submit(self: &Arc<Self>, job: Job) {
+        let mut state = self.lock();
+        state.jobs.push_back(job);
+
+        if state.idle > 0 {
+            state.idle = state.idle.saturating_sub(1);
+            drop(state);
+
+            self.wake.notify_one();
+
+            return;
+        }
+
+        let workers = Arc::clone(self);
+        state.threads.retain(|thread| return !thread.is_finished());
+        state.threads.push(thread::spawn(move || workers.work()));
+    }
+
+    fn work(&self) {
+        let mut state = self.lock();
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                drop(state);
+
+                job();
+                state = self.lock();
+
+                continue;
+            }
+
+            if state.finished {
+                return;
+            }
+
+            state.idle = state.idle.saturating_add(1);
+            state = self
+                .wake
+                .wait_while(state, |state| {
+                    return state.jobs.is_empty() && !state.finished;
+                })
+                .unwrap_or_else(|poisoned| return poisoned.into_inner());
+        }
+    }
+
+    fn finish(&self) {
+        let mut state = self.lock();
+        state.finished = true;
+        let threads = mem::take(&mut state.threads);
+        drop(state);
+
+        self.wake.notify_all();
+
+        for thread in threads {
+            // A request reports its own panic.
+            let _ignored = thread.join();
+        }
+    }
 }
 
 /// Live objects addressed by opaque ids.

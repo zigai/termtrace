@@ -528,7 +528,12 @@ impl ArtifactService {
         let mut framing = None;
         let rendered = match (&request.frame, format) {
             (Some(frame), _) => {
-                let outcome = export_presentation(&plan, &staging.0, source_kind)?;
+                let outcome = if request.sidecar {
+                    export_presentation(&plan, &staging.0, source_kind)?
+                } else {
+                    export_presentation(&scratch_pane_plan(&plan), &staging.0, source_kind)?
+                };
+
                 let scratch = Scratch(output_scratch(out, "termtrace-frame-video")?);
                 let pane = Pane::probed(
                     outcome.video,
@@ -751,6 +756,14 @@ fn plan_video(
 
     let hold_start = request.hold_start.unwrap_or(preset.hold_start);
     let hold_end = request.hold_end.unwrap_or(preset.hold_end);
+    // Native plans run at the capture's rate, so starting from it usually plans only once.
+    let provisional_fps = match (source, capture_directory) {
+        (PresentationSourceRequest::Native, Some(directory)) => {
+            capture_fps(directory).unwrap_or(provisional_fps)
+        }
+        _ => provisional_fps,
+    };
+
     let provisional = facade_edit_plan(
         request,
         preset,
@@ -779,6 +792,21 @@ fn plan_video(
         source,
         capture_directory,
     )?);
+}
+
+// An unframed pane that no sidecar keeps is only re-encoded by framing: encode it quickly and
+// losslessly instead of at the delivery preset.
+fn scratch_pane_plan(plan: &PresentationPlan) -> PresentationPlan {
+    let mut scratch = plan.clone();
+    scratch.delivery.crf = 0;
+    "ultrafast".clone_into(&mut scratch.delivery.encoder_preset);
+    return scratch;
+}
+
+fn capture_fps(capture_directory: &Path) -> Option<u16> {
+    let bytes = fs_err::read(capture_directory.join(VISUAL_MANIFEST)).ok()?;
+    let manifest: VisualManifest = serde_json::from_slice(&bytes).ok()?;
+    return (manifest.fps != 0).then_some(manifest.fps);
 }
 
 fn facade_edit_plan(
@@ -961,9 +989,9 @@ fn publish(video: &Path, out: &Path) -> Result<()> {
 fn publish_no_replace(video: &Path, out: &Path) -> Result<()> {
     use nix::{
         errno::Errno,
-        fcntl::{open, openat, renameat2, OFlag, RenameFlags},
-        sys::stat::Mode,
-        unistd::{unlinkat, UnlinkatFlags},
+        fcntl::{open, openat, renameat2, AtFlags, OFlag, RenameFlags, AT_FDCWD},
+        sys::stat::{fchmod, fstat, fstatat, Mode},
+        unistd::{linkat, unlinkat, UnlinkatFlags},
     };
     use std::{fs::File, path::Component};
     let parent = out
@@ -1003,19 +1031,53 @@ fn publish_no_replace(video: &Path, out: &Path) -> Result<()> {
         .ok_or_else(|| return invalid("output has no basename"))?;
 
     let temporary = format!(".video-{}.tmp", uuid::Uuid::now_v7());
-    let fd = openat(
-        &directory,
-        temporary.as_str(),
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )
-    .map_err(nix_error)?;
 
     let primary = (|| {
-        let mut destination = File::from(fd);
         let (mut source, _) = open_regular_file_nofollow(video)?;
-        io::copy(&mut source, &mut destination).map_err(filesystem)?;
-        destination.sync_all().map_err(filesystem)?;
+
+        // A same-filesystem render is hard-linked, not copied; the link is checked to name the
+        // regular file opened above, since `linkat` does not refuse a swapped-in symlink.
+        match linkat(
+            AT_FDCWD,
+            video,
+            &directory,
+            temporary.as_str(),
+            AtFlags::empty(),
+        ) {
+            Ok(()) => {
+                let opened = fstat(&source).map_err(nix_error)?;
+                let linked = fstatat(&directory, temporary.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .map_err(nix_error)?;
+
+                if (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino) {
+                    return Err(invalid(format!(
+                        "rendered video {} changed while it was published",
+                        video.display()
+                    )));
+                }
+
+                fchmod(&source, Mode::from_bits_truncate(0o600)).map_err(nix_error)?;
+                source.sync_all().map_err(filesystem)?;
+            }
+            // Filesystems without hard links between these paths keep the copying publish.
+            Err(Errno::EXDEV | Errno::EPERM | Errno::EOPNOTSUPP | Errno::EMLINK) => {
+                let fd = openat(
+                    &directory,
+                    temporary.as_str(),
+                    OFlag::O_WRONLY
+                        | OFlag::O_CREAT
+                        | OFlag::O_EXCL
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(nix_error)?;
+                let mut destination = File::from(fd);
+                io::copy(&mut source, &mut destination).map_err(filesystem)?;
+                destination.sync_all().map_err(filesystem)?;
+            }
+            Err(error) => return Err(nix_error(error)),
+        }
 
         renameat2(
             &directory,

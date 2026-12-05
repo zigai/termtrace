@@ -1,7 +1,11 @@
 use nix::sys::signal::Signal;
-use rmcp::{model::ProgressNotificationParam, service::RequestContext, RoleServer};
+use rmcp::{
+    model::{ProgressNotificationParam, ProgressToken},
+    service::RequestContext,
+    RoleServer,
+};
 use std::{
-    env, io,
+    env, future, io,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
@@ -9,7 +13,7 @@ use std::{
 use termtrace_process::ProcessGroup;
 use tokio::{
     process::Command,
-    time::{self, Instant},
+    time::{self, Instant, Interval},
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -57,9 +61,14 @@ pub(super) async fn execute(
 
     tokio::pin!(output);
 
-    let progress_token = context.meta.get_progress_token();
     let started = Instant::now();
-    let mut ticks = time::interval_at(started + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
+    let mut progress = context.meta.get_progress_token().map(|token| {
+        return (
+            token,
+            time::interval_at(started + PROGRESS_INTERVAL, PROGRESS_INTERVAL),
+        );
+    });
+
     loop {
         tokio::select! {
             output = &mut output => {
@@ -79,19 +88,24 @@ pub(super) async fn execute(
 
                 return Err(Failure::Cancelled);
             }
-            _ = ticks.tick() => {
-                if let Some(token) = &progress_token {
-                    let elapsed = started.elapsed();
-                    let notification =
-                        ProgressNotificationParam::new(token.clone(), elapsed.as_secs_f64())
-                            .with_message(format!("running for {}s", elapsed.as_secs()));
+            token = next_progress(&mut progress), if progress.is_some() => {
+                let elapsed = started.elapsed();
+                let notification = ProgressNotificationParam::new(token, elapsed.as_secs_f64())
+                    .with_message(format!("running for {}s", elapsed.as_secs()));
 
-                    // A client that stopped listening still receives the result.
-                    let _sent = context.peer.notify_progress(notification).await;
-                }
+                // A client that stopped listening still receives the result.
+                let _sent = context.peer.notify_progress(notification).await;
             }
         }
     }
+}
+
+async fn next_progress(progress: &mut Option<(ProgressToken, Interval)>) -> ProgressToken {
+    let Some((token, ticks)) = progress else {
+        return future::pending().await;
+    };
+    ticks.tick().await;
+    return token.clone();
 }
 
 // A replaced executable keeps running from its unlinked inode, which the kernel marks.

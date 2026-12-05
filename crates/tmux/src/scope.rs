@@ -1,7 +1,7 @@
 //! Which pane processes an integration records.
 
 use crate::{
-    client::{valid_identifier, PaneRow, TmuxClient},
+    client::{valid_identifier, CommandBatch, OptionValues, PaneRow, TmuxClient},
     error::{Error, Result},
     options,
 };
@@ -336,12 +336,23 @@ impl TmuxScopePolicy {
     /// # Errors
     /// Returns an empty or malformed option.
     pub fn from_options(client: &TmuxClient) -> Result<Self> {
-        let bytes = client.option(options::SCOPE)?;
+        return Self::from_option_bytes(&client.option(options::SCOPE)?);
+    }
+
+    /// Read the policy from values that include [`options::SCOPE`].
+    ///
+    /// # Errors
+    /// Returns an unread, empty, or malformed option.
+    pub fn from_values(values: &OptionValues) -> Result<Self> {
+        return Self::from_option_bytes(values.option(options::SCOPE)?);
+    }
+
+    fn from_option_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
             return Err(Error::invalid("configured tmux recording scope is empty"));
         }
 
-        let policy = serde_json::from_slice::<Self>(&bytes).map_err(|error| {
+        let policy = serde_json::from_slice::<Self>(bytes).map_err(|error| {
             return Error::invalid(format!(
                 "configured tmux recording scope is invalid: {error}"
             ));
@@ -404,10 +415,11 @@ pub fn mark_decision(client: &TmuxClient, pane: &str, pid: u32, selected: bool) 
         (options::EXCLUDED_PID, options::SELECTED_PID)
     };
 
-    client.set_pane_option(pane, set, OsStr::new(&pid.to_string()))?;
-    client.unset_pane_option(pane, unset)?;
+    let mut batch = CommandBatch::new();
+    batch.set_pane_option(pane, set, OsStr::new(&pid.to_string()));
+    batch.unset_pane_option(pane, unset);
 
-    return Ok(());
+    return client.run_batch(&batch);
 }
 
 #[cfg(test)]

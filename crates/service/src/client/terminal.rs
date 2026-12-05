@@ -2,6 +2,7 @@ use super::{await_ready, client_error, LaunchSpec, Readiness, Session, SessionTa
 use crate::{Error, Result};
 use std::{
     collections::HashMap,
+    env,
     fs::{self, OpenOptions},
     io::Write as _,
     os::unix::fs::OpenOptionsExt as _,
@@ -269,6 +270,11 @@ pub(super) fn check_binary_version(binary: &Path, expected: &str) -> Result<()> 
     let Some(identity) = binary_identity(binary) else {
         return Ok(());
     };
+    // The running executable links this library, so it reports this library's version.
+    if expected == env!("CARGO_PKG_VERSION") && running_executable() == Some(&identity) {
+        return Ok(());
+    }
+
     let reported = {
         let mut versions = REPORTED_VERSIONS
             .get_or_init(Mutex::default)
@@ -308,6 +314,23 @@ fn binary_identity(binary: &Path) -> Option<BinaryIdentity> {
         len: metadata.len(),
         modified: metadata.modified().ok()?,
     });
+}
+
+// The running image, never a file rebuilt at its path since this process started.
+fn running_executable() -> Option<&'static BinaryIdentity> {
+    static RUNNING: OnceLock<Option<BinaryIdentity>> = OnceLock::new();
+    return RUNNING
+        .get_or_init(|| {
+            let path = env::current_exe().and_then(fs::canonicalize).ok()?;
+            let metadata = fs::metadata("/proc/self/exe").ok()?;
+
+            return Some(BinaryIdentity {
+                path,
+                len: metadata.len(),
+                modified: metadata.modified().ok()?,
+            });
+        })
+        .as_ref();
 }
 
 fn reported_version(binary: &Path) -> Option<String> {

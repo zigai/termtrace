@@ -18,7 +18,7 @@ use nix::{
 };
 use std::{
     ffi::OsString,
-    fs::OpenOptions,
+    fs::{File, Metadata, OpenOptions},
     io::Read as _,
     os::unix::{
         ffi::OsStrExt as _,
@@ -348,35 +348,110 @@ pub struct OriginalRecording {
 /// # Errors
 /// Returns an error when the sidecar is missing or invalid.
 pub fn original_capture_status(session: &Path) -> Result<OriginalCaptureStatus> {
-    let path = original_capture_status_path(session);
-    let filesystem = |source| {
-        return Error::Filesystem {
-            path: path.clone(),
-            source,
+    return OriginalStatusReader::new().read(session);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StatusStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl StatusStamp {
+    fn of(metadata: &Metadata) -> Self {
+        return Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
         };
-    };
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
-        .open(&path)
-        .map_err(filesystem)?;
-    let metadata = file.metadata().map_err(filesystem)?;
-    if !metadata.is_file() || metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
-        return Err(client_error(format!(
-            "{}: original-capture status must be an owner-only file of the current user",
-            path.display()
-        )));
+    }
+}
+
+// Polls reuse the last validated status while its file is unchanged, skipping the reread
+// and reparse of the sidecar and manifest; `abandoned` is still derived on every read.
+pub(crate) struct OriginalStatusReader {
+    last: Option<(StatusStamp, OriginalCaptureStatus)>,
+}
+
+impl OriginalStatusReader {
+    pub(crate) const fn new() -> Self {
+        return Self { last: None };
     }
 
+    pub(crate) fn read(&mut self, session: &Path) -> Result<OriginalCaptureStatus> {
+        let path = original_capture_status_path(session);
+        let filesystem = |source| {
+            return Error::Filesystem {
+                path: path.clone(),
+                source,
+            };
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(&path)
+            .map_err(filesystem)?;
+        let metadata = file.metadata().map_err(filesystem)?;
+        if !metadata.is_file()
+            || metadata.uid() != geteuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(client_error(format!(
+                "{}: original-capture status must be an owner-only file of the current user",
+                path.display()
+            )));
+        }
+
+        let stamp = StatusStamp::of(&metadata);
+        let mut status = match &self.last {
+            Some((last, status)) if *last == stamp => status.clone(),
+            _ => {
+                let status = parse_status(session, &path, &mut file)?;
+                self.last = Some((stamp, status.clone()));
+                status
+            }
+        };
+
+        if !status.state.is_terminal() && !supervisor_running(&status) {
+            status.state = OriginalCaptureState::Abandoned;
+        }
+
+        return Ok(status);
+    }
+
+    fn read_bound(&mut self, session: &Session) -> Result<OriginalCaptureStatus> {
+        let status = self.read(session.path())?;
+        if status.session_id != Some(session.session_id()) {
+            return Err(client_error(format!(
+                "{}: original-capture status is not bound to session {}",
+                session.path().display(),
+                session.session_id()
+            )));
+        }
+        return Ok(status);
+    }
+}
+
+fn parse_status(session: &Path, path: &Path, file: &mut File) -> Result<OriginalCaptureStatus> {
     let mut bytes = Vec::new();
     #[expect(
         clippy::verbose_file_reads,
         reason = "the status is read through the descriptor whose owner and mode were checked"
     )]
-    file.read_to_end(&mut bytes).map_err(filesystem)?;
-    let mut status: OriginalCaptureStatus = serde_json::from_slice(&bytes).map_err(|source| {
+    file.read_to_end(&mut bytes).map_err(|source| {
+        return Error::Filesystem {
+            path: path.to_path_buf(),
+            source,
+        };
+    })?;
+    let status: OriginalCaptureStatus = serde_json::from_slice(&bytes).map_err(|source| {
         return Error::InvalidJson {
-            path: path.clone(),
+            path: path.to_path_buf(),
             json_path: "$".to_owned(),
             source,
         };
@@ -396,25 +471,13 @@ pub fn original_capture_status(session: &Path) -> Result<OriginalCaptureStatus> 
         }
     }
 
-    if !status.state.is_terminal() && !supervisor_running(&status) {
-        status.state = OriginalCaptureState::Abandoned;
-    }
-
     return Ok(status);
 }
 
 // Every read for a selected session: a status that does not name it, including one copied from
 // another session, authorizes nothing for it.
 fn bound_status(session: &Session) -> Result<OriginalCaptureStatus> {
-    let status = original_capture_status(session.path())?;
-    if status.session_id != Some(session.session_id()) {
-        return Err(client_error(format!(
-            "{}: original-capture status is not bound to session {}",
-            session.path().display(),
-            session.session_id()
-        )));
-    }
-    return Ok(status);
+    return OriginalStatusReader::new().read_bound(session);
 }
 
 fn attached_original(session: Session) -> Result<OriginalSession> {
@@ -791,6 +854,7 @@ impl super::Terminal {
     ) -> Result<OriginalSession> {
         let session = &paths.session;
         let deadline = Instant::now() + timeout;
+        let mut statuses = OriginalStatusReader::new();
         let log_reason = || {
             return format!(
                 "diagnostics: {}, {}",
@@ -810,7 +874,8 @@ impl super::Terminal {
                 ));
             }
 
-            let state = original_capture_status(session)
+            let state = statuses
+                .read(session)
                 .ok()
                 .map(|status| return status.state);
 
@@ -953,6 +1018,7 @@ impl Drop for Supervision {
         self.stop.store(true, Ordering::Release);
 
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _joined = thread.join();
         }
     }
@@ -966,7 +1032,7 @@ fn supervise(mut view: Session, stop: &AtomicBool) {
 
         match view.reap_exited_recorder() {
             Ok(true) => break,
-            Ok(false) => thread::sleep(SUPERVISION_INTERVAL),
+            Ok(false) => thread::park_timeout(SUPERVISION_INTERVAL),
             Err(error) => {
                 tracing::warn!(%error, "cannot observe the original-capture supervisor");
 
@@ -990,7 +1056,7 @@ fn supervise(mut view: Session, stop: &AtomicBool) {
             return;
         }
 
-        thread::sleep(SUPERVISION_INTERVAL);
+        thread::park_timeout(SUPERVISION_INTERVAL);
     }
 }
 
@@ -1048,31 +1114,34 @@ impl OriginalSession {
 
         return match completed {
             // An attached caller does not reap the supervisor, so it waits for its final state.
-            Ok(completion) => loop {
-                let status = bound_status(&self.session).ok();
-                let settled = status.as_ref().is_none_or(|status| {
-                    return status.state.is_terminal()
-                        || status.state == OriginalCaptureState::Abandoned;
-                });
-
-                if settled {
-                    break finished_capture(&self.session, completion);
-                }
-
-                if Instant::now() >= deadline {
-                    break Err(Error::OriginalFinalizationTimeout {
-                        facts: Box::new(capture_facts(
-                            path,
-                            status.as_ref(),
-                            None,
-                            "canonical completion is published, but the capture is still finalizing".to_owned(),
-                            None,
-                        )),
+            Ok(completion) => {
+                let mut statuses = OriginalStatusReader::new();
+                loop {
+                    let status = statuses.read_bound(&self.session).ok();
+                    let settled = status.as_ref().is_none_or(|status| {
+                        return status.state.is_terminal()
+                            || status.state == OriginalCaptureState::Abandoned;
                     });
-                }
 
-                thread::sleep(POLL_INTERVAL);
-            },
+                    if settled {
+                        break finished_capture(&self.session, completion);
+                    }
+
+                    if Instant::now() >= deadline {
+                        break Err(Error::OriginalFinalizationTimeout {
+                            facts: Box::new(capture_facts(
+                                path,
+                                status.as_ref(),
+                                None,
+                                "canonical completion is published, but the capture is still finalizing".to_owned(),
+                                None,
+                            )),
+                        });
+                    }
+
+                    thread::sleep(POLL_INTERVAL);
+                }
+            }
             Err(error) => {
                 let status = bound_status(&self.session).ok();
                 let completion = read_completed(path).ok().flatten();
