@@ -4,12 +4,12 @@ use crate::error::{render_error, Error, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use resvg::usvg::fontdb::{Database, Source};
-use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::io::Cursor;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::slice;
+use std::sync::{Arc, LazyLock, OnceLock};
 use termtrace_model::artifact::save::{SemanticFontResource, SemanticFontRole};
+use ttf_parser::cmap::{Format, Subtable};
 use ttf_parser::{name_id, Face};
 use zstd::stream::decode_all;
 
@@ -75,10 +75,62 @@ impl AsRef<[u8]> for FontBytes {
     }
 }
 
+const BMP_WORDS: usize = 0x1_0000 / 64;
+
+struct Coverage {
+    bmp: Box<[u64; BMP_WORDS]>,
+    supplementary: Vec<u32>,
+}
+
+impl Coverage {
+    fn new() -> Self {
+        return Self {
+            bmp: Box::new([0; BMP_WORDS]),
+            supplementary: Vec::new(),
+        };
+    }
+
+    fn insert(&mut self, codepoint: u32) {
+        match bmp_slot(codepoint) {
+            Some((word, bit)) => {
+                if let Some(word) = self.bmp.get_mut(word) {
+                    *word |= bit;
+                }
+            }
+            None => self.supplementary.push(codepoint),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.supplementary.sort_unstable();
+        self.supplementary.dedup();
+        self.supplementary.shrink_to_fit();
+    }
+
+    fn contains(&self, codepoint: u32) -> bool {
+        return match bmp_slot(codepoint) {
+            Some((word, bit)) => self
+                .bmp
+                .get(word)
+                .is_some_and(|word| return word & bit != 0),
+            None => self.supplementary.binary_search(&codepoint).is_ok(),
+        };
+    }
+}
+
+fn bmp_slot(codepoint: u32) -> Option<(usize, u64)> {
+    if codepoint > 0xffff {
+        return None;
+    }
+
+    let word = usize::try_from(codepoint >> 6).ok()?;
+    return Some((word, 1 << (codepoint & 63)));
+}
+
 struct SemanticFontFace {
     resource: SemanticFontResource,
     bytes: Arc<FontBytes>,
-    coverage: HashSet<u32>,
+    coverage: Coverage,
 }
 
 impl SemanticFontFace {
@@ -90,8 +142,8 @@ impl SemanticFontFace {
             return false;
         };
 
-        return self.coverage.contains(&u32::from(first))
-            && meaningful.all(|character| return self.coverage.contains(&u32::from(character)));
+        return self.coverage.contains(u32::from(first))
+            && meaningful.all(|character| return self.coverage.contains(u32::from(character)));
     }
 }
 
@@ -106,8 +158,8 @@ pub(crate) fn is_variation_selector(character: char) -> bool {
 pub struct SemanticFontSet {
     faces: [SemanticFontFace; 5],
     font_set_blake3: String,
-    font_faces_css: Arc<str>,
-    database: Arc<Database>,
+    font_faces_css: OnceLock<Arc<str>>,
+    database: OnceLock<Arc<Database>>,
 }
 
 impl SemanticFontSet {
@@ -122,10 +174,12 @@ impl SemanticFontSet {
         return &self.font_set_blake3;
     }
 
-    /// Precomputed `@font-face` CSS style block for embedding all bundled fonts in SVG.
+    /// Cached `@font-face` CSS style block for embedding all bundled fonts in SVG.
     #[must_use]
     pub fn font_faces_css(&self) -> &str {
-        return &self.font_faces_css;
+        return self
+            .font_faces_css
+            .get_or_init(|| return build_font_faces_css(&self.faces));
     }
 
     /// Decompressed JetBrains Mono Regular bytes.
@@ -136,7 +190,9 @@ impl SemanticFontSet {
     }
 
     pub(crate) fn database(&self) -> &Arc<Database> {
-        return &self.database;
+        return self
+            .database
+            .get_or_init(|| return build_font_database(&self.faces));
     }
 
     /// Decompressed bytes for the requested semantic font role.
@@ -164,8 +220,7 @@ impl SemanticFontSet {
 
 /// Return the process-wide bundled semantic font set.
 ///
-/// Initialization decompresses, validates, hashes, and registers every face
-/// once. The immutable success or failure is cached for the process lifetime.
+/// The immutable success or failure is cached for the process lifetime.
 ///
 /// # Errors
 ///
@@ -251,8 +306,6 @@ fn load_font_set() -> Result<SemanticFontSet> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(FONT_SET_HASH_DOMAIN);
 
-    let mut database = Database::new();
-
     for face in &faces {
         let role = face.resource.role.as_str().as_bytes();
         let role_length = u16::try_from(role.len())
@@ -265,23 +318,28 @@ fn load_font_set() -> Result<SemanticFontSet> {
         hasher.update(role);
         hasher.update(&font_length.to_le_bytes());
         hasher.update(face.bytes.bytes());
+    }
 
+    return Ok(SemanticFontSet {
+        faces,
+        font_set_blake3: hasher.finalize().to_hex().to_string(),
+        font_faces_css: OnceLock::new(),
+        database: OnceLock::new(),
+    });
+}
+
+fn build_font_database(faces: &[SemanticFontFace; 5]) -> Arc<Database> {
+    let mut database = Database::new();
+    for face in faces {
         let font_data = Arc::<FontBytes>::clone(&face.bytes);
         let font_data: Arc<dyn AsRef<[u8]> + Send + Sync> = font_data;
         database.load_font_source(Source::Binary(font_data));
     }
 
-    let font_faces_css = precompute_font_faces_css(&faces)?;
-
-    return Ok(SemanticFontSet {
-        faces,
-        font_set_blake3: hasher.finalize().to_hex().to_string(),
-        font_faces_css,
-        database: Arc::new(database),
-    });
+    return Arc::new(database);
 }
 
-fn precompute_font_faces_css(faces: &[SemanticFontFace; 5]) -> Result<Arc<str>> {
+fn build_font_faces_css(faces: &[SemanticFontFace; 5]) -> Arc<str> {
     let mut total_capacity: usize = 32;
 
     for face in faces {
@@ -301,23 +359,23 @@ fn precompute_font_faces_css(faces: &[SemanticFontFace; 5]) -> Result<Arc<str>> 
     for face in faces {
         let role = face.resource.role;
         let (family, weight, style) = embedded_font_attributes(role);
-        write!(
-            css,
-            "@font-face{{font-family:'{family}';src:url(data:font/ttf;base64,"
-        )?;
+
+        css.push_str("@font-face{font-family:'");
+        css.push_str(family);
+        css.push_str("';src:url(data:font/ttf;base64,");
         STANDARD.encode_string(face.bytes.bytes(), &mut css);
-        write!(
-            css,
-            ") format('truetype');font-weight:{weight};font-style:{style}}}"
-        )?;
+        css.push_str(") format('truetype');font-weight:");
+        css.push_str(weight);
+        css.push_str(";font-style:");
+        css.push_str(style);
+        css.push('}');
     }
 
     css.push_str(
         "text{font-variant-ligatures:none;font-feature-settings:'liga' 0,'calt' 0,'dlig' 0}",
     );
     css.push_str("</style>\n");
-
-    return Ok(Arc::from(css));
+    return Arc::from(css);
 }
 
 fn embedded_font_attributes(role: SemanticFontRole) -> (&'static str, &'static str, &'static str) {
@@ -367,23 +425,7 @@ fn load_font(
 
     validate_layout_metrics(spec.role, &face)?;
 
-    let mut coverage = HashSet::new();
-
-    if let Some(cmap) = face.tables().cmap {
-        for subtable in cmap.subtables {
-            if !subtable.is_unicode() {
-                continue;
-            }
-
-            subtable.codepoints(|codepoint| {
-                if let Some(character) = char::from_u32(codepoint)
-                    && face.glyph_index(character).is_some()
-                {
-                    coverage.insert(codepoint);
-                }
-            });
-        }
-    }
+    let coverage = load_coverage(&face);
 
     let decompressed_size = u64::try_from(bytes.bytes().len())
         .map_err(|error| return render_error(format!("measure semantic font: {error}")))?;
@@ -401,6 +443,40 @@ fn load_font(
         bytes,
         coverage,
     });
+}
+
+fn load_coverage(face: &Face<'_>) -> Coverage {
+    let mut coverage = Coverage::new();
+    let Some(cmap) = face.tables().cmap else {
+        return coverage;
+    };
+    let unicode: Vec<Subtable<'_>> = cmap
+        .subtables
+        .into_iter()
+        .filter(Subtable::is_unicode)
+        .collect();
+
+    // A format 12 table repeats every BMP mapping of its format 4 sibling, so it alone lists the
+    // complete coverage when present.
+    let subtables = unicode
+        .iter()
+        .find(|subtable| return matches!(subtable.format, Format::SegmentedCoverage(_)))
+        .map_or(unicode.as_slice(), slice::from_ref);
+
+    for subtable in subtables {
+        subtable.codepoints(|codepoint| {
+            let mapped = subtable.glyph_index(codepoint).is_some()
+                || char::from_u32(codepoint)
+                    .is_some_and(|character| return face.glyph_index(character).is_some());
+
+            if mapped {
+                coverage.insert(codepoint);
+            }
+        });
+    }
+
+    coverage.finish();
+    return coverage;
 }
 
 fn decompress_font_bundle() -> Result<DecompressedFontBundle> {

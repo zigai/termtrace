@@ -1,14 +1,14 @@
 //! Deterministic PNG and opaque RGBA rasterization.
 
 use crate::error::{render_error, Result};
-use crate::font::{is_variation_selector, semantic_font_set};
+use crate::font::{is_variation_selector, semantic_font_set, SemanticFontSet};
 use crate::semantic_svg::{
     font_geometry, is_terminal_graphic, render_svg_scene, resolve_color, select_font_role,
     SEMANTIC_CELL_HEIGHT, SEMANTIC_CELL_WIDTH,
 };
 use resvg::tiny_skia::{
-    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
-    Transform,
+    BlendMode, Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect,
+    Stroke, Transform,
 };
 use resvg::usvg::{Options, Tree};
 use std::{
@@ -16,17 +16,32 @@ use std::{
     collections::HashMap,
     io::Write,
     mem,
+    rc::Rc,
     sync::{Arc, LazyLock},
 };
 use termtrace_model::artifact::save::{SemanticFontRole, SemanticRasterProfile};
 use termtrace_model::terminal::state::supported_geometry_cell_count;
 use termtrace_model::terminal::state::{
-    CursorStyle, Rgb, SemanticState, WideKind, MAX_TERMINAL_COLUMNS, MAX_TERMINAL_ROWS,
+    CellState, CursorStyle, Rgb, RowState, SemanticState, WideKind, MAX_TERMINAL_COLUMNS,
+    MAX_TERMINAL_ROWS,
 };
+
+const GLYPH_MASK_CACHE_LIMIT: usize = 8192;
+
+type GlyphKey = (u8, u16, u16, bool);
 
 thread_local! {
     static INTERMEDIATE_SURFACE: RefCell<Option<Pixmap>> = const { RefCell::new(None) };
-    static GLYPH_CACHE: RefCell<HashMap<(u8, u16, u16), Option<Path>>> = RefCell::new(HashMap::new());
+    static GLYPH_MASKS: RefCell<HashMap<GlyphKey, Option<Rc<GlyphMask>>>> =
+        RefCell::new(HashMap::new());
+}
+
+struct GlyphMask {
+    x_off: i32,
+    y_off: i32,
+    width: u32,
+    height: u32,
+    alpha: Vec<u8>,
 }
 
 struct GlyphPathBuilder {
@@ -105,34 +120,91 @@ impl ParsedFaces {
     }
 }
 
-fn get_glyph_path(
+fn whole_i32(value: f32) -> Option<i32> {
+    if !value.is_finite() || value.abs() > 2_000_000.0 {
+        return None;
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "checked above to be finite and within 2 million, and `round` makes it whole"
+    )]
+    let whole = value.round() as i32;
+    return Some(whole);
+}
+
+fn build_glyph_mask(
+    face: &ttf_parser::Face<'_>,
+    glyph_id: ttf_parser::GlyphId,
+    font_size: u16,
+    anti_alias: bool,
+) -> Option<GlyphMask> {
+    let scale = f32::from(font_size) / f32::from(face.units_per_em());
+    let mut builder = GlyphPathBuilder {
+        builder: PathBuilder::new(),
+        scale,
+    };
+    face.outline_glyph(glyph_id, &mut builder)?;
+    let path = builder.builder.finish()?;
+    let bounds = path.bounds();
+    let left = bounds.left().floor();
+    let top = bounds.top().floor();
+    let x_off = whole_i32(left)?;
+    let y_off = whole_i32(top)?;
+    let width = u32::try_from(whole_i32(bounds.right().ceil() - left)?).ok()?;
+    let height = u32::try_from(whole_i32(bounds.bottom().ceil() - top)?).ok()?;
+    let mut surface = Pixmap::new(width, height)?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(0, 0, 0, u8::MAX);
+    paint.anti_alias = anti_alias;
+    surface.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::from_translate(-left, -top),
+        None,
+    );
+    let alpha = surface
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[_, _, _, alpha]| return *alpha)
+        .collect();
+
+    return Some(GlyphMask {
+        x_off,
+        y_off,
+        width,
+        height,
+        alpha,
+    });
+}
+
+fn glyph_mask(
     faces: &ParsedFaces,
     role: SemanticFontRole,
-    ch: char,
+    character: char,
     font_size: u16,
-) -> Option<Path> {
+    anti_alias: bool,
+) -> Option<Rc<GlyphMask>> {
     let face = faces.face(role)?;
-    let glyph_id = face.glyph_index(ch)?;
-    let key = (role as u8, glyph_id.0, font_size);
+    let glyph_id = face.glyph_index(character)?;
+    let key = (role as u8, glyph_id.0, font_size, anti_alias);
 
-    return GLYPH_CACHE.with(|cache| {
+    return GLYPH_MASKS.with(|cache| {
         let mut map = cache.borrow_mut();
-        if let Some(path) = map.get(&key) {
-            return path.clone();
+        if let Some(mask) = map.get(&key) {
+            return mask.as_ref().map(Rc::clone);
         }
 
-        let scale = (f32::from(font_size)) / (f32::from(face.units_per_em()));
-        let mut builder = GlyphPathBuilder {
-            builder: PathBuilder::new(),
-            scale,
-        };
-        let path = if face.outline_glyph(glyph_id, &mut builder).is_some() {
-            builder.builder.finish()
-        } else {
-            None
-        };
-        map.insert(key, path.clone());
-        return path;
+        if map.len() >= GLYPH_MASK_CACHE_LIMIT {
+            map.clear();
+        }
+
+        let mask = build_glyph_mask(face, glyph_id, font_size, anti_alias).map(Rc::new);
+        map.insert(key, mask.as_ref().map(Rc::clone));
+        return mask;
     });
 }
 
@@ -155,74 +227,235 @@ fn scaled_pixels(base: u16, scale: f32) -> Result<u16> {
     return Ok(pixels);
 }
 
-fn render_grid_direct(
-    state: &SemanticState,
-    canvas_cols: u16,
-    canvas_rows: u16,
+fn pixel_span(origin: i32, extent: u32, limit: u32) -> Option<(usize, usize, usize)> {
+    let end = origin.saturating_add(i32::try_from(extent).ok()?);
+    let start = origin.max(0);
+    let end = end.min(i32::try_from(limit).ok()?);
+
+    if end <= start {
+        return None;
+    }
+    return Some((
+        usize::try_from(start.saturating_sub(origin)).ok()?,
+        usize::try_from(start).ok()?,
+        usize::try_from(end.saturating_sub(start)).ok()?,
+    ));
+}
+
+fn narrow(value: u32) -> u8 {
+    return u8::try_from(value.min(u32::from(u8::MAX))).unwrap_or(u8::MAX);
+}
+
+fn div255(value: u32) -> u32 {
+    return value.saturating_add(127) / 255;
+}
+
+fn blend_pixel(pixel: &mut [u8], color: Rgb, alpha: u32) {
+    let [red, green, blue, coverage] = pixel else {
+        return;
+    };
+
+    let inverse = u32::from(u8::MAX) - alpha;
+    *red = narrow(div255(u32::from(color.r) * alpha) + div255(u32::from(*red) * inverse));
+    *green = narrow(div255(u32::from(color.g) * alpha) + div255(u32::from(*green) * inverse));
+    *blue = narrow(div255(u32::from(color.b) * alpha) + div255(u32::from(*blue) * inverse));
+    *coverage = narrow(alpha + div255(u32::from(*coverage) * inverse));
+}
+
+fn blend_mask(pixmap: &mut Pixmap, mask: &GlyphMask, left: i32, top: i32, color: Rgb, opacity: u8) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let Some((skip_x, destination_x, length_x)) = pixel_span(left, mask.width, width) else {
+        return;
+    };
+
+    let Some((skip_y, destination_y, length_y)) = pixel_span(top, mask.height, height) else {
+        return;
+    };
+
+    let (Ok(stride), Ok(mask_stride)) = (usize::try_from(width), usize::try_from(mask.width))
+    else {
+        return;
+    };
+    let stride = stride * 4;
+    let data = pixmap.data_mut();
+
+    for row in 0..length_y {
+        let destination_start = (destination_y + row) * stride + destination_x * 4;
+        let source_start = (skip_y + row) * mask_stride + skip_x;
+        let (Some(destination), Some(source)) = (
+            data.get_mut(destination_start..destination_start + length_x * 4),
+            mask.alpha.get(source_start..source_start + length_x),
+        ) else {
+            continue;
+        };
+
+        for (pixel, coverage) in destination.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+            let alpha = div255(u32::from(*coverage) * u32::from(opacity));
+            match alpha {
+                0 => {}
+                255 => pixel.copy_from_slice(&[color.r, color.g, color.b, u8::MAX]),
+                _ => blend_pixel(pixel, color, alpha),
+            }
+        }
+    }
+}
+
+fn fill_opaque_rect(pixmap: &mut Pixmap, left: i32, top: i32, right: i32, bottom: i32, color: Rgb) {
+    let (Ok(width), Ok(height)) = (
+        u32::try_from(right.saturating_sub(left)),
+        u32::try_from(bottom.saturating_sub(top)),
+    ) else {
+        return;
+    };
+
+    let canvas_width = pixmap.width();
+    let Some((_, destination_x, length_x)) = pixel_span(left, width, canvas_width) else {
+        return;
+    };
+
+    let Some((_, destination_y, length_y)) = pixel_span(top, height, pixmap.height()) else {
+        return;
+    };
+
+    let Ok(stride) = usize::try_from(canvas_width) else {
+        return;
+    };
+    let stride = stride * 4;
+    let data = pixmap.data_mut();
+
+    for row in 0..length_y {
+        let start = (destination_y + row) * stride + destination_x * 4;
+        let Some(destination) = data.get_mut(start..start + length_x * 4) else {
+            continue;
+        };
+
+        for pixel in destination.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[color.r, color.g, color.b, u8::MAX]);
+        }
+    }
+}
+
+struct GridRenderer<'state> {
+    state: &'state SemanticState,
+    faces: &'static ParsedFaces,
+    font_set: &'static SemanticFontSet,
     scale: f32,
-    opaque_background: Option<Rgb>,
-) -> Result<Pixmap> {
-    static FACES: LazyLock<ParsedFaces> = LazyLock::new(ParsedFaces::new);
-    let faces = &*FACES;
-    let font_set = semantic_font_set()?;
-    let cell_w = u32::from(scaled_pixels(SEMANTIC_CELL_WIDTH, scale)?);
-    let cell_h = u32::from(scaled_pixels(SEMANTIC_CELL_HEIGHT, scale)?);
-    let width = u32::from(canvas_cols).saturating_mul(cell_w);
-    let height = u32::from(canvas_rows).saturating_mul(cell_h);
-    let mut pixmap = Pixmap::new(width, height)
-        .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
+    cell_height: i32,
+}
 
-    let bg = opaque_background.unwrap_or(state.colors.background);
-    pixmap.fill(Color::from_rgba8(bg.r, bg.g, bg.b, u8::MAX));
+impl<'state> GridRenderer<'state> {
+    fn new(state: &'state SemanticState, scale: f32) -> Result<Self> {
+        static FACES: LazyLock<ParsedFaces> = LazyLock::new(ParsedFaces::new);
 
-    for row in &state.grid {
-        let row_y = (f32::from(row.row) * f32::from(SEMANTIC_CELL_HEIGHT) * scale).round();
+        return Ok(Self {
+            state,
+            faces: &FACES,
+            font_set: semantic_font_set()?,
+            scale,
+            cell_height: i32::from(scaled_pixels(SEMANTIC_CELL_HEIGHT, scale)?),
+        });
+    }
 
-        // 1. Cell Backgrounds
+    fn colors(&self, cell: &CellState) -> (Rgb, Rgb) {
+        let mut foreground = cell.resolved_foreground.unwrap_or_else(|| {
+            return resolve_color(
+                cell.style.foreground,
+                self.state.colors.foreground,
+                &self.state.colors.palette,
+            );
+        });
+
+        let mut background = cell.resolved_background.unwrap_or_else(|| {
+            return resolve_color(
+                cell.style.background,
+                self.state.colors.background,
+                &self.state.colors.palette,
+            );
+        });
+
+        if cell.style.inverse {
+            mem::swap(&mut foreground, &mut background);
+        }
+
+        return (foreground, background);
+    }
+
+    fn row_y(&self, row: u16) -> f32 {
+        return (f32::from(row) * f32::from(SEMANTIC_CELL_HEIGHT) * self.scale).round();
+    }
+
+    fn cell_x(&self, column: u16) -> f32 {
+        return (f32::from(column) * f32::from(SEMANTIC_CELL_WIDTH) * self.scale).round();
+    }
+
+    fn span(&self, wide_kind: WideKind) -> Option<f32> {
+        return match wide_kind {
+            WideKind::Narrow => Some(f32::from(SEMANTIC_CELL_WIDTH) * self.scale),
+            WideKind::Wide => Some(f32::from(SEMANTIC_CELL_WIDTH) * 2.0 * self.scale),
+            WideKind::SpacerTail | WideKind::SpacerHead => None,
+        };
+    }
+
+    fn render_row(&self, pixmap: &mut Pixmap, row: &RowState) -> Result<()> {
+        self.fill_backgrounds(pixmap, row);
+        self.draw_text(pixmap, row)?;
+        self.draw_decorations(pixmap, row);
+        return Ok(());
+    }
+
+    fn fill_backgrounds(&self, pixmap: &mut Pixmap, row: &RowState) {
+        let Some(top) = whole_i32(self.row_y(row.row)) else {
+            return;
+        };
+        let bottom = top.saturating_add(self.cell_height);
+        let mut run: Option<(i32, i32, Rgb)> = None;
+
         for cell in row.cells.iter() {
-            let span = match cell.wide_kind {
-                WideKind::Narrow => f32::from(SEMANTIC_CELL_WIDTH) * scale,
-                WideKind::Wide => f32::from(SEMANTIC_CELL_WIDTH) * 2.0 * scale,
-                WideKind::SpacerTail | WideKind::SpacerHead => continue,
+            let Some(span) = self.span(cell.wide_kind) else {
+                continue;
             };
 
-            let cell_x = (f32::from(cell.column) * f32::from(SEMANTIC_CELL_WIDTH) * scale).round();
+            let (_, background) = self.colors(cell);
 
-            let mut bg_color = cell.resolved_background.unwrap_or_else(|| {
-                return resolve_color(
-                    cell.style.background,
-                    state.colors.background,
-                    &state.colors.palette,
-                );
-            });
+            if background == self.state.colors.background && !cell.style.inverse {
+                if let Some((left, right, color)) = run.take() {
+                    fill_opaque_rect(pixmap, left, top, right, bottom, color);
+                }
 
-            let mut fg_color = cell.resolved_foreground.unwrap_or_else(|| {
-                return resolve_color(
-                    cell.style.foreground,
-                    state.colors.foreground,
-                    &state.colors.palette,
-                );
-            });
-
-            if cell.style.inverse {
-                mem::swap(&mut fg_color, &mut bg_color);
+                continue;
             }
 
-            if bg_color != state.colors.background || cell.style.inverse {
-                let mut bg_paint = Paint::default();
-                bg_paint.set_color_rgba8(bg_color.r, bg_color.g, bg_color.b, u8::MAX);
+            let (Some(left), Some(width)) = (whole_i32(self.cell_x(cell.column)), whole_i32(span))
+            else {
+                continue;
+            };
+            let right = left.saturating_add(width);
 
-                if let Some(rect) =
-                    Rect::from_xywh(cell_x, row_y, span, f32::from(SEMANTIC_CELL_HEIGHT) * scale)
-                {
-                    pixmap.fill_rect(rect, &bg_paint, Transform::identity(), None);
+            match run.as_mut() {
+                Some((_, run_right, color)) if *run_right == left && *color == background => {
+                    *run_right = right;
+                }
+                _ => {
+                    if let Some((run_left, run_right, color)) =
+                        run.replace((left, right, background))
+                    {
+                        fill_opaque_rect(pixmap, run_left, top, run_right, bottom, color);
+                    }
                 }
             }
         }
 
-        // 2. Text Glyphs
+        if let Some((left, right, color)) = run {
+            fill_opaque_rect(pixmap, left, top, right, bottom, color);
+        }
+    }
+
+    fn draw_text(&self, pixmap: &mut Pixmap, row: &RowState) -> Result<()> {
+        let row_y = self.row_y(row.row);
+
         for cell in row.cells.iter() {
-            if cell.style.invisible || cell.grapheme.is_empty() {
+            if cell.style.invisible || cell.grapheme.is_empty() || cell.grapheme == " " {
                 continue;
             }
 
@@ -230,90 +463,78 @@ fn render_grid_direct(
                 continue;
             }
 
-            let cell_x = (f32::from(cell.column) * f32::from(SEMANTIC_CELL_WIDTH) * scale).round();
-
-            let mut fg_color = cell.resolved_foreground.unwrap_or_else(|| {
-                return resolve_color(
-                    cell.style.foreground,
-                    state.colors.foreground,
-                    &state.colors.palette,
-                );
-            });
-
-            let mut bg_color = cell.resolved_background.unwrap_or_else(|| {
-                return resolve_color(
-                    cell.style.background,
-                    state.colors.background,
-                    &state.colors.palette,
-                );
-            });
-
-            if cell.style.inverse {
-                mem::swap(&mut fg_color, &mut bg_color);
-            }
-
-            let role = select_font_role(font_set, &cell.style, &cell.grapheme);
-            let (base_size, base_line) = font_geometry(role);
-            let size = scaled_pixels(base_size, scale)?;
-            let baseline_y = row_y + (f32::from(base_line) * scale).round();
-
-            let opacity = if cell.style.faint { 153 } else { 255 };
-            let mut text_paint = Paint::default();
-            text_paint.set_color_rgba8(fg_color.r, fg_color.g, fg_color.b, opacity);
-            text_paint.anti_alias = !is_terminal_graphic(&cell.grapheme);
-
-            for ch in cell.grapheme.chars() {
-                if is_variation_selector(ch) {
-                    continue;
-                }
-
-                if let Some(path) = get_glyph_path(faces, role, ch, size) {
-                    pixmap.fill_path(
-                        &path,
-                        &text_paint,
-                        FillRule::Winding,
-                        Transform::from_translate(cell_x, baseline_y),
-                        None,
-                    );
-                }
-            }
+            let (foreground, _) = self.colors(cell);
+            let opacity = if cell.style.faint { 153 } else { u8::MAX };
+            let anti_alias = !is_terminal_graphic(&cell.grapheme);
+            self.draw_glyphs(
+                pixmap,
+                cell,
+                (self.cell_x(cell.column), row_y),
+                (foreground, opacity),
+                anti_alias,
+            )?;
         }
 
-        // 3. Decorations
-        for cell in row.cells.iter() {
-            if matches!(cell.wide_kind, WideKind::SpacerTail | WideKind::SpacerHead) {
+        return Ok(());
+    }
+
+    fn draw_glyphs(
+        &self,
+        pixmap: &mut Pixmap,
+        cell: &CellState,
+        (cell_x, row_y): (f32, f32),
+        (color, opacity): (Rgb, u8),
+        anti_alias: bool,
+    ) -> Result<()> {
+        let role = select_font_role(self.font_set, &cell.style, &cell.grapheme);
+        let (base_size, base_line) = font_geometry(role);
+        let size = scaled_pixels(base_size, self.scale)?;
+        let baseline_y = row_y + (f32::from(base_line) * self.scale).round();
+        let (Some(origin_x), Some(origin_y)) = (whole_i32(cell_x), whole_i32(baseline_y)) else {
+            return Ok(());
+        };
+
+        for character in cell.grapheme.chars() {
+            if is_variation_selector(character) {
                 continue;
             }
 
-            let cell_x = (f32::from(cell.column) * f32::from(SEMANTIC_CELL_WIDTH) * scale).round();
-            let span = match cell.wide_kind {
-                WideKind::Narrow => f32::from(SEMANTIC_CELL_WIDTH) * scale,
-                WideKind::Wide => f32::from(SEMANTIC_CELL_WIDTH) * 2.0 * scale,
-                _ => continue,
-            };
-
-            let mut fg_color = cell.resolved_foreground.unwrap_or_else(|| {
-                return resolve_color(
-                    cell.style.foreground,
-                    state.colors.foreground,
-                    &state.colors.palette,
+            if let Some(mask) = glyph_mask(self.faces, role, character, size, anti_alias) {
+                blend_mask(
+                    pixmap,
+                    &mask,
+                    origin_x.saturating_add(mask.x_off),
+                    origin_y.saturating_add(mask.y_off),
+                    color,
+                    opacity,
                 );
-            });
+            }
+        }
 
-            let mut bg_color = cell.resolved_background.unwrap_or_else(|| {
-                return resolve_color(
-                    cell.style.background,
-                    state.colors.background,
-                    &state.colors.palette,
-                );
-            });
+        return Ok(());
+    }
 
-            if cell.style.inverse {
-                mem::swap(&mut fg_color, &mut bg_color);
+    fn draw_decorations(&self, pixmap: &mut Pixmap, row: &RowState) {
+        let scale = self.scale;
+        let row_y = self.row_y(row.row);
+
+        for cell in row.cells.iter() {
+            if cell.style.underline == 0 && !cell.style.strikethrough && !cell.style.overline {
+                continue;
             }
 
-            let underline_color =
-                resolve_color(cell.style.underline_color, fg_color, &state.colors.palette);
+            let cell_x = self.cell_x(cell.column);
+            let Some(span) = self.span(cell.wide_kind) else {
+                continue;
+            };
+
+            let (fg_color, _) = self.colors(cell);
+            let underline_color = resolve_color(
+                cell.style.underline_color,
+                fg_color,
+                &self.state.colors.palette,
+            );
+
             let opacity = if cell.style.faint { 153 } else { 255 };
 
             let mut u_paint = Paint::default();
@@ -426,15 +647,26 @@ fn render_grid_direct(
         }
     }
 
-    // 4. Cursor
-    if state.cursor.visible
-        && state.cursor.in_viewport
-        && let (Some(col), Some(row)) = (state.cursor.column, state.cursor.row)
-    {
+    fn draw_cursor(&self, pixmap: &mut Pixmap, only_row: Option<u16>) -> Result<()> {
+        let state = self.state;
+        let scale = self.scale;
+
+        if !state.cursor.visible || !state.cursor.in_viewport {
+            return Ok(());
+        }
+
+        let (Some(col), Some(row)) = (state.cursor.column, state.cursor.row) else {
+            return Ok(());
+        };
+
+        if only_row.is_some_and(|only| return only != row) {
+            return Ok(());
+        }
+
         let is_wide_tail = state.cursor.wide_tail == Some(true);
         let col = if is_wide_tail { col.saturating_sub(1) } else { col };
-        let x = (f32::from(col) * f32::from(SEMANTIC_CELL_WIDTH) * scale).round();
-        let y = (f32::from(row) * f32::from(SEMANTIC_CELL_HEIGHT) * scale).round();
+        let x = self.cell_x(col);
+        let y = self.row_y(row);
         let cursor_color = state.colors.cursor.unwrap_or(state.colors.foreground);
         let mut paint = Paint::default();
         paint.set_color_rgba8(cursor_color.r, cursor_color.g, cursor_color.b, u8::MAX);
@@ -475,28 +707,13 @@ fn render_grid_direct(
                     && !cell.grapheme.is_empty()
                     && !cell.style.invisible
                 {
-                    let mut glyph_paint = Paint::default();
-                    let bg_col = state.colors.background;
-                    glyph_paint.set_color_rgba8(bg_col.r, bg_col.g, bg_col.b, u8::MAX);
-
-                    let role = select_font_role(font_set, &cell.style, &cell.grapheme);
-                    let (base_size, base_line) = font_geometry(role);
-                    let size = scaled_pixels(base_size, scale)?;
-                    let baseline_y = y + (f32::from(base_line) * scale).round();
-
-                    for ch in cell.grapheme.chars() {
-                        if !is_variation_selector(ch)
-                            && let Some(path) = get_glyph_path(faces, role, ch, size)
-                        {
-                            pixmap.fill_path(
-                                &path,
-                                &glyph_paint,
-                                FillRule::Winding,
-                                Transform::from_translate(x, baseline_y),
-                                None,
-                            );
-                        }
-                    }
+                    self.draw_glyphs(
+                        pixmap,
+                        cell,
+                        (x, y),
+                        (state.colors.background, u8::MAX),
+                        true,
+                    )?;
                 }
             }
             CursorStyle::HollowBlock => {
@@ -514,9 +731,200 @@ fn render_grid_direct(
                 }
             }
         }
+
+        return Ok(());
+    }
+}
+
+fn surface_size(canvas_cols: u16, canvas_rows: u16, scale: f32) -> Result<(u32, u32)> {
+    let cell_w = u32::from(scaled_pixels(SEMANTIC_CELL_WIDTH, scale)?);
+    let cell_h = u32::from(scaled_pixels(SEMANTIC_CELL_HEIGHT, scale)?);
+
+    return Ok((
+        u32::from(canvas_cols).saturating_mul(cell_w),
+        u32::from(canvas_rows).saturating_mul(cell_h),
+    ));
+}
+
+fn render_grid_into(
+    pixmap: &mut Pixmap,
+    state: &SemanticState,
+    scale: f32,
+    background: Rgb,
+) -> Result<()> {
+    let renderer = GridRenderer::new(state, scale)?;
+
+    pixmap.fill(Color::from_rgba8(
+        background.r,
+        background.g,
+        background.b,
+        u8::MAX,
+    ));
+
+    for row in &state.grid {
+        renderer.render_row(pixmap, row)?;
     }
 
+    return renderer.draw_cursor(pixmap, None);
+}
+
+fn render_grid_direct(
+    state: &SemanticState,
+    canvas_cols: u16,
+    canvas_rows: u16,
+    scale: f32,
+    opaque_background: Option<Rgb>,
+) -> Result<Pixmap> {
+    let (width, height) = surface_size(canvas_cols, canvas_rows, scale)?;
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
+    render_grid_into(
+        &mut pixmap,
+        state,
+        scale,
+        opaque_background.unwrap_or(state.colors.background),
+    )?;
     return Ok(pixmap);
+}
+
+/// Reusable opaque surface for direct terminal rasterization with row-level redraw.
+pub struct DirectRasterSurface {
+    pixmap: Pixmap,
+    scale: f32,
+    background: Rgb,
+    state_background: Rgb,
+}
+
+impl DirectRasterSurface {
+    /// Render the whole state at `scale` into a new surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the geometry is outside the supported bounds or the surface
+    /// cannot be allocated.
+    pub fn new(
+        state: &SemanticState,
+        canvas_cols: u16,
+        canvas_rows: u16,
+        scale: f32,
+        opaque_background: Option<Rgb>,
+    ) -> Result<Self> {
+        validate_geometry(state.cols, state.rows, "semantic state")?;
+
+        validate_canvas_geometry(canvas_cols, canvas_rows)?;
+        if canvas_cols < state.cols || canvas_rows < state.rows {
+            return Err(render_error(format!(
+                "semantic canvas {canvas_cols}x{canvas_rows} is smaller than state {}x{}",
+                state.cols, state.rows
+            )));
+        }
+        return Ok(Self {
+            pixmap: render_grid_direct(state, canvas_cols, canvas_rows, scale, opaque_background)?,
+            scale,
+            background: opaque_background.unwrap_or(state.colors.background),
+            state_background: state.colors.background,
+        });
+    }
+
+    /// Redraw only `rows` (and the cursor when it sits on one of them).
+    ///
+    /// `rows` must include the old and new cursor rows when the cursor changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state's geometry or default background differs from the
+    /// state the surface was created with.
+    pub fn redraw_rows(&mut self, state: &SemanticState, rows: &[u16]) -> Result<()> {
+        let (width, height) = surface_size(state.cols, state.rows, self.scale)?;
+
+        if width > self.pixmap.width()
+            || height > self.pixmap.height()
+            || state.colors.background != self.state_background
+        {
+            return Err(render_error(
+                "semantic geometry or default background changed; create a new surface",
+            ));
+        }
+
+        let renderer = GridRenderer::new(state, self.scale)?;
+        let right = i32::try_from(self.pixmap.width()).unwrap_or(i32::MAX);
+
+        for row in rows {
+            let Some(top) = whole_i32(renderer.row_y(*row)) else {
+                continue;
+            };
+            fill_opaque_rect(
+                &mut self.pixmap,
+                0,
+                top,
+                right,
+                top.saturating_add(renderer.cell_height),
+                self.background,
+            );
+
+            if let Some(row_state) = state
+                .grid
+                .iter()
+                .find(|candidate| return candidate.row == *row)
+            {
+                renderer.render_row(&mut self.pixmap, row_state)?;
+            }
+
+            renderer.draw_cursor(&mut self.pixmap, Some(*row))?;
+        }
+
+        return Ok(());
+    }
+
+    /// Surface width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        return self.pixmap.width();
+    }
+
+    /// Surface height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        return self.pixmap.height();
+    }
+
+    /// Opaque RGBA bytes, row-major.
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        return self.pixmap.data();
+    }
+}
+
+fn needs_svg_shaping(state: &SemanticState) -> Result<bool> {
+    let renderer = GridRenderer::new(state, 1.0)?;
+
+    for row in &state.grid {
+        for cell in row.cells.iter() {
+            if cell.style.invisible || cell.grapheme.is_empty() || cell.grapheme == " " {
+                continue;
+            }
+
+            let mut shaped = cell
+                .grapheme
+                .chars()
+                .filter(|character| return !is_variation_selector(*character));
+            let (Some(first), None) = (shaped.next(), shaped.next()) else {
+                return Ok(true);
+            };
+
+            let role = select_font_role(renderer.font_set, &cell.style, &cell.grapheme);
+            let has_glyph = renderer
+                .faces
+                .face(role)
+                .is_some_and(|face| return face.glyph_index(first).is_some());
+
+            if !has_glyph {
+                return Ok(true);
+            }
+        }
+    }
+
+    return Ok(false);
 }
 
 /// Stable semantic PNG rasterizer identity.
@@ -567,9 +975,14 @@ pub fn write_png(
         Some(state.colors.background),
     )?;
 
-    let mut encoder = png::Encoder::new(writer, pixmap.width(), pixmap.height());
+    return write_rgba_png(writer, pixmap.width(), pixmap.height(), pixmap.data());
+}
+
+fn write_rgba_png(writer: impl Write, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let mut encoder = png::Encoder::new(writer, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
     let mut png = encoder
         .write_header()
         .map_err(|error| return render_error(format!("encode semantic PNG: {error}")))?;
@@ -577,7 +990,7 @@ pub fn write_png(
         .stream_writer()
         .map_err(|error| return render_error(format!("encode semantic PNG: {error}")))?;
     stream
-        .write_all(pixmap.data())
+        .write_all(rgba)
         .map_err(|error| return render_error(format!("write semantic PNG: {error}")))?;
     stream
         .finish()
@@ -586,6 +999,21 @@ pub fn write_png(
     return png
         .finish()
         .map_err(|error| return render_error(format!("finish semantic PNG: {error}")));
+}
+
+pub(crate) fn encode_pixmap_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
+    let straight: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let color = pixel.demultiply();
+            return [color.red(), color.green(), color.blue(), color.alpha()];
+        })
+        .collect();
+
+    let mut bytes = Vec::new();
+    write_rgba_png(&mut bytes, pixmap.width(), pixmap.height(), &straight)?;
+    return Ok(bytes);
 }
 
 fn render_semantic_pixmap(
@@ -600,6 +1028,11 @@ fn render_semantic_pixmap(
             return render_grid_direct(state, canvas_cols, canvas_rows, 1.0, opaque_background);
         }
         SemanticRasterProfile::Supersampled2x => {
+            if let Some(background) = opaque_background
+                && !needs_svg_shaping(state)?
+            {
+                return render_supersampled_direct(state, canvas_cols, canvas_rows, background);
+            }
             return rasterize_svg_pixmap(
                 &render_svg_scene(state, canvas_cols, canvas_rows, false)?,
                 profile,
@@ -646,9 +1079,11 @@ pub fn render_video_rgba(
 }
 
 pub(super) fn rasterize_svg(svg: &[u8]) -> Result<Vec<u8>> {
-    return rasterize_svg_pixmap(svg, SemanticRasterProfile::Direct, None)?
-        .encode_png()
-        .map_err(|error| return render_error(format!("encode semantic PNG: {error}")));
+    return encode_pixmap_png(&rasterize_svg_pixmap(
+        svg,
+        SemanticRasterProfile::Direct,
+        None,
+    )?);
 }
 
 fn rasterize_svg_pixmap(
@@ -690,19 +1125,7 @@ fn rasterize_svg_pixmap(
         .checked_mul(2)
         .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
 
-    let mut intermediate = INTERMEDIATE_SURFACE
-        .with(|cell| {
-            let mut slot = cell.borrow_mut();
-
-            if let Some(surface) = slot.take()
-                && surface.width() == width
-                && surface.height() == height
-            {
-                return Some(surface);
-            }
-            return Pixmap::new(width, height);
-        })
-        .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
+    let mut intermediate = take_intermediate_surface(width, height)?;
 
     if let Some(background) = opaque_background {
         intermediate.fill(Color::from_rgba8(
@@ -721,20 +1144,32 @@ fn rasterize_svg_pixmap(
         &mut intermediate.as_mut(),
     );
 
-    let mut target = Pixmap::new(size.width(), size.height())
-        .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
+    return downscale_intermediate(intermediate, opaque_background.is_some());
+}
 
-    if let Some(background) = opaque_background {
-        target.fill(Color::from_rgba8(
-            background.r,
-            background.g,
-            background.b,
-            u8::MAX,
-        ));
-    }
+fn take_intermediate_surface(width: u32, height: u32) -> Result<Pixmap> {
+    return INTERMEDIATE_SURFACE
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+
+            if let Some(surface) = slot.take()
+                && surface.width() == width
+                && surface.height() == height
+            {
+                return Some(surface);
+            }
+            return Pixmap::new(width, height);
+        })
+        .ok_or_else(|| return render_error("allocate semantic PNG surface"));
+}
+
+fn downscale_intermediate(intermediate: Pixmap, opaque: bool) -> Result<Pixmap> {
+    let mut target = Pixmap::new(intermediate.width() / 2, intermediate.height() / 2)
+        .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
 
     let paint = PixmapPaint {
         quality: FilterQuality::Bicubic,
+        blend_mode: if opaque { BlendMode::Source } else { BlendMode::SourceOver },
         ..PixmapPaint::default()
     };
     target.draw_pixmap(
@@ -751,6 +1186,18 @@ fn rasterize_svg_pixmap(
     });
 
     return Ok(target);
+}
+
+fn render_supersampled_direct(
+    state: &SemanticState,
+    canvas_cols: u16,
+    canvas_rows: u16,
+    background: Rgb,
+) -> Result<Pixmap> {
+    let (width, height) = surface_size(canvas_cols, canvas_rows, 2.0)?;
+    let mut intermediate = take_intermediate_surface(width, height)?;
+    render_grid_into(&mut intermediate, state, 2.0, background)?;
+    return downscale_intermediate(intermediate, true);
 }
 
 pub(super) fn validate_geometry(cols: u16, rows: u16, label: &str) -> Result<()> {
@@ -987,5 +1434,36 @@ mod tests {
                     .is_some_and(|pixel| return is_background(pixel, background));
             });
         }));
+    }
+
+    fn with_cursor(state: &mut SemanticState, column: u16, row: u16) {
+        state.cursor.visible = true;
+        state.cursor.in_viewport = true;
+        state.cursor.column = Some(column);
+        state.cursor.row = Some(row);
+        state.cursor.wide_tail = Some(false);
+        state.cursor.style = CursorStyle::Block;
+    }
+
+    /// Failure cases: a changed row keeps stale pixels, the previous cursor row is not
+    /// cleared, the new cursor is not drawn, or untouched rows are disturbed.
+    #[test]
+    fn redrawing_dirty_rows_matches_a_full_render() {
+        let mut terminal = GhosttyVt::new(6, 4, 0).expect("create terminal");
+        terminal.write(b"one\r\ntwo\r\nthree");
+        let mut before = terminal.snapshot().expect("snapshot before");
+        with_cursor(&mut before, 2, 2);
+
+        terminal.write(b"\x1b[2;1H\x1b[1;31mTWO\x1b[0m");
+        let mut after = terminal.snapshot().expect("snapshot after");
+        with_cursor(&mut after, 1, 3);
+
+        let mut surface =
+            DirectRasterSurface::new(&before, 6, 4, 1.0, None).expect("create surface");
+        surface
+            .redraw_rows(&after, &[1, 2, 3])
+            .expect("redraw rows");
+        let expected = render_grid_direct(&after, 6, 4, 1.0, None).expect("render after");
+        assert_eq!(surface.rgba(), expected.data());
     }
 }

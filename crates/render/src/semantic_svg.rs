@@ -44,20 +44,27 @@ pub(super) fn render_svg_scene(
 ) -> Result<Vec<u8>> {
     const CELL_WIDTH: u32 = SEMANTIC_CELL_WIDTH as u32;
     const CELL_HEIGHT: u32 = SEMANTIC_CELL_HEIGHT as u32;
+    const SCENE_OVERHEAD_BYTES: usize = 512;
+    const CELL_MARKUP_BYTES: usize = 32;
 
     let width = u32::from(canvas_cols).saturating_mul(CELL_WIDTH);
     let height = u32::from(canvas_rows).saturating_mul(CELL_HEIGHT);
+    let font_set = semantic_font_set()?;
+    let font_faces_css = if embed_font { font_set.font_faces_css() } else { "" };
 
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" data-truth-layer=\"semantic_rendering\" data-renderer=\"{SEMANTIC_SVG_RENDERER}\">\n"
+    let cells = usize::from(state.cols).saturating_mul(usize::from(state.rows));
+    let mut svg = String::with_capacity(
+        cells
+            .saturating_mul(CELL_MARKUP_BYTES)
+            .saturating_add(font_faces_css.len())
+            .saturating_add(SCENE_OVERHEAD_BYTES),
     );
 
-    let font_set = semantic_font_set()?;
-
-    if embed_font {
-        write_font_faces(&mut svg, font_set);
-    }
-
+    writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" data-truth-layer=\"semantic_rendering\" data-renderer=\"{SEMANTIC_SVG_RENDERER}\">"
+    )?;
+    svg.push_str(font_faces_css);
     write_scene_content(&mut svg, state, font_set, embed_font)?;
     svg.push_str("</svg>\n");
 
@@ -76,8 +83,9 @@ pub(super) fn write_scene_content(
         HexColor(state.colors.background)
     )?;
 
+    let mut resolved_cells = Vec::new();
     for row in &state.grid {
-        write_row_content(svg, state, font_set, row, embed_font)?;
+        write_row_content(svg, state, font_set, row, embed_font, &mut resolved_cells)?;
     }
 
     write_cursor(svg, state, font_set, embed_font)?;
@@ -174,7 +182,7 @@ struct BgRun {
     color: Rgb,
 }
 
-struct TextRun {
+struct TextRun<'cell> {
     x: u32,
     y: u32,
     span: u32,
@@ -187,7 +195,7 @@ struct TextRun {
     font_style: &'static str,
     opacity: &'static str,
     shape_rendering: &'static str,
-    cells: Vec<(u32, String)>,
+    cells: Vec<(u32, &'cell str)>,
 }
 
 struct UnderlineRun {
@@ -208,14 +216,15 @@ struct SimpleLineRun {
     opacity: &'static str,
 }
 
-fn write_row_content(
+fn write_row_content<'state>(
     svg: &mut String,
     state: &SemanticState,
     font_set: &SemanticFontSet,
-    row: &RowState,
+    row: &'state RowState,
     embed_font: bool,
+    resolved_cells: &mut Vec<ResolvedCell<'state>>,
 ) -> Result<()> {
-    let mut resolved_cells = Vec::with_capacity(row.cells.len());
+    resolved_cells.clear();
     for cell in row.cells.iter() {
         if let Some(resolved) = resolve_cell(state, font_set, row.row, cell, embed_font) {
             resolved_cells.push(resolved);
@@ -229,7 +238,7 @@ fn write_row_content(
     // 1. Coalesced Background Rectangles
     let mut current_bg: Option<BgRun> = None;
 
-    for resolved in &resolved_cells {
+    for resolved in resolved_cells.iter() {
         let need_bg = resolved.background != state.colors.background || resolved.cell.style.inverse;
         if need_bg {
             if let Some(run) = current_bg.as_mut()
@@ -262,7 +271,7 @@ fn write_row_content(
     // 2. Coalesced Text Glyphs
     let mut current_text: Option<TextRun> = None;
 
-    for resolved in &resolved_cells {
+    for resolved in resolved_cells.iter() {
         let has_text = !resolved.cell.style.invisible && !resolved.cell.grapheme.is_empty();
         if has_text {
             let is_narrow = resolved.cell.wide_kind == WideKind::Narrow;
@@ -282,7 +291,7 @@ fn write_row_content(
 
             if can_merge && let Some(run) = current_text.as_mut() {
                 run.cells
-                    .push((resolved.x, resolved.cell.grapheme.to_string()));
+                    .push((resolved.x, resolved.cell.grapheme.as_str()));
 
                 run.span = run.span.saturating_add(resolved.span);
                 continue;
@@ -305,7 +314,7 @@ fn write_row_content(
                 font_style: resolved.font_style,
                 opacity: resolved.opacity,
                 shape_rendering: resolved.shape_rendering,
-                cells: vec![(resolved.x, resolved.cell.grapheme.to_string())],
+                cells: vec![(resolved.x, resolved.cell.grapheme.as_str())],
             });
         } else if let Some(run) = current_text.take() {
             emit_text_run(svg, &run)?;
@@ -317,7 +326,7 @@ fn write_row_content(
     }
 
     // 3. Coalesced Decorations
-    write_row_decorations(svg, &resolved_cells)?;
+    write_row_decorations(svg, resolved_cells)?;
 
     return Ok(());
 }
@@ -447,7 +456,7 @@ fn emit_bg_rect(svg: &mut String, run: &BgRun) -> Result<()> {
 
 // Each cell gets its own absolute x so renderers shape cells separately and never join
 // neighbouring cells into font ligatures such as `=>`.
-fn emit_text_run(svg: &mut String, run: &TextRun) -> Result<()> {
+fn emit_text_run(svg: &mut String, run: &TextRun<'_>) -> Result<()> {
     let text_y = run.y.saturating_add(u32::from(run.baseline));
     write!(
         svg,
@@ -507,10 +516,10 @@ fn emit_underline_run(svg: &mut String, run: &UnderlineRun) -> Result<()> {
             let upper_y = y.saturating_sub(1);
             let lower_y = y.saturating_add(1);
 
-            let mut path = format!("M {} {y}", run.x);
+            write!(svg, "<path d=\"M {} {y}", run.x)?;
             for start in (run.x..x_end).step_by(3) {
                 write!(
-                    path,
+                    svg,
                     " Q {start}.75 {upper_y} {}.5 {y} Q {}.25 {lower_y} {} {y}",
                     start.saturating_add(1),
                     start.saturating_add(2),
@@ -520,7 +529,7 @@ fn emit_underline_run(svg: &mut String, run: &UnderlineRun) -> Result<()> {
 
             writeln!(
                 svg,
-                "<path d=\"{path}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1\" opacity=\"{}\"/>",
+                "\" fill=\"none\" stroke=\"{}\" stroke-width=\"1\" opacity=\"{}\"/>",
                 HexColor(run.color),
                 run.opacity
             )?;
