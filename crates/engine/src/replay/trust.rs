@@ -3,6 +3,7 @@ use crate::completion;
 use crate::{registry::SessionRegistry, Error, Result};
 use nix::{libc::O_NOFOLLOW, unistd::geteuid};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read as _, Write as _},
@@ -22,11 +23,17 @@ const VERIFICATION_CACHE_KEY: &str = "verification-cache.key";
 const VALIDATION_RECORD: &str = "validation.json";
 const VALIDATION_RECORD_VERSION: u32 = 1;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ValidationRecord {
     version: u32,
     completion: SessionCompletion,
+}
+
+#[derive(Serialize)]
+struct ValidationRecordRef<'record> {
+    version: u32,
+    completion: &'record SessionCompletion,
 }
 
 pub(crate) fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<()> {
@@ -110,8 +117,8 @@ impl ValidatedSession {
             }
         };
 
-        let validated = authenticate::<ValidationRecord>(session, &bytes)
-            .and_then(|(source, record)| {
+        let validated =
+            authenticate::<ValidationRecord>(session, &bytes).and_then(|(source, record)| {
                 if record.version != VALIDATION_RECORD_VERSION {
                     return Err(invalid_replay("session validation record version differs"));
                 }
@@ -120,10 +127,6 @@ impl ValidatedSession {
                     completion: record.completion,
                     source,
                 });
-            })
-            .and_then(|validated| {
-                validated.check()?;
-                return Ok(validated);
             });
 
         return match validated {
@@ -142,9 +145,9 @@ impl ValidatedSession {
 
         let bytes = encode(
             self,
-            ValidationRecord {
+            &ValidationRecordRef {
                 version: VALIDATION_RECORD_VERSION,
-                completion: self.completion.clone(),
+                completion: &self.completion,
             },
         )?;
 
@@ -267,47 +270,61 @@ fn file_identity(path: &Path) -> Result<FileIdentity> {
     });
 }
 
-#[derive(Deserialize, Serialize)]
+// The MAC covers the payload's exact JSON bytes, so neither side serializes the payload twice.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Authenticated<T> {
+struct Authenticated {
     source: SourceIdentity,
-    payload: T,
+    payload: Box<RawValue>,
     mac: String,
 }
 
+#[derive(Serialize)]
+struct AuthenticatedRef<'record> {
+    source: &'record SourceIdentity,
+    payload: &'record RawValue,
+    mac: &'record str,
+}
+
+fn cache_json_error(error: serde_json::Error) -> Error {
+    return json_error(PathBuf::from("<verified-cache>"), error);
+}
+
+fn authenticated_body(source: &SourceIdentity, payload: &RawValue) -> Result<Vec<u8>> {
+    return serde_json::to_vec(&(source, payload)).map_err(cache_json_error);
+}
+
 /// Mint a local trust record; only a validated session can vouch for a payload.
-pub(crate) fn encode<T: Serialize>(validated: &ValidatedSession, payload: T) -> Result<Vec<u8>> {
+pub(crate) fn encode<T: Serialize + ?Sized>(
+    validated: &ValidatedSession,
+    payload: &T,
+) -> Result<Vec<u8>> {
     validated.check()?;
 
     let source = &validated.source;
     let key = verification_key(&validated.root)?;
-    let body = serde_json::to_vec(&(source, &payload))
-        .map_err(|error| return json_error(PathBuf::from("<verified-cache>"), error))?;
+    let payload = to_raw_value(payload).map_err(cache_json_error)?;
+    let body = authenticated_body(source, &payload)?;
     let mac = blake3::keyed_hash(&key, &body).to_hex().to_string();
 
-    return serde_json::to_vec(&Authenticated {
-        source: source.clone(),
-        payload,
-        mac,
+    return serde_json::to_vec(&AuthenticatedRef {
+        source,
+        payload: &payload,
+        mac: &mac,
     })
-    .map_err(|error| return json_error(PathBuf::from("<verified-cache>"), error));
+    .map_err(cache_json_error);
 }
 
 /// Accept a local trust record only when it was minted for the session's current source identity.
-pub(crate) fn decode<T: Serialize + DeserializeOwned>(session: &Path, bytes: &[u8]) -> Result<T> {
+pub(crate) fn decode<T: DeserializeOwned>(session: &Path, bytes: &[u8]) -> Result<T> {
     return authenticate(session, bytes).map(|(_, payload)| return payload);
 }
 
-fn authenticate<T: Serialize + DeserializeOwned>(
-    session: &Path,
-    bytes: &[u8],
-) -> Result<(SourceIdentity, T)> {
-    let authenticated: Authenticated<T> = serde_json::from_slice(bytes)
-        .map_err(|error| return json_error(PathBuf::from("<verified-cache>"), error))?;
+fn authenticate<T: DeserializeOwned>(session: &Path, bytes: &[u8]) -> Result<(SourceIdentity, T)> {
+    let authenticated: Authenticated = serde_json::from_slice(bytes).map_err(cache_json_error)?;
 
     let key = verification_key(session)?;
-    let body = serde_json::to_vec(&(&authenticated.source, &authenticated.payload))
-        .map_err(|error| return json_error(PathBuf::from("<verified-cache>"), error))?;
+    let body = authenticated_body(&authenticated.source, &authenticated.payload)?;
     let expected = blake3::keyed_hash(&key, &body);
     let supplied = blake3::Hash::from_hex(&authenticated.mac).map_err(|source| {
         return Error::InvalidReplay {
@@ -324,7 +341,9 @@ fn authenticate<T: Serialize + DeserializeOwned>(
 
     authenticated.source.check(session)?;
 
-    return Ok((authenticated.source, authenticated.payload));
+    let payload = serde_json::from_str(authenticated.payload.get()).map_err(cache_json_error)?;
+
+    return Ok((authenticated.source, payload));
 }
 
 fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>> {

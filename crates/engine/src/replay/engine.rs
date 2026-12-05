@@ -7,7 +7,10 @@ use std::{
     collections::HashMap,
     iter::from_fn,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use termtrace_evidence::event_log::{EventLog, EventLogCursor};
@@ -141,7 +144,8 @@ pub(crate) struct ReplayRequest<'request> {
 
 pub(crate) struct ReplayEnd {
     pub artifacts: ReplayArtifacts,
-    pub last: Option<(StateRecord, SemanticState)>,
+    // The state of the last emitted record.
+    pub last_state: Option<SemanticState>,
     pub rendered: RenderedStateFormats,
 }
 
@@ -158,8 +162,6 @@ struct ReplayBuilder {
     position: u64,
     unit: Unit,
     emitted: Option<u64>,
-    keep_last: bool,
-    last_record: Option<StateRecord>,
     previous: Option<SemanticState>,
     previous_hash: Option<String>,
     row_hashes: Vec<blake3::Hash>,
@@ -690,6 +692,7 @@ fn select(
         .transpose()?
         .flatten();
 
+    let mut last_record = None;
     let end = recording.replay(
         ReplayRequest {
             seed,
@@ -698,11 +701,15 @@ fn select(
             ..ReplayRequest::default()
         },
         DEFAULT_REPLAY_LIMITS,
-        |_, _| return Ok(true),
+        states_only(|record, _, _| {
+            last_record = Some(record);
+
+            return Ok(true);
+        }),
     )?;
     recording.check_cancelled()?;
 
-    let (record, state) = end.last.ok_or_else(no_match)?;
+    let (record, state) = last_record.zip(end.last_state).ok_or_else(no_match)?;
 
     if let Some(ReplayStop::Position(state_id)) = stop
         && record.state_id != state_id
@@ -1175,7 +1182,6 @@ struct ReplayPlan<'plan> {
     seed: Option<&'plan StateRecord>,
     stop: Option<ReplayStop>,
     every_from: Option<u64>,
-    keep_last: bool,
     cancelled: Option<&'plan AtomicBool>,
 }
 
@@ -1188,7 +1194,6 @@ impl<'plan> ReplayPlan<'plan> {
             seed: request.seed.as_ref().map(|seed| return &seed.record),
             stop: request.stop,
             every_from: request.every_from,
-            keep_last: true,
             cancelled,
         };
     }
@@ -1216,7 +1221,6 @@ fn replay_records<'record>(
     let source_range = plan.source_range;
     let mut resize_intents = HashMap::new();
     let mut running = true;
-    builder.keep_last = plan.keep_last;
 
     if source_range.is_none() {
         running = match plan.seed {
@@ -1379,7 +1383,7 @@ fn replay_records<'record>(
             final_vt,
             final_html,
         },
-        last: builder.last_record.take().zip(builder.previous.take()),
+        last_state: builder.previous.take(),
         rendered,
     });
 }
@@ -1498,8 +1502,6 @@ impl ReplayBuilder {
             position: 0,
             unit: Unit::default(),
             emitted: None,
-            keep_last: false,
-            last_record: None,
             previous: None,
             previous_hash: None,
             row_hashes: Vec::new(),
@@ -1568,8 +1570,6 @@ impl ReplayBuilder {
                 monotonic_ns: record.monotonic_ns,
             },
             emitted: Some(record.state_id),
-            keep_last: false,
-            last_record: None,
             previous: None,
             previous_hash: None,
             row_hashes: Vec::new(),
@@ -1744,10 +1744,6 @@ impl ReplayBuilder {
             .as_ref()
             .ok_or_else(|| return invalid_replay("replay checkpoint restored no state"))?;
 
-        if self.keep_last {
-            self.last_record = Some(seed.clone());
-        }
-
         return sink(ReplayVisit::State(seed.clone(), state), &self.engine);
     }
 
@@ -1816,10 +1812,6 @@ impl ReplayBuilder {
 
         self.budget.charge_state()?;
 
-        if self.keep_last {
-            self.last_record = Some(record.clone());
-        }
-
         let continue_replay = sink(ReplayVisit::State(record, &state), &self.engine)?;
 
         self.emitted = Some(position);
@@ -1845,7 +1837,8 @@ impl ReplayBuilder {
                         return previous.row != row.row
                             || previous.soft_wrapped != row.soft_wrapped
                             || previous.wrap_continuation != row.wrap_continuation
-                            || previous.cells != row.cells;
+                            || (!Arc::ptr_eq(&previous.cells, &row.cells)
+                                && previous.cells != row.cells);
                     });
 
             if changed {
