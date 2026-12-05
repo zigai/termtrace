@@ -3,10 +3,10 @@
 <p align="center"><strong>Record and drive terminal programs from Node.js and TypeScript.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/zigai/termtrace/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/zigai/termtrace/ci.yml?branch=main&label=tests&labelColor=30363d"></a>
+  <a href="https://github.com/zigai/termtrace/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/zigai/termtrace/ci.yml?branch=master&label=tests&labelColor=30363d"></a>
   <a href="https://www.npmjs.com/package/@zigai/termtrace"><img alt="npm" src="https://img.shields.io/npm/v/@zigai/termtrace?label=npm&color=blue&logo=npm&labelColor=30363d"></a>
   <a href="https://www.npmjs.com/package/@zigai/termtrace"><img alt="downloads" src="https://img.shields.io/npm/dm/@zigai/termtrace?label=downloads&color=blue&labelColor=30363d"></a>
-  <a href="https://github.com/zigai/termtrace/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/github/license/zigai/termtrace?label=license&labelColor=30363d"></a>
+  <a href="https://github.com/zigai/termtrace/blob/master/LICENSE"><img alt="license" src="https://img.shields.io/github/license/zigai/termtrace?label=license&labelColor=30363d"></a>
 </p>
 
 This package is the Node.js SDK for [Termtrace](https://github.com/zigai/termtrace), a flight recorder for terminal programs. Start a program in a recorded terminal, wait for text on its screen, and send it keys.
@@ -64,4 +64,4 @@ test("python answers", async () => {
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

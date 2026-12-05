@@ -9,4 +9,4 @@ This crate records a program's terminal, replays recordings, and observes screen
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

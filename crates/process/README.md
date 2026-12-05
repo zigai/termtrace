@@ -9,4 +9,4 @@ This crate supervises process groups, identifies processes, and holds exclusive 
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

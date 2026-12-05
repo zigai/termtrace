@@ -9,4 +9,4 @@ This crate is the client side of the connection to a live Termtrace session.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

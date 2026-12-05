@@ -9,4 +9,4 @@ This crate captures native terminal pixels and produces images and video.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

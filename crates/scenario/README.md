@@ -9,4 +9,4 @@ This crate runs the scripted terminal scenarios behind `termtrace test`.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

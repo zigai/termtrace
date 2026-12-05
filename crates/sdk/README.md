@@ -3,11 +3,11 @@
 <p align="center"><strong>Record and drive terminal programs from Rust.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/zigai/termtrace/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/zigai/termtrace/ci.yml?branch=main&label=tests&labelColor=30363d"></a>
+  <a href="https://github.com/zigai/termtrace/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/zigai/termtrace/ci.yml?branch=master&label=tests&labelColor=30363d"></a>
   <a href="https://docs.rs/termtrace-sdk"><img alt="docs.rs" src="https://img.shields.io/docsrs/termtrace-sdk?label=docs.rs&logo=docsdotrs&labelColor=30363d"></a>
   <a href="https://crates.io/crates/termtrace-sdk"><img alt="crates.io" src="https://img.shields.io/crates/v/termtrace-sdk?label=crates.io&color=blue&logo=rust&labelColor=30363d"></a>
-  <a href="https://github.com/zigai/termtrace/blob/main/crates/sdk/Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.97.1+-blue?logo=rust&logoColor=white&labelColor=30363d"></a>
-  <a href="https://github.com/zigai/termtrace/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/github/license/zigai/termtrace?label=license&labelColor=30363d"></a>
+  <a href="https://github.com/zigai/termtrace/blob/master/crates/sdk/Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.97.1+-blue?logo=rust&logoColor=white&labelColor=30363d"></a>
+  <a href="https://github.com/zigai/termtrace/blob/master/LICENSE"><img alt="license" src="https://img.shields.io/github/license/zigai/termtrace?label=license&labelColor=30363d"></a>
 </p>
 
 `termtrace-sdk` is the Rust SDK for [Termtrace](https://github.com/zigai/termtrace), a flight recorder for terminal programs. Add events to a recording from inside the recorded program, or start a program in a recorded terminal and drive it.
@@ -95,4 +95,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

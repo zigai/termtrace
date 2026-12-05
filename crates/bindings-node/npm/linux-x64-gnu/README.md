@@ -6,4 +6,4 @@ This package holds the compiled parts of [Termtrace](https://github.com/zigai/te
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

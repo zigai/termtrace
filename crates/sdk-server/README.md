@@ -9,4 +9,4 @@ This crate is a JSON-RPC server that exposes the Termtrace SDK to other language
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

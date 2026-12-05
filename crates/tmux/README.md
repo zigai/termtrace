@@ -9,4 +9,4 @@ This crate records tmux panes as one combined recording.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

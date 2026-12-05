@@ -9,4 +9,4 @@ This crate builds verifiable exports of Termtrace recordings.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

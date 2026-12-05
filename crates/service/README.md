@@ -9,4 +9,4 @@ This crate holds the application services shared by the Termtrace CLI and SDKs.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

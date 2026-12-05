@@ -9,4 +9,4 @@ This crate holds the JSON Schema catalog for Termtrace's public data formats.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

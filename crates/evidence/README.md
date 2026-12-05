@@ -9,4 +9,4 @@ This crate stores Termtrace recordings on disk with integrity checks.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

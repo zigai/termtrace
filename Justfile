@@ -256,7 +256,7 @@ prepush:
     #!/usr/bin/env bash
     set -euo pipefail
     cd "{{ justfile_directory() }}"
-    base=$(git merge-base origin/main HEAD)
+    base=$(git merge-base origin/master HEAD)
     mapfile -t changed < <(git diff --name-only --no-renames --diff-filter=d "$base")
     rust=() manifests=() python=() node=() shell=() markdown=() go=()
     workspace=false

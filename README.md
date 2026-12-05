@@ -3,7 +3,7 @@
 <p align="center"><strong>A flight recorder for terminal programs.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/zigai/termtrace/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/zigai/termtrace/ci.yml?branch=main&label=tests&labelColor=30363d"></a>
+  <a href="https://github.com/zigai/termtrace/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/zigai/termtrace/ci.yml?branch=master&label=tests&labelColor=30363d"></a>
   <a href="https://crates.io/crates/termtrace"><img alt="crates.io" src="https://img.shields.io/crates/v/termtrace?label=crates.io&color=blue&logo=rust&labelColor=30363d"></a>
   <a href="https://pypi.org/project/termtrace/"><img alt="PyPI" src="https://img.shields.io/pypi/v/termtrace?label=PyPI&color=blue&logo=pypi&logoColor=white&labelColor=30363d"></a>
   <a href="https://www.npmjs.com/package/@zigai/termtrace"><img alt="npm" src="https://img.shields.io/npm/v/@zigai/termtrace?label=npm&color=blue&logo=npm&labelColor=30363d"></a>
@@ -24,7 +24,7 @@ screens, take screenshots, or render a video.
 ## Installation
 
 ```sh
-curl -LsSf https://github.com/zigai/termtrace/raw/main/install.sh | bash
+curl -LsSf https://github.com/zigai/termtrace/raw/master/install.sh | bash
 ```
 
 Requires Linux with glibc 2.39 or newer. Run `termtrace doctor` to check the setup.

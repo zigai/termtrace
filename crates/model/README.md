@@ -9,4 +9,4 @@ This crate holds the versioned data and protocol types of Termtrace recordings.
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

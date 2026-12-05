@@ -9,4 +9,4 @@ This crate provides terminal emulation for Termtrace, built on a pinned libghost
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)

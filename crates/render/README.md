@@ -9,4 +9,4 @@ This crate renders terminal screens to images, with the same output on every run
 
 ## License
 
-[MIT](https://github.com/zigai/termtrace/blob/main/LICENSE)
+[MIT](https://github.com/zigai/termtrace/blob/master/LICENSE)
