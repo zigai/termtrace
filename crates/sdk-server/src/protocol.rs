@@ -26,13 +26,29 @@ struct Envelope {
 }
 
 #[derive(Serialize)]
-struct Response<'line> {
+struct Success<'line, R> {
     jsonrpc: &'static str,
     id: &'line Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<&'line RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'line Failure>,
+    result: &'line R,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse<'line> {
+    jsonrpc: &'static str,
+    id: &'line Value,
+    error: &'line Failure,
+}
+
+/// A complete successful response line, without its terminating newline.
+pub(crate) struct Encoded(Vec<u8>);
+
+pub(crate) fn encode<R: Serialize>(id: &Value, result: &R) -> serde_json::Result<Encoded> {
+    return serde_json::to_vec(&Success {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })
+    .map(Encoded);
 }
 
 pub(crate) enum Incoming {
@@ -114,23 +130,16 @@ impl Responder {
         };
     }
 
-    pub(crate) fn respond(
-        &self,
-        id: &Value,
-        outcome: Result<Box<RawValue>, Failure>,
-    ) -> io::Result<()> {
-        let (result, error) = match &outcome {
-            Ok(result) => (Some(&**result), None),
-            Err(failure) => (None, Some(failure)),
+    pub(crate) fn respond(&self, id: &Value, outcome: Result<Encoded, Failure>) -> io::Result<()> {
+        let mut line = match outcome {
+            Ok(Encoded(line)) => line,
+            Err(failure) => serde_json::to_vec(&ErrorResponse {
+                jsonrpc: "2.0",
+                id,
+                error: &failure,
+            })
+            .map_err(io::Error::other)?,
         };
-
-        let message = Response {
-            jsonrpc: "2.0",
-            id,
-            result,
-            error,
-        };
-        let mut line = serde_json::to_vec(&message).map_err(io::Error::other)?;
         line.push(b'\n');
 
         let mut output = self

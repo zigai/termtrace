@@ -1,6 +1,6 @@
 //! tmux option names, hooks, and timing shared by every integration role.
 
-use std::time::Duration;
+use std::{iter, time::Duration};
 
 /// Integration version stored in [`VERSION`]; any other value disables every role.
 pub const INTEGRATION_VERSION: &str = "1";
@@ -102,6 +102,13 @@ pub const RESERVED: &[&str] = &[
     RETAIN_BYTES,
     SCOPE,
 ];
+
+pub(crate) fn backoff(steps: &'static [Duration]) -> impl Iterator<Item = Duration> {
+    return steps
+        .iter()
+        .copied()
+        .chain(iter::repeat(steps.last().copied().unwrap_or_default()));
+}
 
 /// Pane options owned by the integration and removed by disable.
 pub const PANE_MARKS: &[&str] = &[GRANDFATHERED_PID, SELECTED_PID, EXCLUDED_PID];

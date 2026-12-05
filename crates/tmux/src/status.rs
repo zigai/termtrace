@@ -2,7 +2,7 @@
 
 use crate::{
     artifact::TmuxRecordingCoverage,
-    client::{same_executable, PaneRow, TmuxClient},
+    client::{same_executable, OptionValues, PaneRow, TmuxClient},
     error::{Error, Result},
     observer::{ObserverRole, Observers},
     options,
@@ -12,8 +12,8 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
-    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
 };
 use termtrace_model::value::ByteString;
@@ -42,21 +42,42 @@ impl Integration {
     /// # Errors
     /// Returns tmux failures or malformed options.
     pub fn read(client: &TmuxClient) -> Result<Option<Self>> {
-        if client.option_text(options::VERSION)? != options::INTEGRATION_VERSION {
+        return Self::from_values(&client.options(Self::OPTIONS)?);
+    }
+
+    /// Options [`Self::from_values`] reads.
+    pub const OPTIONS: &'static [&'static str] = &[
+        options::VERSION,
+        options::TERMTRACE,
+        options::COVERAGE,
+        options::SCOPE,
+        options::OUTPUT_ROOT,
+        options::AGGREGATE_MANIFEST,
+        options::RETAIN_DAYS,
+        options::RETAIN_BYTES,
+    ];
+
+    /// Read the settings from values that include [`Self::OPTIONS`], or none when the
+    /// current integration version is not enabled.
+    ///
+    /// # Errors
+    /// Returns unread or malformed options.
+    pub fn from_values(values: &OptionValues) -> Result<Option<Self>> {
+        if values.option_text(options::VERSION)? != options::INTEGRATION_VERSION {
             return Ok(None);
         }
         return Ok(Some(Self {
-            termtrace: PathBuf::from(OsString::from_vec(client.option(options::TERMTRACE)?)),
-            coverage: client
+            termtrace: PathBuf::from(OsStr::from_bytes(values.option(options::TERMTRACE)?)),
+            coverage: values
                 .option_text(options::COVERAGE)?
                 .parse()
                 .map_err(Error::invalid)?,
-            scope: TmuxScopePolicy::from_options(client)?,
-            output_root: client
+            scope: TmuxScopePolicy::from_values(values)?,
+            output_root: values
                 .option_path(options::OUTPUT_ROOT)?
                 .ok_or_else(|| return Error::invalid("configured tmux output root is empty"))?,
-            aggregate_manifest: client.option_path(options::AGGREGATE_MANIFEST)?,
-            retention: PaneRetention::from_options(client)?,
+            aggregate_manifest: values.option_path(options::AGGREGATE_MANIFEST)?,
+            retention: PaneRetention::from_values(values)?,
         }));
     }
 }
@@ -199,7 +220,15 @@ pub struct TmuxStatusReport {
 /// # Errors
 /// Returns tmux failures or malformed options.
 pub fn observe(client: &TmuxClient) -> Result<TmuxStatusReport> {
-    let integration = Integration::read(client)?;
+    let mut names = Integration::OPTIONS.to_vec();
+    for name in PreparedTmuxSetup::OPTIONS {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+
+    let (values, default_command) = client.options_with_global(&names, "default-command")?;
+    let integration = Integration::from_values(&values)?;
     let rows = client.list_panes()?;
     let panes = classify(integration.as_ref(), &rows, |pid| {
         return integration
@@ -209,17 +238,21 @@ pub fn observe(client: &TmuxClient) -> Result<TmuxStatusReport> {
 
     let default_command_matches = match &integration {
         Some(_) => {
-            let setup = PreparedTmuxSetup::from_options(client)?;
+            let setup = PreparedTmuxSetup::from_values(&values)?;
+            let launch_command = if setup.launch_hook {
+                client.option(setup.launch_option()).ok()
+            } else {
+                Some(default_command)
+            };
 
-            client.option(setup.launch_option()).ok().as_deref()
-                == Some(setup.wrapper_command().as_bytes())
+            launch_command.as_deref() == Some(setup.wrapper_command().as_bytes())
         }
         None => false,
     };
 
     let observers = match &integration {
         Some(integration) => {
-            let identity = client.server_identity()?;
+            let identity = values.server_identity()?;
 
             Some(Observers {
                 supervisor: ObserverRole::Supervisor.holder(&integration.output_root, &identity),

@@ -2,7 +2,7 @@
 
 use crate::{
     artifact::TmuxRecordingCoverage,
-    client::{config_quote, hook_name, shell_quote, TmuxClient},
+    client::{config_quote, hook_name, shell_quote, CommandBatch, OptionValues, TmuxClient},
     error::{Error, Result},
     options::{
         self, GUARDED_HOOKS, HOOK_INDEX, INTEGRATION_VERSION, OBSERVED_HOOKS, OBSERVER_CHANNEL,
@@ -120,13 +120,13 @@ impl PaneRetention {
         return self.older_than_days.is_some() || self.max_bytes.is_some();
     }
 
-    /// Read the configured limits.
+    /// Read the configured limits from values that include both retention options.
     ///
     /// # Errors
-    /// Returns tmux failures or malformed limits.
-    pub fn from_options(client: &TmuxClient) -> Result<Self> {
+    /// Returns unread or malformed limits.
+    pub fn from_values(values: &OptionValues) -> Result<Self> {
         let limit = |name: &str| -> Result<Option<u64>> {
-            let value = client.option_text(name)?;
+            let value = values.option_text(name)?;
             if value.is_empty() {
                 return Ok(None);
             }
@@ -300,25 +300,51 @@ impl PreparedTmuxSetup {
     /// # Errors
     /// Returns missing or malformed options.
     pub fn from_options(client: &TmuxClient) -> Result<Self> {
+        return Self::from_values(&client.options(Self::OPTIONS)?);
+    }
+
+    /// Options [`Self::from_values`] reads.
+    pub const OPTIONS: &'static [&'static str] = &[
+        options::LAUNCH_HOOK,
+        options::TERMTRACE,
+        options::TMUX,
+        options::OUTPUT_ROOT,
+        options::PROFILE_MODE,
+        options::GHOSTTY_CONFIG,
+        options::COVERAGE,
+        options::AGGREGATE_MANIFEST,
+        options::CELL_WIDTH,
+        options::CELL_HEIGHT,
+        options::TERM,
+        options::SCOPE,
+        options::RETAIN_DAYS,
+        options::RETAIN_BYTES,
+    ];
+
+    /// Read the settings from values that include [`Self::OPTIONS`].
+    ///
+    /// # Errors
+    /// Returns unread, missing, or malformed options.
+    pub fn from_values(values: &OptionValues) -> Result<Self> {
         return Ok(Self {
-            launch_hook: client.option_text(options::LAUNCH_HOOK)? == "1",
-            termtrace: PathBuf::from(OsString::from_vec(client.option(options::TERMTRACE)?)),
-            tmux: PathBuf::from(OsString::from_vec(client.option(options::TMUX)?)),
-            output_root: client
+            launch_hook: values.option_text(options::LAUNCH_HOOK)? == "1",
+            termtrace: PathBuf::from(OsStr::from_bytes(values.option(options::TERMTRACE)?)),
+            tmux: PathBuf::from(OsStr::from_bytes(values.option(options::TMUX)?)),
+            output_root: values
                 .option_path(options::OUTPUT_ROOT)?
                 .ok_or_else(|| return Error::invalid("configured tmux output root is empty"))?,
-            profile_mode: client.option_text(options::PROFILE_MODE)?.parse()?,
-            ghostty_config: client.option_path(options::GHOSTTY_CONFIG)?,
-            coverage: client
+            profile_mode: values.option_text(options::PROFILE_MODE)?.parse()?,
+            ghostty_config: values.option_path(options::GHOSTTY_CONFIG)?,
+            coverage: values
                 .option_text(options::COVERAGE)?
                 .parse()
                 .map_err(Error::invalid)?,
-            aggregate_manifest: client.option_path(options::AGGREGATE_MANIFEST)?,
-            cell_width: client.parse_option(options::CELL_WIDTH)?,
-            cell_height: client.parse_option(options::CELL_HEIGHT)?,
-            term: client.option_text(options::TERM)?,
-            scope: TmuxScopePolicy::from_options(client)?,
-            retention: PaneRetention::from_options(client)?,
+            aggregate_manifest: values.option_path(options::AGGREGATE_MANIFEST)?,
+            cell_width: values.parse_option(options::CELL_WIDTH)?,
+            cell_height: values.parse_option(options::CELL_HEIGHT)?,
+            term: values.option_text(options::TERM)?,
+            scope: TmuxScopePolicy::from_values(values)?,
+            retention: PaneRetention::from_values(values)?,
         });
     }
 
@@ -513,9 +539,11 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
 
         let original_command = client.option("default-command")?;
 
-        if self.launch_hook {
-            let _ = client.output(["show-options", "-gv", LAUNCH_HOOK_OPTION])?;
-        }
+        let original_launch = if self.launch_hook {
+            Some(client.output(["show-options", "-gv", LAUNCH_HOOK_OPTION])?)
+        } else {
+            None
+        };
 
         let original_shell = client.option("default-shell")?;
         if original_shell.is_empty() {
@@ -533,7 +561,12 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
         }
 
         let installed = self
-            .install(client, &original_command, &original_shell)
+            .install(
+                client,
+                original_launch.as_deref(),
+                &original_command,
+                &original_shell,
+            )
             .and_then(|()| return grandfather_current_panes(client))
             .and_then(|()| return client.run_shell_background(&self.watchdog_command()));
         if let Err(error) = installed {
@@ -552,29 +585,31 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
     fn install(
         &self,
         client: &TmuxClient,
+        original_launch: Option<&[u8]>,
         original_command: &[u8],
         original_shell: &[u8],
     ) -> Result<()> {
-        if self.launch_hook {
-            let original = client.output(["show-options", "-gv", LAUNCH_HOOK_OPTION])?;
-            client.set_option(options::ORIGINAL_LAUNCH_HOOK, OsStr::from_bytes(&original))?;
+        let mut batch = CommandBatch::new();
+
+        if let Some(original) = original_launch {
+            batch.set_option(options::ORIGINAL_LAUNCH_HOOK, OsStr::from_bytes(original));
         }
 
-        client.set_option(
+        batch.set_option(
             options::ORIGINAL_COMMAND,
             OsStr::from_bytes(original_command),
-        )?;
-        client.set_option(options::ORIGINAL_SHELL, OsStr::from_bytes(original_shell))?;
+        );
+        batch.set_option(options::ORIGINAL_SHELL, OsStr::from_bytes(original_shell));
 
         for (name, value) in self.option_values()? {
-            client.set_option(name, OsStr::from_bytes(&value))?;
+            batch.set_option(name, OsStr::from_bytes(&value));
         }
 
         for (name, hook) in reserved_hooks() {
-            client.set_hook(name, &hook)?;
+            batch.set_hook(name, &hook);
         }
 
-        return Ok(());
+        return client.run_batch(&batch);
     }
 }
 
@@ -647,12 +682,33 @@ pub fn disable(client: &TmuxClient) -> Result<Disabled> {
 }
 
 fn remove(client: &TmuxClient, original_command: &[u8]) -> Result<()> {
-    if client.option_text(options::LAUNCH_HOOK)? == "1" {
-        let original = client.option(options::ORIGINAL_LAUNCH_HOOK)?;
-        client.set_option(LAUNCH_HOOK_OPTION, OsStr::from_bytes(&original))?;
+    let values = client.options(&[options::LAUNCH_HOOK, options::ORIGINAL_LAUNCH_HOOK])?;
+    let (launch_option, original) = if values.option_text(options::LAUNCH_HOOK)? == "1" {
+        (
+            LAUNCH_HOOK_OPTION,
+            values.option(options::ORIGINAL_LAUNCH_HOOK)?,
+        )
     } else {
-        client.set_option("default-command", OsStr::from_bytes(original_command))?;
+        ("default-command", original_command)
+    };
+
+    let mut batch = CommandBatch::new();
+    batch.set_option(launch_option, OsStr::from_bytes(original));
+
+    for (name, _) in reserved_hooks() {
+        batch.unset_hook(name);
     }
+
+    for name in options::RESERVED {
+        batch.unset_option(name);
+    }
+
+    if client.run_batch(&batch).is_ok() {
+        return Ok(());
+    }
+
+    // A failure abandons the rest of its command list, so repeat each idempotent step alone.
+    client.set_option(launch_option, OsStr::from_bytes(original))?;
 
     // Removal continues past individual failures so every remaining hook and option is cleared.
     for (name, _) in reserved_hooks() {
@@ -701,31 +757,33 @@ pub fn reserved_hooks() -> impl Iterator<Item = (&'static str, OsString)> {
 /// # Errors
 /// Returns tmux failures.
 pub fn grandfather_current_panes(client: &TmuxClient) -> Result<()> {
+    let mut batch = CommandBatch::new();
     for row in client.list_panes()? {
         if row.dead {
             continue;
         }
 
         if let Some(pid) = row.pid {
-            client.set_pane_option(
+            batch.set_pane_option(
                 &row.snapshot.pane_id,
                 options::GRANDFATHERED_PID,
                 OsStr::new(&pid.to_string()),
-            )?;
+            );
         }
     }
 
-    return Ok(());
+    return client.run_batch(&batch);
 }
 
 fn clear_pane_marks(client: &TmuxClient) -> Result<()> {
+    let mut batch = CommandBatch::new();
     for row in client.list_panes()? {
         for option in options::PANE_MARKS {
-            client.unset_pane_option(&row.snapshot.pane_id, option)?;
+            batch.unset_pane_option(&row.snapshot.pane_id, option);
         }
     }
 
-    return Ok(());
+    return client.run_batch(&batch);
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use super::{spawn_detached, RegistryService};
 use crate::{
-    client::{await_ready, original_capture_status, Readiness, Session, StopOutcome, StopRequest},
+    client::{await_ready, OriginalStatusReader, Readiness, Session, StopOutcome, StopRequest},
     Error, Result,
 };
 use std::{
@@ -312,8 +312,9 @@ impl RegistryService {
 }
 
 fn await_published_capture(predecessor: &Path, deadline: Instant) -> Result<()> {
+    let mut statuses = OriginalStatusReader::new();
     loop {
-        let status = original_capture_status(predecessor)?;
+        let status = statuses.read(predecessor)?;
         match (status.state, status.result) {
             (OriginalCaptureState::Published, Some(capture)) => {
                 let completion = read_completed(predecessor)?.ok_or_else(|| {

@@ -9,7 +9,7 @@ use crate::{
     screen::{StableCaptureOptions, StableScreenCapture},
     Error, Result,
 };
-use std::{error::Error as StdError, fmt, result::Result as StdResult, time::Duration};
+use std::{error::Error as StdError, fmt, mem, result::Result as StdResult, time::Duration};
 use termtrace_engine::diff::screen_changes;
 use termtrace_model::{
     protocol::control::{
@@ -190,8 +190,31 @@ impl Session {
     ///
     /// Returns the first failed step; steps before it were applied.
     pub fn send(&self, request: SendRequest) -> StdResult<SendOutcome, SendFailure> {
+        return self.send_sampling(request, true);
+    }
+
+    /// [`Self::send`] without sampling the rows that keep changing after a final input step
+    /// whose idle postcondition reached its deadline; [`SendOutcome::changing_rows`] is then
+    /// `None` for such a step.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failed step; steps before it were applied.
+    pub fn send_without_changing_rows(
+        &self,
+        request: SendRequest,
+    ) -> StdResult<SendOutcome, SendFailure> {
+        return self.send_sampling(request, false);
+    }
+
+    fn send_sampling(
+        &self,
+        mut request: SendRequest,
+        sample_changing_rows: bool,
+    ) -> StdResult<SendOutcome, SendFailure> {
         let send_request_id = request.guard.request_id.unwrap_or_else(Uuid::now_v7);
-        let Some((last_step, earlier_steps)) = request.steps.split_last() else {
+        let mut earlier_steps = mem::take(&mut request.steps);
+        let Some(last_step) = earlier_steps.pop() else {
             return Err(SendFailure {
                 step: 0,
                 request_id: send_request_id,
@@ -199,8 +222,8 @@ impl Session {
                 wait_atom: None,
             });
         };
-        let actor_admits_last_step =
-            earlier_steps.is_empty() && matches!(last_step, SendStep::Input(_));
+        let last_is_input = matches!(last_step, SendStep::Input(_));
+        let actor_admits_last_step = earlier_steps.is_empty() && last_is_input;
 
         let idle_needs_start_state = !actor_admits_last_step
             && matches!(
@@ -276,10 +299,14 @@ impl Session {
                 })?;
 
                 let mut typed = String::new();
-                for atom in request.steps.iter().flat_map(|step| match step {
-                    SendStep::Input(atoms) => return atoms.as_slice(),
-                    SendStep::Command(_) | SendStep::Wait(_) => return &[],
-                }) {
+                for atom in earlier_steps
+                    .iter()
+                    .chain([&last_step])
+                    .flat_map(|step| match step {
+                        SendStep::Input(atoms) => return atoms.as_slice(),
+                        SendStep::Command(_) | SendStep::Wait(_) => return &[],
+                    })
+                {
                     match atom {
                         InputAtom::Text(text) | InputAtom::Paste(text) => typed.push_str(text),
                         InputAtom::Key(chord) if chord.key == NamedKey::Enter => typed.push('\n'),
@@ -292,14 +319,14 @@ impl Session {
             _ => None,
         };
 
-        let postcondition = match &request.postcondition {
+        request.postcondition = match mem::take(&mut request.postcondition) {
             ActionCondition::Idle {
                 stable_for,
                 timeout,
                 reaction,
             } if idle_needs_start_state => ActionCondition::Idle {
-                stable_for: *stable_for,
-                timeout: *timeout,
+                stable_for,
+                timeout,
                 reaction: Reaction {
                     changed_from: start_frame
                         .as_ref()
@@ -307,16 +334,14 @@ impl Session {
                     timeout: reaction.timeout,
                 },
             },
-            postcondition => postcondition.clone(),
+            postcondition => postcondition,
         };
 
-        let request = SendRequest {
-            projection,
-            postcondition,
-            ..request.clone()
-        };
+        request.projection = projection;
 
-        for (index, step) in earlier_steps.iter().enumerate() {
+        let last = earlier_steps.len();
+
+        for (index, step) in earlier_steps.into_iter().enumerate() {
             self.send_step(
                 &request,
                 send_request_id,
@@ -327,27 +352,34 @@ impl Session {
             )?;
         }
 
-        let last = earlier_steps.len();
         let request_id = send_step_request_id(send_request_id, last);
+
+        // An input step carries the postcondition and baseline itself; a command or wait step
+        // leaves them for the check that follows it.
+        let (step_postcondition, step_baseline, check_baseline) = if last_is_input {
+            (mem::take(&mut request.postcondition), text_baseline, None)
+        } else {
+            (ActionCondition::None, None, text_baseline)
+        };
 
         let last_step = match self.send_step(
             &request,
             send_request_id,
             last,
             last_step,
-            request.postcondition.clone(),
-            text_baseline.clone(),
+            step_postcondition,
+            step_baseline,
         )? {
             StepOutcome::Command(payload) => SendLastStep::Command {
                 request_id,
                 payload,
-                postcondition: self.command_postcondition(&request, text_baseline),
+                postcondition: self.command_postcondition(&request, check_baseline),
             },
             StepOutcome::Action(outcome) => SendLastStep::Action(outcome),
             StepOutcome::Wait(frame) => SendLastStep::Wait {
                 request_id,
                 frame,
-                postcondition: self.command_postcondition(&request, text_baseline),
+                postcondition: self.command_postcondition(&request, check_baseline),
             },
         };
 
@@ -360,13 +392,14 @@ impl Session {
 
         let changing_rows = match &last_step {
             SendLastStep::Action(outcome)
-                if matches!(
-                    outcome.postcondition,
-                    ActionPostconditionResult::Idle {
-                        quality: StableCaptureQuality::Deadline,
-                        ..
-                    }
-                ) =>
+                if sample_changing_rows
+                    && matches!(
+                        outcome.postcondition,
+                        ActionPostconditionResult::Idle {
+                            quality: StableCaptureQuality::Deadline,
+                            ..
+                        }
+                    ) =>
             {
                 outcome
                     .frame()
@@ -418,7 +451,7 @@ impl Session {
         request: &SendRequest,
         send_request_id: Uuid,
         index: usize,
-        step: &SendStep,
+        step: SendStep,
         postcondition: ActionCondition,
         text_baseline: Option<TextMatchBaseline>,
     ) -> StdResult<StepOutcome, SendFailure> {
@@ -427,27 +460,17 @@ impl Session {
             request_id: Some(request_id),
             if_state: if index == 0 { request.guard.if_state.clone() } else { None },
         };
-
-        if let SendStep::Wait(predicate) = step {
-            return self.wait_step(index, request_id, predicate, request.wait_timeout);
-        }
-
         let outcome = match step {
-            SendStep::Command(command) => self
-                .control(&guard.request(command.clone()))
-                .map(|payload| return StepOutcome::Command(Box::new(payload))),
-            SendStep::Wait(_) => {
-                return Err(SendFailure {
-                    step: index,
-                    request_id,
-                    error: Box::new(client_error("wait step was not handled")),
-                    wait_atom: None,
-                });
+            SendStep::Wait(predicate) => {
+                return self.wait_step(index, request_id, predicate, request.wait_timeout);
             }
+            SendStep::Command(command) => self
+                .control(&guard.request(command))
+                .map(|payload| return StepOutcome::Command(Box::new(payload))),
             SendStep::Input(atoms) => self
                 .act_since(
                     ActRequest {
-                        atoms: atoms.clone(),
+                        atoms,
                         guard,
                         intent: request.intent.clone(),
                         pace: request.pace,
@@ -475,11 +498,11 @@ impl Session {
         &self,
         index: usize,
         request_id: Uuid,
-        predicate: &ScreenPredicate,
+        predicate: ScreenPredicate,
         timeout: Duration,
     ) -> StdResult<StepOutcome, SendFailure> {
         let outcome = self
-            .wait_screen(predicate.clone(), Duration::ZERO, timeout)
+            .wait_screen(predicate, Duration::ZERO, timeout)
             .map_err(|error| {
                 return SendFailure {
                     step: index,

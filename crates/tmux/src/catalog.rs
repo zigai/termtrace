@@ -12,7 +12,7 @@ use nix::{
     libc::{O_NOFOLLOW, O_NONBLOCK},
     unistd::geteuid,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, Row, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -225,13 +225,14 @@ impl TmuxCatalog {
         let row = self
             .connection
             .query_row(
-                "SELECT sequence,value,completed FROM tracks WHERE id=?1",
+                "SELECT t.sequence,t.value,t.completed,e.offset,e.length,e.hash FROM tracks t LEFT JOIN events e ON e.sequence=t.sequence WHERE t.id=?1",
                 [id.to_string()],
                 |row| {
                     return Ok((
                         row.get::<_, u64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, bool>(2)?,
+                        location(row, 3)?,
                     ));
                 },
             )
@@ -239,8 +240,14 @@ impl TmuxCatalog {
             .map_err(|error| return sql_error(&self.path, error))?;
 
         return row
-            .map(|(sequence, value, completed)| {
-                return self.decode_track(sequence, &value, completed);
+            .map(|(sequence, value, completed, location)| {
+                return self.decode_track(
+                    &mut self.reader(),
+                    sequence,
+                    &value,
+                    completed,
+                    location,
+                );
             })
             .transpose();
     }
@@ -257,22 +264,24 @@ impl TmuxCatalog {
     ) -> Result<Vec<TmuxTrackCatalogEntry>> {
         check_limit(limit)?;
 
-        let mut statement = self.connection.prepare("SELECT sequence,value,completed FROM tracks WHERE sequence>=?1 AND (?2=0 OR completed=0) ORDER BY sequence LIMIT ?3").map_err(|error| return sql_error(&self.path, error))?;
+        let mut statement = self.connection.prepare("SELECT t.sequence,t.value,t.completed,e.offset,e.length,e.hash FROM tracks t LEFT JOIN events e ON e.sequence=t.sequence WHERE t.sequence>=?1 AND (?2=0 OR t.completed=0) ORDER BY t.sequence LIMIT ?3").map_err(|error| return sql_error(&self.path, error))?;
         let rows = statement
             .query_map(params![from_sequence, unfinished_only, limit], |row| {
                 return Ok((
                     row.get::<_, u64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
+                    location(row, 3)?,
                 ));
             })
             .map_err(|error| return sql_error(&self.path, error))?;
 
         let mut entries = Vec::new();
         let mut bytes = 0_usize;
+        let mut reader = self.reader();
 
         for row in rows {
-            let (sequence, value, completed) =
+            let (sequence, value, completed, location) =
                 row.map_err(|error| return sql_error(&self.path, error))?;
             bytes = bytes.saturating_add(value.len());
 
@@ -282,7 +291,7 @@ impl TmuxCatalog {
                 ));
             }
 
-            entries.push(self.decode_track(sequence, &value, completed)?);
+            entries.push(self.decode_track(&mut reader, sequence, &value, completed, location)?);
         }
 
         return Ok(entries);
@@ -300,22 +309,24 @@ impl TmuxCatalog {
     ) -> Result<Vec<TmuxGapCatalogEntry>> {
         check_limit(limit)?;
 
-        let mut statement = self.connection.prepare("SELECT sequence,value,latest_sequence FROM gaps WHERE sequence>=?1 AND (?2=0 OR resolved=0) ORDER BY sequence LIMIT ?3").map_err(|error| return sql_error(&self.path, error))?;
+        let mut statement = self.connection.prepare("SELECT g.sequence,g.value,g.latest_sequence,e.offset,e.length,e.hash FROM gaps g LEFT JOIN events e ON e.sequence=g.latest_sequence WHERE g.sequence>=?1 AND (?2=0 OR g.resolved=0) ORDER BY g.sequence LIMIT ?3").map_err(|error| return sql_error(&self.path, error))?;
         let rows = statement
             .query_map(params![from_sequence, unresolved_only, limit], |row| {
                 return Ok((
                     row.get::<_, u64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, u64>(2)?,
+                    location(row, 3)?,
                 ));
             })
             .map_err(|error| return sql_error(&self.path, error))?;
 
         let mut entries = Vec::new();
         let mut bytes = 0_usize;
+        let mut reader = self.reader();
 
         for row in rows {
-            let (sequence, value, latest) =
+            let (sequence, value, latest, location) =
                 row.map_err(|error| return sql_error(&self.path, error))?;
             bytes = bytes.saturating_add(value.len());
 
@@ -327,7 +338,8 @@ impl TmuxCatalog {
 
             let gap = decode(&self.path, &value)?;
             let (TmuxEvent::CoverageGapOpened { gap: canonical }
-            | TmuxEvent::CoverageGapResolved { gap: canonical }) = self.event(latest)?.event
+            | TmuxEvent::CoverageGapResolved { gap: canonical }) =
+                reader.event(latest, location)?.event
             else {
                 return Err(Error::invalid(
                     "tmux gap index points at a non-gap journal record",
@@ -350,23 +362,15 @@ impl TmuxCatalog {
     /// # Errors
     /// Returns missing events, invalid positions, or source mismatches.
     pub fn event(&self, sequence: u64) -> Result<TmuxEventRecord> {
-        let (offset, length, hash) = self
+        let location = self
             .connection
             .query_row(
                 "SELECT offset,length,hash FROM events WHERE sequence=?1",
                 [sequence],
-                |row| {
-                    return Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, u64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ));
-                },
+                |row| return location(row, 0),
             )
             .map_err(|error| return sql_error(&self.path, error))?;
-        let mut journal = self.open_journal()?;
-
-        return self.read_event(&mut journal, sequence, offset, length, &hash);
+        return self.reader().event(sequence, location);
     }
 
     /// Visit at most `limit` consecutive committed lifecycle events from `from_sequence`,
@@ -402,27 +406,25 @@ impl TmuxCatalog {
             .map_err(|error| return sql_error(&self.path, error))?;
         let rows = statement
             .query_map(params![first, last], |row| {
-                return Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, String>(3)?,
-                ));
+                return Ok((row.get::<_, u64>(0)?, location(row, 1)?));
             })
             .map_err(|error| return sql_error(&self.path, error))?;
 
-        let mut journal = self.open_journal()?;
+        let mut reader = JournalReader {
+            catalog: self,
+            file: Some(self.open_journal()?),
+            buffer: Vec::new(),
+        };
+
         let mut expected = first;
 
         for row in rows {
-            let (sequence, offset, length, hash) =
-                row.map_err(|error| return sql_error(&self.path, error))?;
-
+            let (sequence, location) = row.map_err(|error| return sql_error(&self.path, error))?;
             if sequence != expected {
                 return Err(missing_event());
             }
 
-            let event = self.read_event(&mut journal, sequence, offset, length, &hash)?;
+            let event = reader.event(sequence, location)?;
 
             if visit(event)?.is_break() {
                 return Ok(());
@@ -454,14 +456,22 @@ impl TmuxCatalog {
         return Ok(file);
     }
 
+    fn reader(&self) -> JournalReader<'_> {
+        return JournalReader {
+            catalog: self,
+            file: None,
+            buffer: Vec::new(),
+        };
+    }
+
     fn read_event(
         &self,
         journal: &mut File,
+        bytes: &mut Vec<u8>,
         sequence: u64,
-        offset: u64,
-        length: u64,
-        hash: &str,
+        location: &EventLocation,
     ) -> Result<TmuxEventRecord> {
+        let (offset, length, hash) = (location.offset, location.length, &location.hash);
         if length > MAX_RECORD_BYTES
             || offset
                 .checked_add(length)
@@ -475,18 +485,20 @@ impl TmuxCatalog {
         journal
             .seek(SeekFrom::Start(offset))
             .map_err(|error| return Error::filesystem(&self.journal, error))?;
-        let mut bytes = Vec::new();
+
+        bytes.clear();
         journal
             .take(length)
-            .read_to_end(&mut bytes)
+            .read_to_end(bytes)
             .map_err(|error| return Error::filesystem(&self.journal, error))?;
-        let record: Record = serde_json::from_slice(&bytes)
+
+        let record: Record = serde_json::from_slice(bytes)
             .map_err(|error| return Error::json(&self.journal, error))?;
 
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != length
             || bytes.last() != Some(&b'\n')
             || record.event.sequence != sequence
-            || record.hash != hash
+            || record.hash != *hash
             || record.hash != record_hash(&record.previous_hash, &record.event)?
         {
             return Err(Error::invalid(
@@ -498,13 +510,15 @@ impl TmuxCatalog {
 
     fn decode_track(
         &self,
+        reader: &mut JournalReader<'_>,
         sequence: u64,
         value: &str,
         completed: bool,
+        location: Option<EventLocation>,
     ) -> Result<TmuxTrackCatalogEntry> {
         let track: TmuxPaneTrack = decode(&self.path, value)?;
         let linked = matches!(
-            self.event(sequence)?.event,
+            reader.event(sequence, location)?.event,
             TmuxEvent::PaneTrackLinked { track: canonical } if canonical == track
         );
 
@@ -519,6 +533,53 @@ impl TmuxCatalog {
             completed,
         });
     }
+}
+
+struct EventLocation {
+    offset: u64,
+    length: u64,
+    hash: String,
+}
+
+struct JournalReader<'catalog> {
+    catalog: &'catalog TmuxCatalog,
+    file: Option<File>,
+    buffer: Vec<u8>,
+}
+
+impl JournalReader<'_> {
+    fn event(&mut self, sequence: u64, location: Option<EventLocation>) -> Result<TmuxEventRecord> {
+        let location = location.ok_or_else(|| {
+            return sql_error(&self.catalog.path, rusqlite::Error::QueryReturnedNoRows);
+        })?;
+
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => self.catalog.open_journal()?,
+        };
+        let file = self.file.insert(file);
+
+        return self
+            .catalog
+            .read_event(file, &mut self.buffer, sequence, &location);
+    }
+}
+
+fn location(row: &Row<'_>, first: usize) -> rusqlite::Result<Option<EventLocation>> {
+    let offset = row.get::<_, Option<u64>>(first)?;
+    let length = row.get::<_, Option<u64>>(first + 1)?;
+    let hash = row.get::<_, Option<String>>(first + 2)?;
+
+    return Ok(offset
+        .zip(length)
+        .zip(hash)
+        .map(|((offset, length), hash)| {
+            return EventLocation {
+                offset,
+                length,
+                hash,
+            };
+        }));
 }
 
 fn apply_record(

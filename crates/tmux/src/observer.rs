@@ -8,7 +8,7 @@ use crate::{
     artifact::{TmuxRecordingCoverage, TmuxServerIdentity},
     client::{valid_identifier, TmuxClient},
     error::{Error, Result},
-    options::UNRECORDED_GRACE,
+    options::{backoff, UNRECORDED_GRACE},
     recording,
     scope::mark_decision,
     setup::{PaneRetention, PreparedTmuxSetup},
@@ -39,6 +39,13 @@ use std::{
 use termtrace_process::ExclusiveLock;
 
 const WATCHDOG_RESTART_BACKOFF: Duration = Duration::from_secs(2);
+
+const GUARD_POLL: &[Duration] = &[
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+];
 
 /// Observer process roles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,7 +258,7 @@ pub fn guard(client: &TmuxClient, pane: &str) -> Result<()> {
     let Ok(row) = client.pane_row(pane) else {
         return Ok(());
     };
-    let Some(pid) = row.pid else {
+    let Some(mut pid) = row.pid else {
         return Ok(());
     };
 
@@ -261,12 +268,24 @@ pub fn guard(client: &TmuxClient, pane: &str) -> Result<()> {
 
     let deadline = Instant::now() + UNRECORDED_GRACE;
 
+    let mut delays = backoff(GUARD_POLL);
+
     loop {
+        if status::is_pane_wrapper(pid, &integration.termtrace) {
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+
+        if let Some(delay) = delays.next() {
+            thread::sleep(delay);
+        }
+
         match client.pane_number::<u32>(pane, "#{pane_pid}") {
             Err(_) => return Ok(()),
-            Ok(pid) if status::is_pane_wrapper(pid, &integration.termtrace) => return Ok(()),
-            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(_) => break,
+            Ok(current) => pid = current,
         }
     }
 
@@ -358,7 +377,10 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
     };
 
     loop {
-        let Ok(Some(integration)) = Integration::read(client) else {
+        let Ok(values) = client.options(Integration::OPTIONS) else {
+            return Ok(());
+        };
+        let Ok(Some(integration)) = Integration::from_values(&values) else {
             return Ok(());
         };
 
@@ -370,7 +392,9 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
         });
 
         if let Some(path) = &integration.aggregate_manifest
-            && let Err(error) = recording::refresh_from(path, client, &rows, &panes)
+            && let Err(error) = values.server_identity().and_then(|current| {
+                return recording::refresh_from(path, current, &rows, &panes);
+            })
         {
             tracing::warn!(%error, "could not refresh aggregate tmux manifest");
         }

@@ -14,18 +14,20 @@ pub(crate) mod testing;
 pub(crate) mod tmux;
 
 use crate::failure::Failure;
+use crate::protocol::{self, Encoded};
 use crate::server::Call;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::value::{to_raw_value, RawValue};
+use serde_json::value::RawValue;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const INITIALIZE: &str = "initialize";
 
-type Invoke = dyn Fn(&Call<'_>, &RawValue) -> Result<Box<RawValue>, Failure> + Send + Sync;
+type Invoke = dyn Fn(&Call<'_>, &RawValue, &Value) -> Result<Encoded, Failure> + Send + Sync;
 
 /// One callable method and the schemas of its params and result.
 pub(crate) struct Entry {
@@ -47,12 +49,12 @@ fn method<P, R>(
     P: DeserializeOwned + JsonSchema + 'static,
     R: Serialize + JsonSchema + 'static,
 {
-    let invoke = move |context: &Call<'_>, params: &RawValue| {
+    let invoke = move |context: &Call<'_>, params: &RawValue, id: &Value| {
         let params: P = serde_json::from_str(params.get())
             .map_err(|error| return Failure::invalid_params(format!("{name}: {error}")))?;
         let result = call(context, params)?;
 
-        return to_raw_value(&result)
+        return protocol::encode(id, &result)
             .map_err(|error| return Failure::internal(format!("{name}: {error}")));
     };
     let entry = Entry {

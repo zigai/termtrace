@@ -5,7 +5,7 @@ use termtrace_engine::registry::SessionRegistry;
 use termtrace_model::artifact::original::{original_capture_status_path, OriginalCaptureStatus};
 use termtrace_model::protocol::control::ClockSample;
 use termtrace_model::value::path_bytes::PathValue;
-use termtrace_sdk::session::{original_capture_status, SessionStatus};
+use termtrace_sdk::session::{original_capture_status, SessionStatus, SessionTarget};
 use uuid::Uuid;
 
 pub(in crate::cli) fn run_status(
@@ -229,8 +229,8 @@ pub(in crate::cli) fn run_stop(
     response: &mut ResponseWriter,
     arguments: StopArgs,
 ) -> Result<ExitCode> {
-    let requested_session = arguments.session.clone();
-    let resolved = resolve_session(arguments.session)?;
+    let target = SessionTarget::parse(arguments.session.as_os_str()).into_diagnostic()?;
+    let resolved = target.locate().into_diagnostic()?;
     if !matches!(resolved.phase, SessionPhase::Live | SessionPhase::Completed) {
         return write_session_lifecycle(response, &resolved, "stop", ExitCode::FAILURE);
     }
@@ -278,7 +278,7 @@ pub(in crate::cli) fn run_stop(
         StopOutcome::Completed { completion } => (
             serde_json::to_value(&StoppedResponse {
                 kind: "stopped",
-                alias: stopped_alias(&requested_session, &resolved.path),
+                alias: stopped_alias(target, &arguments.session),
                 session: path_value(&resolved.path),
                 session_id: completion.session_id,
                 exit_code: completion.exit_code,
@@ -317,13 +317,10 @@ struct StoppedResponse {
     signal: Option<String>,
 }
 
-/// The registry name bound to `session` when the command was given that name.
-fn stopped_alias(requested: &Path, session: &Path) -> Option<String> {
-    let name = requested.to_str()?;
-    let entry = SessionRegistry::open_default().ok()?.resolve(name).ok()?;
-
-    if entry.session_path() != session {
+/// The registry name the command was given verbatim, which located the stopped session.
+fn stopped_alias(target: SessionTarget, requested: &Path) -> Option<String> {
+    let SessionTarget::Name(name) = target else {
         return None;
-    }
-    return Some(entry.alias);
+    };
+    return (requested.as_os_str() == name.as_str()).then_some(name);
 }

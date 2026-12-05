@@ -65,6 +65,10 @@ impl Recording {
         return self.lifecycle.path();
     }
 
+    pub(crate) fn view(&self) -> Session {
+        return self.lifecycle.lifecycle_observer();
+    }
+
     /// Hand the session to test finalization; a stopped or detached recording yields its
     /// lifecycle observer.
     pub(crate) fn take_for_finalization(&self) -> Session {

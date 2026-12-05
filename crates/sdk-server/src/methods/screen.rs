@@ -21,12 +21,34 @@ use termtrace_sdk::screen::{
 /// The schema is the inner type's own, which marks itself as carrying a frame.
 pub(crate) struct Captured<T> {
     details: T,
-    frame: ScreenFrame,
+    frame: CapturedFrame<T>,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the owned frame would allocate only to shrink a short-lived response"
+)]
+enum CapturedFrame<T> {
+    Owned(ScreenFrame),
+    // The details hold the frame without serializing it.
+    Inside(fn(&T) -> &ScreenFrame),
 }
 
 impl<T> Captured<T> {
     pub(crate) const fn new(details: T, frame: ScreenFrame) -> Self {
-        return Self { details, frame };
+        return Self {
+            details,
+            frame: CapturedFrame::Owned(frame),
+        };
+    }
+}
+
+impl Captured<StableScreenCapture> {
+    pub(crate) const fn stable(capture: StableScreenCapture) -> Self {
+        return Self {
+            details: capture,
+            frame: CapturedFrame::Inside(|capture| return &capture.frame),
+        };
     }
 }
 
@@ -39,9 +61,14 @@ impl<T: Serialize> Serialize for Captured<T> {
             frame: &'value ScreenFrame,
         }
 
+        let frame = match &self.frame {
+            CapturedFrame::Owned(frame) => frame,
+            CapturedFrame::Inside(frame) => frame(&self.details),
+        };
+
         return Flat {
             details: &self.details,
-            frame: &self.frame,
+            frame,
         }
         .serialize(serializer);
     }
@@ -81,13 +108,13 @@ pub(crate) struct ResolvedState {
 }
 
 impl ResolvedState {
-    pub(crate) fn of(frame: &ScreenFrame) -> Self {
+    pub(crate) fn of(frame: ScreenFrame) -> Self {
         return Self {
             hash: frame.state_hash.clone(),
-            text: frame_text(frame),
+            text: frame_text(&frame),
             cursor_row: frame.cursor.row.unwrap_or(0),
             cursor_col: frame.cursor.column.unwrap_or(0),
-            frame: frame.clone(),
+            frame,
         };
     }
 }
@@ -299,7 +326,7 @@ fn capture_stable(
         .capture_stable(options)
         .map_err(|error| return Failure::sdk(&error))?;
 
-    return Ok(Captured::new(capture.clone(), capture.frame));
+    return Ok(Captured::stable(capture));
 }
 
 fn wait_for(call: &Call<'_>, params: WaitForParams) -> Result<Captured<ScreenWaitResult>, Failure> {
@@ -349,7 +376,7 @@ fn wait_for_text(call: &Call<'_>, params: WaitForTextParams) -> Result<ResolvedS
             params.pattern
         )));
     }
-    return Ok(ResolvedState::of(&outcome.frame));
+    return Ok(ResolvedState::of(outcome.frame));
 }
 
 fn wait_for_idle(call: &Call<'_>, params: WaitForIdleParams) -> Result<ResolvedState, Failure> {
@@ -362,6 +389,6 @@ fn wait_for_idle(call: &Call<'_>, params: WaitForIdleParams) -> Result<ResolvedS
         .session
         .attach(call)?
         .capture_stable(options)
-        .map(|capture| return ResolvedState::of(&capture.frame))
+        .map(|capture| return ResolvedState::of(capture.frame))
         .map_err(|error| return Failure::sdk(&error));
 }

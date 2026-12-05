@@ -4,7 +4,7 @@ use super::{
     frame::{is_png, Scratch},
     frame_video::{
         filesystem, invalid, output_scratch, render_error, render_pane, Decoder, Encoder, Encoding,
-        PaneRequest, Previews,
+        Pane, PaneRequest, Previews,
     },
     ArtifactService,
 };
@@ -12,8 +12,10 @@ use crate::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
+    fmt, panic,
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 use termtrace_model::{
@@ -23,7 +25,7 @@ use termtrace_model::{
     },
     value::ExactPath,
 };
-use termtrace_render::{compose_video_frame, plan_video_compare, VideoPaneSpec};
+use termtrace_render::{compose_video_frame, plan_video_compare, VideoFrame, VideoPaneSpec};
 
 const COMPARE_VIDEO_RENDERER: &str = "termtrace-compare-video-v1";
 
@@ -141,39 +143,41 @@ impl ArtifactService {
             .hold_end_ms
             .map_or(Duration::ZERO, Duration::from_millis);
 
-        let before_pane = render_pane(
-            binary,
-            &PaneRequest {
-                session: before,
-                from: markers.a_from.as_deref(),
-                to: markers.a_to.as_deref(),
-                trim_idle: false,
-                hold_start,
-                hold_end,
-                requested_dpi: settings.frame.dpi,
-                fps: encoding.source_fps,
-            },
-            &scratch.0,
-            "before.mp4",
-            progress,
-        )?;
+        let before_request = PaneRequest {
+            session: before,
+            from: markers.a_from.as_deref(),
+            to: markers.a_to.as_deref(),
+            trim_idle: false,
+            hold_start,
+            hold_end,
+            requested_dpi: settings.frame.dpi,
+            fps: encoding.source_fps,
+        };
 
-        let after_pane = render_pane(
-            binary,
-            &PaneRequest {
-                session: after,
-                from: markers.b_from.as_deref(),
-                to: markers.b_to.as_deref(),
-                trim_idle: false,
-                hold_start,
-                hold_end,
-                requested_dpi: settings.frame.dpi,
-                fps: encoding.source_fps,
-            },
-            &scratch.0,
-            "after.mp4",
-            progress,
-        )?;
+        let after_request = PaneRequest {
+            session: after,
+            from: markers.b_from.as_deref(),
+            to: markers.b_to.as_deref(),
+            trim_idle: false,
+            hold_start,
+            hold_end,
+            requested_dpi: settings.frame.dpi,
+            fps: encoding.source_fps,
+        };
+        let (before_pane, after_pane) = if distinct_sessions(before, after) {
+            render_panes_concurrently(
+                binary,
+                &before_request,
+                &after_request,
+                &scratch.0,
+                progress,
+            )?
+        } else {
+            (
+                render_pane(binary, &before_request, &scratch.0, "before.mp4", progress)?,
+                render_pane(binary, &after_request, &scratch.0, "after.mp4", progress)?,
+            )
+        };
 
         if before_pane.dpi != after_pane.dpi {
             return Err(invalid(format!(
@@ -210,15 +214,24 @@ impl ArtifactService {
             .join(format!("result.{}", encoding.format.extension()));
 
         let mut encoder = Encoder::start(&result, plan.width(), plan.height(), &encoding)?;
+        let mut composed: Option<((u64, u64), VideoFrame)> = None;
 
         for index in 0..frames {
             let source = encoding.source_index(index);
-            let before_frame = before_decoder.frame(source)?;
-            let after_frame = after_decoder.frame(source)?;
-            let composed =
-                compose_video_frame(&plan, before_frame, after_frame).map_err(render_error)?;
-            encoder.write(composed.rgba())?;
-            previews.write(index, &composed)?;
+            let versions = (
+                before_decoder.advance(source)?,
+                after_decoder.advance(source)?,
+            );
+            let frame = match composed.take() {
+                Some((cached, frame)) if cached == versions => frame,
+                _ => {
+                    compose_video_frame(&plan, before_decoder.current()?, after_decoder.current()?)
+                        .map_err(render_error)?
+                }
+            };
+            encoder.write(frame.rgba())?;
+            previews.write(index, &frame)?;
+            composed = Some((versions, frame));
         }
 
         encoder.finish()?;
@@ -248,4 +261,54 @@ impl ArtifactService {
             b_to: markers.b_to.clone(),
         });
     }
+}
+
+// Two captures of one session would race on its shared replay index, so only distinct
+// sessions render concurrently.
+fn distinct_sessions(before: &Path, after: &Path) -> bool {
+    return match (fs_err::canonicalize(before), fs_err::canonicalize(after)) {
+        (Ok(before), Ok(after)) => before != after,
+        _ => false,
+    };
+}
+
+// The caller's progress sink stays on this thread: the `before` worker forwards its lines here,
+// and they are relayed between the `after` pane's own lines and while waiting for the worker.
+fn render_panes_concurrently(
+    binary: &Path,
+    before: &PaneRequest<'_>,
+    after: &PaneRequest<'_>,
+    scratch: &Path,
+    progress: &mut dyn FnMut(fmt::Arguments<'_>),
+) -> Result<(Pane, Pane)> {
+    let (sender, receiver) = mpsc::channel::<String>();
+
+    return thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let mut forward = |line: fmt::Arguments<'_>| {
+                let _sent = sender.send(line.to_string());
+            };
+            return render_pane(binary, before, scratch, "before.mp4", &mut forward);
+        });
+
+        let after_pane = {
+            let mut relay = |line: fmt::Arguments<'_>| {
+                for queued in receiver.try_iter() {
+                    progress(format_args!("{queued}"));
+                }
+                progress(line);
+            };
+            render_pane(binary, after, scratch, "after.mp4", &mut relay)
+        };
+
+        for queued in &receiver {
+            progress(format_args!("{queued}"));
+        }
+
+        let before_pane = match worker.join() {
+            Ok(pane) => pane,
+            Err(panic) => panic::resume_unwind(panic),
+        };
+        return Ok((before_pane?, after_pane?));
+    });
 }

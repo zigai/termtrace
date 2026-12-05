@@ -4,7 +4,6 @@ use crate::failure::Failure;
 use crate::server::Call;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use termtrace_model::protocol::control::{PointerOperation, ProcessSignal};
 use termtrace_model::terminal::diff::ScreenChanges;
 use termtrace_model::terminal::screen::ScreenFrame;
@@ -40,21 +39,20 @@ impl SessionRef {
         call: &Call<'_>,
         failure: impl FnOnce(&termtrace_sdk::Error) -> Failure,
     ) -> Result<Session, Failure> {
-        let path = self.path(call)?;
+        if let Some(recording) = &self.recording {
+            let recording = call.server.recordings.get(recording)?;
+            recording.ensure_active()?;
+
+            // The recording's own session is already canonical and validated.
+            if self.path.0 == recording.path() {
+                return Ok(recording.view());
+            }
+        }
 
         return call
             .terminal()?
-            .attach(path)
+            .attach(&self.path.0)
             .map_err(|error| return failure(&error));
-    }
-
-    /// The session directory, once an owning recording is known to be active.
-    pub(crate) fn path(&self, call: &Call<'_>) -> Result<&Path, Failure> {
-        if let Some(recording) = &self.recording {
-            call.server.recordings.get(recording)?.ensure_active()?;
-        }
-
-        return Ok(&self.path.0);
     }
 }
 
@@ -323,7 +321,7 @@ fn send(call: &Call<'_>, params: SendParams) -> Result<SendResult, Failure> {
         return Failure::mutation(error, send_request_id);
     })?;
     let outcome = session
-        .send(request)
+        .send_without_changing_rows(request)
         .map_err(|failure| return Failure::send(failure, send_request_id))?;
 
     return send_result(send_request_id, last_step, outcome);
@@ -351,7 +349,7 @@ fn send_result(
             let postcondition = postcondition.map(|postcondition| {
                 return Box::new(match *postcondition {
                     CommandPostcondition::Idle(Ok(capture)) => CommandCheck::Idle {
-                        capture: Some(Box::new(Captured::new(capture.clone(), capture.frame))),
+                        capture: Some(Box::new(Captured::stable(capture))),
                         error: None,
                     },
                     CommandPostcondition::Idle(Err(error)) => CommandCheck::Idle {
@@ -387,7 +385,7 @@ fn send_result(
             let postcondition = postcondition.map(|postcondition| {
                 return Box::new(match *postcondition {
                     CommandPostcondition::Idle(Ok(capture)) => CommandCheck::Idle {
-                        capture: Some(Box::new(Captured::new(capture.clone(), capture.frame))),
+                        capture: Some(Box::new(Captured::stable(capture))),
                         error: None,
                     },
                     CommandPostcondition::Idle(Err(error)) => CommandCheck::Idle {

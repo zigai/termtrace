@@ -661,6 +661,27 @@ impl QueryResult {
     pub fn frame(&self) -> &Arc<ScreenFrame> {
         return &self.frame;
     }
+
+    // Evaluation depends only on the semantic state and projection, so a frame with the same
+    // state hash and projection yields the same matches.
+    pub(super) fn with_frame(&self, frame: &Arc<ScreenFrame>) -> Self {
+        let matches: Vec<ScreenMatch> = self
+            .matches
+            .iter()
+            .map(|screen_match| {
+                return ScreenMatch {
+                    frame: Arc::clone(frame),
+                    ..screen_match.clone()
+                };
+            })
+            .collect();
+
+        return Self {
+            frame: Arc::clone(frame),
+            spec: self.spec.clone(),
+            matches: Arc::from(matches),
+        };
+    }
 }
 
 fn multiple_matches(
@@ -694,20 +715,26 @@ fn bounded_text(text: &str) -> (String, bool) {
 }
 
 // The evaluator is implemented below the public model so its scratch representation never leaks.
-struct LogicalCell {
+struct LogicalCell<'frame> {
     row: u16,
     column: u16,
     end_column: u16,
-    grapheme: String,
+    grapheme: &'frame str,
     wide_kind: WideKind,
-    appearance: ScreenAppearance,
+    appearance: &'frame ScreenAppearance,
 }
 
-struct LogicalRow {
+struct LogicalRow<'frame> {
     row: u16,
     soft_wrapped: bool,
     wrap_continuation: bool,
-    cells: Vec<LogicalCell>,
+    cells: Vec<LogicalCell<'frame>>,
+}
+
+struct MatchContext<'query> {
+    frame: &'query Arc<ScreenFrame>,
+    spec: &'query LocatorSpec,
+    query: QueryDescription,
 }
 
 #[derive(Default)]
@@ -837,8 +864,13 @@ pub(super) fn evaluate(
         });
     }
 
-    let rows = logical_rows(&frame)?;
-    let mut matches = evaluate_rows(&frame, rows, &spec)?;
+    let rows = logical_rows(&frame, &spec)?;
+    let context = MatchContext {
+        frame: &frame,
+        spec: &spec,
+        query: spec.description(),
+    };
+    let mut matches = evaluate_rows(&context, rows)?;
     matches.sort_by_key(|screen_match| {
         return screen_match.ranges.first().copied().unwrap_or(MatchRange {
             row: u16::MAX,
@@ -855,17 +887,13 @@ pub(super) fn evaluate(
 }
 
 fn evaluate_rows(
-    frame: &Arc<ScreenFrame>,
-    rows: Vec<LogicalRow>,
-    spec: &LocatorSpec,
+    context: &MatchContext<'_>,
+    rows: Vec<LogicalRow<'_>>,
 ) -> Result<Vec<ScreenMatch>, QueryError> {
+    let spec = context.spec;
     let mut output: Vec<ScreenMatch> = Vec::new();
     let mut budget = QueryBudget::default();
-    let grouped_rows = if spec.cross_soft_wraps && spec.matcher.is_some() {
-        soft_wrap_groups(rows)
-    } else {
-        rows
-    };
+    let grouped_rows = if groups_soft_wraps(spec) { soft_wrap_groups(rows) } else { rows };
 
     for row in &grouped_rows {
         let selected: Vec<usize> = row
@@ -886,10 +914,9 @@ fn evaluate_rows(
         match &spec.matcher {
             Some(TextMatcher::Literal { text, kind }) => {
                 evaluate_literal(
-                    frame,
+                    context,
                     row,
                     &selected,
-                    spec,
                     text,
                     *kind,
                     &mut output,
@@ -897,10 +924,10 @@ fn evaluate_rows(
                 )?;
             }
             Some(TextMatcher::NativeRegex { regex, .. }) => {
-                evaluate_regex(frame, row, &selected, spec, regex, &mut output, &mut budget)?;
+                evaluate_regex(context, row, &selected, regex, &mut output, &mut budget)?;
             }
             None => {
-                evaluate_style_ranges(frame, row, &selected, spec, &mut output, &mut budget)?;
+                evaluate_style_ranges(context, row, &selected, &mut output, &mut budget)?;
             }
         }
     }
@@ -908,8 +935,12 @@ fn evaluate_rows(
     return Ok(output);
 }
 
-fn soft_wrap_groups(rows: Vec<LogicalRow>) -> Vec<LogicalRow> {
-    let mut groups: Vec<LogicalRow> = Vec::new();
+fn groups_soft_wraps(spec: &LocatorSpec) -> bool {
+    return spec.cross_soft_wraps && spec.matcher.is_some();
+}
+
+fn soft_wrap_groups(rows: Vec<LogicalRow<'_>>) -> Vec<LogicalRow<'_>> {
+    let mut groups: Vec<LogicalRow<'_>> = Vec::new();
     for mut row in rows {
         if let Some(previous) = groups.last_mut()
             && previous.soft_wrapped
@@ -926,13 +957,13 @@ fn soft_wrap_groups(rows: Vec<LogicalRow>) -> Vec<LogicalRow> {
     return groups;
 }
 
-fn selected_text(row: &LogicalRow, selected: &[usize]) -> (String, Vec<(usize, usize, usize)>) {
+fn selected_text(row: &LogicalRow<'_>, selected: &[usize]) -> (String, Vec<(usize, usize, usize)>) {
     let mut text = String::new();
     let mut boundaries: Vec<(usize, usize, usize)> = Vec::with_capacity(selected.len());
     for index in selected {
         if let Some(cell) = row.cells.get(*index) {
             let start = text.len();
-            text.push_str(&cell.grapheme);
+            text.push_str(cell.grapheme);
             boundaries.push((start, text.len(), *index));
         }
     }
@@ -941,10 +972,9 @@ fn selected_text(row: &LogicalRow, selected: &[usize]) -> (String, Vec<(usize, u
 }
 
 fn evaluate_literal(
-    frame: &Arc<ScreenFrame>,
-    row: &LogicalRow,
+    context: &MatchContext<'_>,
+    row: &LogicalRow<'_>,
     selected: &[usize],
-    spec: &LocatorSpec,
     needle: &str,
     kind: TextMatchKind,
     output: &mut Vec<ScreenMatch>,
@@ -954,49 +984,51 @@ fn evaluate_literal(
 
     if kind == TextMatchKind::Exact {
         if haystack == needle {
-            push_byte_match(
-                frame,
-                row,
-                &boundaries,
-                spec,
-                0,
-                haystack.len(),
-                output,
-                budget,
-            )?;
+            push_byte_match(context, row, &boundaries, 0, haystack.len(), output, budget)?;
         }
 
         return Ok(());
     }
 
-    for (start, _, _) in &boundaries {
-        if !haystack
-            .get(*start..)
-            .is_some_and(|suffix| return suffix.starts_with(needle))
+    // Every grapheme boundary is a candidate start, so occurrences may overlap.
+    let mut position = 0usize;
+
+    while let Some(offset) = haystack
+        .get(position..)
+        .and_then(|suffix| return suffix.find(needle))
+    {
+        let start = position.saturating_add(offset);
+        if boundaries
+            .binary_search_by_key(&start, |(cell_start, _, _)| return *cell_start)
+            .is_ok()
         {
-            continue;
+            push_byte_match(
+                context,
+                row,
+                &boundaries,
+                start,
+                start.saturating_add(needle.len()),
+                output,
+                budget,
+            )?;
         }
 
-        push_byte_match(
-            frame,
-            row,
-            &boundaries,
-            spec,
-            *start,
-            start.saturating_add(needle.len()),
-            output,
-            budget,
-        )?;
+        let Some(next) = haystack
+            .get(start..)
+            .and_then(|suffix| return suffix.chars().next())
+        else {
+            break;
+        };
+        position = start.saturating_add(next.len_utf8());
     }
 
     return Ok(());
 }
 
 fn evaluate_regex(
-    frame: &Arc<ScreenFrame>,
-    row: &LogicalRow,
+    context: &MatchContext<'_>,
+    row: &LogicalRow<'_>,
     selected: &[usize],
-    spec: &LocatorSpec,
     regex: &Regex,
     output: &mut Vec<ScreenMatch>,
     budget: &mut QueryBudget,
@@ -1011,10 +1043,9 @@ fn evaluate_regex(
         }
 
         push_byte_match(
-            frame,
+            context,
             row,
             &boundaries,
-            spec,
             regex_match.start(),
             regex_match.end(),
             output,
@@ -1026,10 +1057,9 @@ fn evaluate_regex(
 }
 
 fn push_byte_match(
-    frame: &Arc<ScreenFrame>,
-    row: &LogicalRow,
+    context: &MatchContext<'_>,
+    row: &LogicalRow<'_>,
     boundaries: &[(usize, usize, usize)],
-    spec: &LocatorSpec,
     start: usize,
     end: usize,
     output: &mut Vec<ScreenMatch>,
@@ -1044,7 +1074,7 @@ fn push_byte_match(
         return row
             .cells
             .get(*index)
-            .is_some_and(|cell| return style_matches(spec.style.as_ref(), cell));
+            .is_some_and(|cell| return style_matches(context.spec.style.as_ref(), cell));
     }) {
         return Ok(());
     }
@@ -1056,12 +1086,12 @@ fn push_byte_match(
             return total.saturating_add(cell.grapheme.len());
         });
     budget.charge_match(matched_boundaries.len(), text_bytes)?;
-    let cells: Vec<&LogicalCell> = matched_boundaries
+    let cells: Vec<&LogicalCell<'_>> = matched_boundaries
         .iter()
         .filter_map(|(_, _, index)| return row.cells.get(*index))
         .collect();
 
-    return push_match(output, make_match(frame, spec, &cells));
+    return push_match(output, make_match(context, &cells));
 }
 
 fn matched_boundary_range(
@@ -1085,14 +1115,15 @@ fn matched_boundary_range(
 }
 
 fn evaluate_style_ranges(
-    frame: &Arc<ScreenFrame>,
-    row: &LogicalRow,
+    context: &MatchContext<'_>,
+    row: &LogicalRow<'_>,
     selected: &[usize],
-    spec: &LocatorSpec,
     output: &mut Vec<ScreenMatch>,
     budget: &mut QueryBudget,
 ) -> Result<(), QueryError> {
-    let mut run: Vec<&LogicalCell> = Vec::new();
+    let style = context.spec.style.as_ref();
+    let mut run: Vec<&LogicalCell<'_>> = Vec::new();
+
     for index in selected {
         let Some(cell) = row.cells.get(*index) else {
             continue;
@@ -1103,32 +1134,31 @@ fn evaluate_style_ranges(
         let contiguous = run
             .last()
             .is_none_or(|previous| return previous.end_column == cell.column);
-        if style_matches(spec.style.as_ref(), cell) && contiguous {
+        if style_matches(style, cell) && contiguous {
             run.push(cell);
             continue;
         }
 
         if !run.is_empty() {
-            charge_and_push_match(frame, spec, &run, output, budget)?;
+            charge_and_push_match(context, &run, output, budget)?;
             run.clear();
         }
 
-        if style_matches(spec.style.as_ref(), cell) {
+        if style_matches(style, cell) {
             run.push(cell);
         }
     }
 
     if !run.is_empty() {
-        charge_and_push_match(frame, spec, &run, output, budget)?;
+        charge_and_push_match(context, &run, output, budget)?;
     }
 
     return Ok(());
 }
 
 fn charge_and_push_match(
-    frame: &Arc<ScreenFrame>,
-    spec: &LocatorSpec,
-    cells: &[&LogicalCell],
+    context: &MatchContext<'_>,
+    cells: &[&LogicalCell<'_>],
     output: &mut Vec<ScreenMatch>,
     budget: &mut QueryBudget,
 ) -> Result<(), QueryError> {
@@ -1137,7 +1167,7 @@ fn charge_and_push_match(
     });
     budget.charge_match(cells.len(), text_bytes)?;
 
-    return push_match(output, make_match(frame, spec, cells));
+    return push_match(output, make_match(context, cells));
 }
 
 fn push_match(output: &mut Vec<ScreenMatch>, screen_match: ScreenMatch) -> Result<(), QueryError> {
@@ -1152,11 +1182,11 @@ fn push_match(output: &mut Vec<ScreenMatch>, screen_match: ScreenMatch) -> Resul
     return Ok(());
 }
 
-fn style_matches(filter: Option<&StyleFilter>, cell: &LogicalCell) -> bool {
-    return filter.is_none_or(|filter| return filter.matches(&cell.appearance, cell.wide_kind));
+fn style_matches(filter: Option<&StyleFilter>, cell: &LogicalCell<'_>) -> bool {
+    return filter.is_none_or(|filter| return filter.matches(cell.appearance, cell.wide_kind));
 }
 
-fn cell_in_region(cell: &LogicalCell, region: Option<ScreenRegion>) -> bool {
+fn cell_in_region(cell: &LogicalCell<'_>, region: Option<ScreenRegion>) -> bool {
     return region.is_none_or(|region| {
         return cell.row >= region.top
             && cell.row < region.bottom
@@ -1165,7 +1195,7 @@ fn cell_in_region(cell: &LogicalCell, region: Option<ScreenRegion>) -> bool {
     });
 }
 
-fn make_match(frame: &Arc<ScreenFrame>, spec: &LocatorSpec, cells: &[&LogicalCell]) -> ScreenMatch {
+fn make_match(context: &MatchContext<'_>, cells: &[&LogicalCell<'_>]) -> ScreenMatch {
     let mut ranges: Vec<MatchRange> = Vec::new();
 
     for cell in cells {
@@ -1185,10 +1215,7 @@ fn make_match(frame: &Arc<ScreenFrame>, spec: &LocatorSpec, cells: &[&LogicalCel
     }
 
     let ranges: Arc<[MatchRange]> = Arc::from(ranges);
-    let text: String = cells
-        .iter()
-        .map(|cell| return cell.grapheme.as_str())
-        .collect();
+    let text: String = cells.iter().map(|cell| return cell.grapheme).collect();
     let covered_cells: Vec<MatchedCell> = cells
         .iter()
         .take(MAX_COVERED_CELLS)
@@ -1197,7 +1224,7 @@ fn make_match(frame: &Arc<ScreenFrame>, spec: &LocatorSpec, cells: &[&LogicalCel
                 row: cell.row,
                 column: cell.column,
                 width: if cell.wide_kind == WideKind::Wide { 2 } else { 1 },
-                grapheme: cell.grapheme.clone(),
+                grapheme: cell.grapheme.to_owned(),
                 wide_kind: cell.wide_kind,
                 appearance: cell.appearance.clone(),
             };
@@ -1205,55 +1232,131 @@ fn make_match(frame: &Arc<ScreenFrame>, spec: &LocatorSpec, cells: &[&LogicalCel
         .collect();
 
     return ScreenMatch {
-        frame: Arc::clone(frame),
+        frame: Arc::clone(context.frame),
         ranges,
         text: Arc::from(text),
         covered_cells: Arc::from(covered_cells),
         omitted_cell_count: cells.len().saturating_sub(MAX_COVERED_CELLS),
-        query: spec.description(),
+        query: context.query.clone(),
     };
 }
 
-// Kept as one narrow adapter over the authoritative rich-frame representation.
-fn logical_rows(frame: &ScreenFrame) -> Result<Vec<LogicalRow>, QueryError> {
-    if matches!(&frame.data, ScreenFrameContent::Text { .. }) {
-        return Err(QueryError::InsufficientFrameDetail {
-            reason: "text detail has no authoritative cell-to-column or appearance map".to_owned(),
+// Kept as one narrow adapter over the authoritative rich-frame representation. Rows outside the
+// specification's scope are dropped up front unless soft-wrap grouping could pull them in.
+fn logical_rows<'frame>(
+    frame: &'frame ScreenFrame,
+    spec: &LocatorSpec,
+) -> Result<Vec<LogicalRow<'frame>>, QueryError> {
+    let filter_rows = !groups_soft_wraps(spec);
+    let in_scope = |row: u16| {
+        return !filter_rows
+            || (spec.row.is_none_or(|expected| return expected == row)
+                && spec
+                    .region
+                    .is_none_or(|region| return row >= region.top && row < region.bottom));
+    };
+
+    let mut rows: Vec<LogicalRow<'frame>> = Vec::new();
+
+    match &frame.data {
+        ScreenFrameContent::Text { .. } => {
+            return Err(QueryError::InsufficientFrameDetail {
+                reason: "text detail has no authoritative cell-to-column or appearance map"
+                    .to_owned(),
+            });
+        }
+        ScreenFrameContent::None => {}
+        ScreenFrameContent::Spans { rows: span_rows } => {
+            for span_row in span_rows
+                .iter()
+                .filter(|span_row| return in_scope(span_row.row))
+            {
+                let header = LogicalRow {
+                    row: span_row.row,
+                    soft_wrapped: span_row.soft_wrapped,
+                    wrap_continuation: span_row.wrap_continuation,
+                    cells: Vec::new(),
+                };
+
+                for span in &span_row.spans {
+                    for (offset, cell) in span.cells.iter().enumerate() {
+                        let column = span
+                            .start_column
+                            .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
+                        push_logical_cell(
+                            &mut rows,
+                            &header,
+                            column,
+                            &cell.grapheme,
+                            cell.wide_kind,
+                            &span.appearance,
+                        );
+                    }
+                }
+            }
+        }
+        ScreenFrameContent::Cells { rows: cell_rows } => {
+            for cell_row in cell_rows
+                .iter()
+                .filter(|cell_row| return in_scope(cell_row.row))
+            {
+                let header = LogicalRow {
+                    row: cell_row.row,
+                    soft_wrapped: cell_row.soft_wrapped,
+                    wrap_continuation: cell_row.wrap_continuation,
+                    cells: Vec::new(),
+                };
+                for cell in &cell_row.cells {
+                    push_logical_cell(
+                        &mut rows,
+                        &header,
+                        cell.column,
+                        &cell.grapheme,
+                        cell.wide_kind,
+                        &cell.appearance,
+                    );
+                }
+            }
+        }
+    }
+
+    return Ok(rows);
+}
+
+fn push_logical_cell<'frame>(
+    rows: &mut Vec<LogicalRow<'frame>>,
+    header: &LogicalRow<'frame>,
+    column: u16,
+    grapheme: &'frame str,
+    wide_kind: WideKind,
+    appearance: &'frame ScreenAppearance,
+) {
+    if rows.last().is_none_or(|row| return row.row != header.row) {
+        rows.push(LogicalRow {
+            row: header.row,
+            soft_wrapped: header.soft_wrapped,
+            wrap_continuation: header.wrap_continuation,
+            cells: Vec::new(),
         });
     }
 
-    let mut rows: Vec<LogicalRow> = Vec::new();
+    if wide_kind == WideKind::SpacerTail {
+        return;
+    }
 
-    frame.for_each_cell(|metadata, column, grapheme, wide_kind, appearance| {
-        if rows.last().is_none_or(|row| return row.row != metadata.row) {
-            rows.push(LogicalRow {
-                row: metadata.row,
-                soft_wrapped: metadata.soft_wrapped,
-                wrap_continuation: metadata.wrap_continuation,
-                cells: Vec::new(),
-            });
-        }
+    let grapheme = if grapheme.is_empty() { " " } else { grapheme };
+    let end_column = column.saturating_add(if wide_kind == WideKind::Wide { 2 } else { 1 });
 
-        if wide_kind == WideKind::SpacerTail {
-            return;
-        }
-
-        let grapheme = if grapheme.is_empty() { " ".to_owned() } else { grapheme.to_owned() };
-        let end_column = column.saturating_add(if wide_kind == WideKind::Wide { 2 } else { 1 });
-
-        if let Some(row) = rows.last_mut() {
-            row.cells.push(LogicalCell {
-                row: metadata.row,
-                column,
-                end_column,
-                grapheme,
-                wide_kind,
-                appearance: appearance.clone(),
-            });
-        }
-    });
-
-    return Ok(rows);
+    if let Some(row) = rows.last_mut() {
+        row.cells.push(LogicalCell {
+            row: header.row,
+            column,
+            end_column,
+            grapheme,
+            wide_kind,
+            appearance,
+        });
+    }
 }
 
 #[cfg(test)]

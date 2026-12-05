@@ -7,12 +7,13 @@ use crate::{
     artifact::{
         TmuxCatalogSummary, TmuxCompositeTrack, TmuxEvent, TmuxGapCatalogEntry,
         TmuxJournalBoundary, TmuxRecordingLifecycle, TmuxRecordingManifest, TmuxRecordingState,
-        TmuxSessionLink, TmuxSocket, TmuxTrackCatalogEntry, TMUX_RECORDING_FORMAT,
-        TMUX_RECORDING_VERSION,
+        TmuxServerIdentity, TmuxSessionLink, TmuxSocket, TmuxTrackCatalogEntry,
+        TMUX_RECORDING_FORMAT, TMUX_RECORDING_VERSION,
     },
     catalog::TmuxCatalog,
-    client::{same_executable, PaneRow, TmuxClient},
+    client::{same_executable, CommandBatch, PaneRow, TmuxClient},
     error::{Error, Result},
+    options::backoff,
     reducer::{permanent_gaps, unlinked_recordings, Input, Observation},
     setup::{self, PreparedTmuxSetup, SetupRequest},
     status::{self, Integration, PaneCoverage},
@@ -22,7 +23,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsString,
     io::ErrorKind,
     os::unix::ffi::OsStrExt as _,
@@ -35,6 +36,13 @@ use termtrace_model::value::ByteString;
 use uuid::Uuid;
 
 const TRACK_PAGE: u16 = 128;
+
+const SETTLE_POLL: &[Duration] = &[
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+];
 
 /// Track effects an aggregate recording needs from the Termtrace session layer.
 pub trait Tracks {
@@ -322,7 +330,8 @@ pub fn status(state_root: &Path, name: &str) -> Result<TmuxRecordingManifest> {
 }
 
 fn refresh(store: &RecordingStore, client: &TmuxClient) -> Result<()> {
-    let integration = Integration::read(client)?;
+    let values = client.options(Integration::OPTIONS)?;
+    let integration = Integration::from_values(&values)?;
     let rows = client.list_panes()?;
     let panes = status::classify(integration.as_ref(), &rows, |pid| {
         return integration.as_ref().is_some_and(|integration| {
@@ -330,33 +339,32 @@ fn refresh(store: &RecordingStore, client: &TmuxClient) -> Result<()> {
         });
     });
 
-    return observe(store, client, &rows, &panes);
+    return observe(store, values.server_identity()?, &rows, &panes);
 }
 
-/// Refresh the aggregate at `manifest` from one supervisor snapshot.
+/// Refresh the aggregate at `manifest` from one supervisor snapshot of the server answering
+/// as `identity`.
 ///
 /// # Errors
 /// Returns a changed server identity, track resolution, or commit failures.
 pub fn refresh_from(
     manifest: &Path,
-    client: &TmuxClient,
+    identity: TmuxServerIdentity,
     rows: &[PaneRow],
     panes: &[PaneCoverage],
 ) -> Result<()> {
-    return observe(&RecordingStore::at(manifest)?, client, rows, panes);
+    return observe(&RecordingStore::at(manifest)?, identity, rows, panes);
 }
 
 fn observe(
     store: &RecordingStore,
-    client: &TmuxClient,
+    identity: TmuxServerIdentity,
     rows: &[PaneRow],
     panes: &[PaneCoverage],
 ) -> Result<()> {
-    let identity = client.server_identity()?;
     let mut locked = store.lock()?;
     let now = unix_time_ns();
     settle(store, &mut locked, now)?;
-
     let manifest = locked.manifest();
     if !manifest.state.lifecycle.is_open() {
         return Ok(());
@@ -367,13 +375,11 @@ fn observe(
         .map(|row| return row.snapshot.clone())
         .collect::<Vec<_>>();
 
-    let mut links = BTreeMap::new();
-    for (pane_id, session) in unlinked_recordings(&manifest.state, &snapshots) {
-        links.insert(
-            pane_id.clone(),
-            store.resolve_track(manifest, &pane_id, &session, now)?,
-        );
-    }
+    let links = store.resolve_tracks(
+        manifest,
+        unlinked_recordings(&manifest.state, &snapshots),
+        now,
+    )?;
 
     return locked.apply(
         Input::Observe(Observation {
@@ -578,19 +584,26 @@ pub fn stop(tracks: &impl Tracks, request: StopRequest<'_>) -> Result<TmuxRecord
 
         // A wrapper can be running before its asynchronous track registration is
         // published. Include those panes in shutdown as well as the saved links.
+        let mut killed = BTreeSet::new();
+
         if server_validated && let Ok(report) = status::observe(&client) {
             for pane in report.panes {
                 if pane.selected && pane.recorded {
                     facts.pane_shutdown_attempted.push(pane.pane_id.clone());
-                    kill_pane(&client, &pane.pane_id);
+                    killed.insert(pane.pane_id);
                 }
             }
+
+            kill_panes(&client, &killed);
         }
 
         for (pane_id, session) in &manifest.state.pane_tracks {
             if server_validated {
                 facts.pane_shutdown_attempted.push(pane_id.clone());
-                kill_pane(&client, pane_id);
+
+                if !killed.contains(pane_id) {
+                    kill_pane(&client, pane_id);
+                }
             }
 
             if request.wait {
@@ -627,6 +640,8 @@ pub fn stop(tracks: &impl Tracks, request: StopRequest<'_>) -> Result<TmuxRecord
 
         facts.phase = TmuxFailurePhase::Settling;
 
+        let mut delays = backoff(SETTLE_POLL);
+
         loop {
             let mut locked = store.lock()?;
             settle(&store, &mut locked, unix_time_ns())?;
@@ -643,7 +658,9 @@ pub fn stop(tracks: &impl Tracks, request: StopRequest<'_>) -> Result<TmuxRecord
                 )));
             }
 
-            thread::sleep(Duration::from_millis(20));
+            if let Some(delay) = delays.next() {
+                thread::sleep(delay);
+            }
         }
     })();
 
@@ -734,8 +751,22 @@ fn unix_time_ns() -> u64 {
 
 /// Kill a recorded pane during shutdown; a pane that already exited is traced, not fatal.
 fn kill_pane(client: &TmuxClient, pane_id: &str) {
-    if let Err(error) = client.run(["kill-pane", "-t", pane_id]) {
+    if let Err(error) = client.kill_pane(pane_id) {
         tracing::debug!(%error, pane_id, "could not kill recorded tmux pane");
+    }
+}
+
+fn kill_panes(client: &TmuxClient, panes: &BTreeSet<String>) {
+    let mut batch = CommandBatch::new();
+    for pane_id in panes {
+        batch.kill_pane(pane_id);
+    }
+
+    // One exited pane abandons the rest of the command list, so kill each pane alone.
+    if client.run_batch(&batch).is_err() {
+        for pane_id in panes {
+            kill_pane(client, pane_id);
+        }
     }
 }
 
