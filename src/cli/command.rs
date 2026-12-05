@@ -160,6 +160,7 @@ impl Cli {
 
         match &self.command {
             Command::Record(record_args) => {
+                validate_detached_only_args(&mut cmd, record_args)?;
                 validate_recording_args(&mut cmd, &record_args.recording)?;
             }
 
@@ -206,6 +207,40 @@ impl Cli {
 
         return Ok(());
     }
+}
+
+fn validate_detached_only_args(
+    cmd: &mut clap::Command,
+    record: &RecordArgs,
+) -> Result<(), clap::Error> {
+    if record.detach.is_some() {
+        return Ok(());
+    }
+
+    let flag = [
+        ("--timeout", record.timeout.is_some()),
+        ("--startup-timeout-ms", record.startup_timeout_ms.is_some()),
+        ("--until-idle", record.until_idle.is_some()),
+        ("--until-screen", record.until_screen.is_some()),
+        (
+            "--until-screen-absent",
+            record.until_screen_absent.is_some(),
+        ),
+        ("--until-screen-regex", record.until_screen_regex.is_some()),
+        ("--until-output", record.until_output.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(flag, present)| return present.then_some(flag));
+    let Some(flag) = flag else {
+        return Ok(());
+    };
+
+    return Err(cmd.error(
+        ClapErrorKind::MissingRequiredArgument,
+        format!(
+            "{flag} requires --detach; a foreground recording runs until its command exits\n\nhelp: bound a foreground recording with `--max-duration <DURATION>` or `--idle-timeout <DURATION>`"
+        ),
+    ));
 }
 
 fn validate_recording_args(

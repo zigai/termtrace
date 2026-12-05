@@ -52,8 +52,8 @@ it needs no follow-up `screen` call. Keep that output; redirecting it to
 ## Conditions
 
 The CLI spells conditions as `--until-screen`, `--until-screen-absent`,
-`--until-screen-regex`, `--until-output`, and `--until-idle[=500ms]` on `record`
-and `send`. `wait` takes `--screen`, `--screen-absent`, `--screen-regex`,
+`--until-screen-regex`, `--until-output`, and `--until-idle[=500ms]` on
+`record -d` and `send`. `wait` takes `--screen`, `--screen-absent`, `--screen-regex`,
 `--output`, or `--idle`.
 
 - `--reaction-timeout` (default 2s) bounds how long `--until-idle` waits for a

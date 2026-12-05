@@ -255,17 +255,23 @@ fn startup_failure(completion: &SessionCompletion) -> String {
     }
 
     if let Some(limit) = &completion.resource_limit {
-        let limit = match limit.kind {
-            ResourceLimitKind::OutputBytes => "output byte",
-            ResourceLimitKind::MaxDuration => "maximum duration",
-            ResourceLimitKind::IdleTimeout => "idle timeout",
-        };
-        return format!("reached its {limit} limit during startup");
+        return format!(
+            "reached its {} limit during startup",
+            resource_limit_name(limit.kind)
+        );
     }
     return match (&completion.signal_name, completion.exit_code) {
         (Some(signal), _) => format!("was terminated by {signal} during startup"),
         (None, Some(code)) => format!("exited with code {code} during startup"),
         (None, None) => "ended during startup".to_owned(),
+    };
+}
+
+pub(super) const fn resource_limit_name(kind: ResourceLimitKind) -> &'static str {
+    return match kind {
+        ResourceLimitKind::OutputBytes => "output byte",
+        ResourceLimitKind::MaxDuration => "maximum duration",
+        ResourceLimitKind::IdleTimeout => "idle timeout",
     };
 }
 

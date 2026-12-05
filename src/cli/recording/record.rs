@@ -331,6 +331,21 @@ pub(super) fn run_with_response(
 pub(super) fn report_record_outcome(outcome: RecordOutcome) -> Result<ExitCode> {
     writeln!(io::stderr(), "recording: {}", outcome.event_log.display()).into_diagnostic()?;
 
+    if let Some(limit) = &outcome.resource_limit {
+        let unit = match limit.kind {
+            ResourceLimitKind::OutputBytes => " bytes",
+            ResourceLimitKind::MaxDuration | ResourceLimitKind::IdleTimeout => "ms",
+        };
+
+        writeln!(
+            io::stderr(),
+            "error: recording stopped at its {} limit of {}{unit}",
+            super::start::resource_limit_name(limit.kind),
+            limit.limit,
+        )
+        .into_diagnostic()?;
+    }
+
     return recorder_exit_status(
         outcome.exit_code,
         outcome.signal_name.as_deref(),

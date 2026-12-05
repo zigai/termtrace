@@ -109,6 +109,91 @@ fn output_budget_exhaustion_returns_failure_after_fast_child_exit() {
 }
 
 #[test]
+fn max_duration_ends_a_never_exiting_foreground_recording() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let session = temporary.path().join("bounded");
+    let pid_file = temporary.path().join("member.pid");
+    let started = Instant::now();
+
+    Command::cargo_bin("termtrace")
+        .expect("binary should build")
+        .args(["record", "--no-input", "--max-duration", "500ms", "--out"])
+        .arg(&session)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap '' TERM; sleep 60 & echo $! > \"$1\"; printf 'Ready\\n'; wait",
+            "sh",
+        ])
+        .arg(&pid_file)
+        .timeout(Duration::from_secs(20))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "recording stopped at its maximum duration limit of 500ms",
+        ));
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "recording outlived its limit: {:?}",
+        started.elapsed()
+    );
+
+    let member = fs_err::read_to_string(&pid_file).expect("group member pid");
+    let stat = fs::read_to_string(format!("/proc/{}/stat", member.trim()));
+    assert!(
+        stat.as_deref()
+            .map_or(true, |stat| return stat.contains(") Z ")),
+        "process group member survived: {stat:?}"
+    );
+
+    let completion: serde_json::Value =
+        serde_json::from_slice(&fs_err::read(session.join("completion.json")).expect("completion"))
+            .expect("completion JSON");
+
+    assert_eq!(completion["resource_limit"]["kind"], "max_duration");
+    assert_eq!(completion["resource_limit"]["limit"], 500);
+
+    Command::cargo_bin("termtrace")
+        .expect("binary should build")
+        .arg("screen")
+        .arg(&session)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Ready"));
+}
+
+#[test]
+fn foreground_record_rejects_detached_wait_options() {
+    let temporary = TempDir::new().expect("temporary directory");
+
+    for options in [
+        &["--timeout", "1s"][..],
+        &["--until-screen", "Ready"],
+        &["--startup-timeout-ms", "100"],
+    ] {
+        let session = temporary.path().join("rejected");
+        Command::cargo_bin("termtrace")
+            .expect("binary should build")
+            .args(["record", "--no-input"])
+            .args(options)
+            .arg("--out")
+            .arg(&session)
+            .args(["--", "/bin/sleep", "60"])
+            .timeout(Duration::from_secs(20))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(format!(
+                "{} requires --detach",
+                options[0]
+            )))
+            .stderr(predicate::str::contains("--max-duration"));
+        assert!(!session.exists(), "{options:?} created evidence");
+    }
+}
+
+#[test]
 fn semantic_record_without_ghostty_has_stable_nonwarning_stderr() {
     let temporary = TempDir::new().expect("temporary directory");
     let session = temporary.path().join("semantic-only-session");

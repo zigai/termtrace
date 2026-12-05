@@ -88,7 +88,8 @@ pub(in crate::cli) struct RecordArgs {
     /// Wait until the program's output history contains this text.
     #[arg(long, conflicts_with_all = ["until_idle", "until_screen", "until_screen_absent", "until_screen_regex"])]
     pub(in crate::cli) until_output: Option<String>,
-    /// Maximum time to wait for matching presented state; defaults to the shared wait timeout.
+    /// Maximum time `--detach` waits for matching presented state; defaults to the shared wait
+    /// timeout. Bound the recording itself with `--max-duration`.
     #[arg(long, value_parser = parse_wait_deadline_duration)]
     pub(in crate::cli) timeout: Option<Duration>,
     /// Emit stable structured output as JSON.
