@@ -20,10 +20,10 @@ env:
   RUST_BACKTRACE: "1"
   # Full debug info makes each job's build cache close to 2 GB.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  BASE_PACKAGES: build-essential pkg-config ripgrep jq xz-utils tmux ncurses-term ffmpeg
+  BASE_PACKAGES: build-essential pkg-config ripgrep jq xz-utils tmux ncurses-term ffmpeg fonts-inter
   NATIVE_PACKAGES: >-
     build-essential pkg-config ripgrep jq xz-utils tmux ncurses-term ffmpeg
-    fonts-dejavu-core fonts-jetbrains-mono imagemagick xvfb xauth x11-utils dbus-daemon dbus-x11
+    fonts-dejavu-core fonts-jetbrains-mono fonts-inter imagemagick xvfb xauth x11-utils dbus-daemon dbus-x11
     libgtk-4-1 libadwaita-1-0 libgl1-mesa-dri libegl-mesa0
   BUILD_PACKAGES: >-
     libgtk-4-dev libadwaita-1-dev libx11-dev libfontconfig1-dev libfreetype-dev
