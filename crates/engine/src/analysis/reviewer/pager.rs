@@ -420,9 +420,7 @@ const PAGE_BEFORE: usize = REVIEW_PAGE_STATES;
 const PAGE_AFTER: usize = REVIEW_PAGE_STATES / 2;
 const PAGE_SPAN: usize = PAGE_BEFORE + 1 + PAGE_AFTER;
 
-// A page is the longest run of states ending at its last one that fits the entry and byte
-// budgets. Only states that can still reach it are kept: those around the latest candidate and
-// the most recent ones. Viewport text is rendered only for the states of the final page.
+// Viewport text is rendered only for states of the final page.
 #[derive(Default)]
 struct PageWindow {
     recent: VecDeque<VisitedState>,

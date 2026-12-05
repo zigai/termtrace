@@ -70,11 +70,16 @@ pub fn summarize(
             return Ok(true);
         })?,
         None => {
-            visit_validated_states_while(&validated, None, &AtomicBool::new(false), |record, _| {
-                count(record.presented, &record.state_hash);
+            visit_validated_states_while(
+                &validated,
+                None,
+                &AtomicBool::new(false),
+                |record, _| {
+                    count(record.presented, &record.state_hash);
 
-                return Ok(true);
-            })?;
+                    return Ok(true);
+                },
+            )?;
         }
     }
 

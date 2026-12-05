@@ -9,9 +9,8 @@ use termtrace_model::{artifact::metadata::ArtifactMember, execution::layout};
 const VERIFIED_INDEX_RECORD: &str = "derived-verification.json";
 const VERIFIED_INDEX_VERSION: u32 = 1;
 
-// A full catalog and member verification of the default index, remembered by the kernel identity
-// of every file it read. The record is authenticated like session validation records, so a hit
-// means the verified bytes are still the ones on disk.
+// Remembers a full index verification by the file identities it read; authenticated like
+// session validation records.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifiedIndex {

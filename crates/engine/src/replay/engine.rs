@@ -632,7 +632,7 @@ pub(crate) enum SessionSource<'source> {
     Validated(&'source ValidatedSession),
     // A completed session the replay checks on its own, from start to end.
     Completed(&'source Path),
-    // An incomplete canonical prefix.
+    // An incomplete prefix of the event log.
     Prefix(&'source Path),
 }
 

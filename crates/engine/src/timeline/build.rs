@@ -182,7 +182,6 @@ struct TokenTimelineCursor<'log> {
     )]
     record_metrics: bool,
     event_index: usize,
-    byte_offset: usize,
     framer: Option<VtFramer>,
     pending: VecDeque<VtToken>,
 }
@@ -233,37 +232,32 @@ impl<'log> TokenTimelineCursor<'log> {
 
             let Event::Output { data } = &record.event else {
                 self.event_index = self.event_index.saturating_add(1);
-                self.byte_offset = 0;
                 continue;
             };
-            let Some(byte) = data.as_bytes().get(self.byte_offset).copied() else {
-                self.event_index = self.event_index.saturating_add(1);
-                self.byte_offset = 0;
-                continue;
-            };
-            let offset = u64::try_from(self.byte_offset).unwrap_or(u64::MAX);
-            self.byte_offset = self.byte_offset.saturating_add(1);
+            self.event_index = self.event_index.saturating_add(1);
+            let bytes = data.as_bytes();
             let framer = self.framer.as_mut().ok_or_else(|| {
                 return range_error("timeline VT cursor finished before canonical output");
             })?;
 
             #[cfg(test)]
             if self.record_metrics {
-                TEST_AUXILIARY_BYTES.set(TEST_AUXILIARY_BYTES.get().saturating_add(1));
+                TEST_AUXILIARY_BYTES.set(
+                    TEST_AUXILIARY_BYTES
+                        .get()
+                        .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+                );
 
-                if offset == 0 {
+                if !bytes.is_empty() {
                     TEST_AUXILIARY_EVENTS.set(TEST_AUXILIARY_EVENTS.get().saturating_add(1));
-                }
 
-                TEST_AUXILIARY_FIRST_EVENT.set(TEST_AUXILIARY_FIRST_EVENT.get().min(record.seq));
+                    TEST_AUXILIARY_FIRST_EVENT
+                        .set(TEST_AUXILIARY_FIRST_EVENT.get().min(record.seq));
+                }
             }
 
-            self.pending.extend(framer.feed_byte_at(
-                record.seq,
-                record.monotonic_ns,
-                offset,
-                byte,
-            )?);
+            self.pending
+                .extend(framer.feed(record.seq, record.monotonic_ns, bytes)?);
         }
     }
 }
@@ -430,7 +424,6 @@ impl<'log> AuxiliaryTimelineCursor<'log> {
                         range,
                         record_metrics,
                         event_index: 0,
-                        byte_offset: 0,
                         framer: Some(VtFramer::with_default_bound()?),
                         pending: VecDeque::new(),
                     })),

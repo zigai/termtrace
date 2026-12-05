@@ -5,8 +5,9 @@ use super::{
     RegistryRecord, RegistryRecordState, Result, SessionPhase, SessionRegistry, SystemTime, Uuid,
     SESSIONS_DIRECTORY, SUPERVISOR_DIRECTORY, UNIX_EPOCH,
 };
+use crate::replay::ValidatedSession;
 use std::cmp::Reverse;
-use termtrace_evidence::session::{read_completion, validate_completed_session};
+use termtrace_evidence::session::read_completion;
 use termtrace_model::execution::layout::SessionLayout;
 use termtrace_model::execution::session::SessionCompletion;
 
@@ -484,7 +485,7 @@ fn completed_session(session: &Path, record_only: bool) -> Result<SessionComplet
     if record_only {
         return read_completion(session).map_err(Error::from);
     }
-    return validate_completed_session(session).map_err(Error::from);
+    return Ok(ValidatedSession::open(session)?.completion().clone());
 }
 
 pub(super) fn validate_gc_candidate(

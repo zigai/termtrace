@@ -136,12 +136,14 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
         }
     }
 
-    let report = diagnose_session_before(
-        session,
-        DiagnosticCheck::all(),
-        broad_change_percent,
-        effect_end_seq,
-    )?;
+    // These checks report findings without state or token ids, which action findings discard.
+    let checks = DiagnosticCheck::all()
+        .into_iter()
+        .filter(|check| {
+            return !matches!(check, DiagnosticCheck::QueryLoop | DiagnosticCheck::Effects);
+        })
+        .collect();
+    let report = diagnose_session_before(session, checks, broad_change_percent, effect_end_seq)?;
 
     let (findings, findings_truncated) = bounded_action_findings(
         report.findings,
