@@ -115,7 +115,7 @@ Add the SDK to a Rust, Python, TypeScript, or Go project:
 cargo add termtrace-sdk
 uv add termtrace
 npm install @zigai/termtrace
-go get github.com/zigai/termtrace/go
+go get github.com/zigai/termtrace/sdk/go
 ```
 
 The Python and npm packages bundle the `termtrace` binary. The Go module runs the installed CLI, so install it first.

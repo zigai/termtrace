@@ -22,9 +22,9 @@ generate:
     cargo run --locked --quiet -p termtrace-python --bin generate
     cargo run --locked --quiet -p termtrace-node --bin generate
     cargo run --locked --quiet -p termtrace-sdk-server --features generate --bin generate
-    gofmt -w go/types_gen.go go/methods_gen.go go/version_gen.go
-    uv run --project crates/bindings-python --only-dev ruff check --fix --quiet crates/bindings-python/python/termtrace/types.py crates/bindings-python/python/termtrace/aio.py crates/bindings-python/python/termtrace/_termtrace.pyi
-    uv run --project crates/bindings-python --only-dev ruff format crates/bindings-python/python/termtrace/types.py crates/bindings-python/python/termtrace/aio.py crates/bindings-python/python/termtrace/_termtrace.pyi
+    gofmt -w sdk/go/types_gen.go sdk/go/methods_gen.go sdk/go/version_gen.go
+    uv run --project sdk/python --only-dev ruff check --fix --quiet sdk/python/python/termtrace/types.py sdk/python/python/termtrace/aio.py sdk/python/python/termtrace/_termtrace.pyi
+    uv run --project sdk/python --only-dev ruff format sdk/python/python/termtrace/types.py sdk/python/python/termtrace/aio.py sdk/python/python/termtrace/_termtrace.pyi
 
 # Enforce the complete allowlist of direct internal Cargo dependencies
 architecture:
@@ -41,7 +41,7 @@ test *args:
     set -euo pipefail
     cargo nextest run --locked --workspace --lib --bins --test execution_lifecycle --test architecture --test server_protocol "$@"
     if (( $# == 0 )); then cargo test --locked -p termtrace-sdk --no-default-features; fi
-    if (( $# == 0 )); then (cd go && go test -race ./...); fi
+    if (( $# == 0 )); then (cd sdk/go && go test -race ./...); fi
     if (( $# == 0 )); then PYTHONPATH=benchmarks uv run --project benchmarks python3 -m unittest benchmarks/test_acceptance.py; fi
     if (( $# == 0 )); then bash tests/install.sh; fi
 
@@ -63,16 +63,16 @@ bindings-build: build-python build-node build-go
 
 # Build the native Python binding into its project environment
 build-python:
-    uv run --project crates/bindings-python --only-dev --with maturin maturin develop --manifest-path crates/bindings-python/Cargo.toml
+    uv run --project sdk/python --only-dev --with maturin maturin develop --manifest-path sdk/python/Cargo.toml
 
 # Build the native Node.js binding and compile its TypeScript modules
 build-node:
-    bunx @napi-rs/cli build --cwd crates/bindings-node
-    npm --prefix crates/bindings-node run compile
+    bunx @napi-rs/cli build --cwd sdk/node
+    npm --prefix sdk/node run compile
 
 # Build the Go SDK
 build-go:
-    cd go && go build ./...
+    cd sdk/go && go build ./...
 
 # Test native Python language bindings and pytest consumer suite
 test-python:
@@ -82,20 +82,20 @@ test-python:
 # Test native Node.js/TypeScript bindings and consumer suite
 test-node:
     cargo build --locked --bin termtrace
-    node --test crates/bindings-node/test/*.test.ts
+    node --test sdk/node/test/*.test.ts
     TERMTRACE_BIN={{ justfile_directory() }}/target/debug/termtrace npm --prefix tests/consumers/node_native test
 
 # Test the Node.js bindings and consumer suite on the oldest supported Node
 test-floor:
     cargo build --locked --bin termtrace
-    npm exec --allow-scripts=node --package=node@22.19.0 -- node --test crates/bindings-node/test/*.test.ts
+    npm exec --allow-scripts=node --package=node@22.19.0 -- node --test sdk/node/test/*.test.ts
     cd tests/consumers/node_native && TERMTRACE_BIN={{ justfile_directory() }}/target/debug/termtrace npm exec --allow-scripts=node --package=node@22.19.0 -- node --test test/*.test.ts
 
 # Update Node.js dependencies to their newest versions
 update:
-    cd crates/bindings-node && npx npm-check-updates@23.1.1 -u --reject @types/node
+    cd sdk/node && npx npm-check-updates@23.1.1 -u --reject @types/node
     cd tests/consumers/node_native && npx npm-check-updates@23.1.1 -u --reject @types/node
-    npm --prefix crates/bindings-node install
+    npm --prefix sdk/node install
     npm --prefix tests/consumers/node_native install
 
 # Test the Go SDK consumer suite against the debug CLI
@@ -111,12 +111,12 @@ test-go-shard *args:
 
 # Type-check and lint the native Python and Node.js bindings and the Go SDK
 bindings-lint:
-    uv run --project crates/bindings-python --only-dev ruff check crates/bindings-python/python/termtrace
-    uv run --project crates/bindings-python --only-dev mypy crates/bindings-python/python/termtrace
-    npm --prefix crates/bindings-node run typecheck
+    uv run --project sdk/python --only-dev ruff check sdk/python/python/termtrace
+    uv run --project sdk/python --only-dev mypy sdk/python/python/termtrace
+    npm --prefix sdk/node run typecheck
     npm --prefix tests/consumers/node_native run typecheck
-    oxlint --deny-warnings crates/bindings-node tests/consumers/node_native
-    cd go && golangci-lint run
+    oxlint --deny-warnings sdk/node tests/consumers/node_native
+    cd sdk/go && golangci-lint run
     cd tests/consumers/go_native && golangci-lint run
 
 # Test all native language bindings
@@ -129,17 +129,17 @@ lint:
     @cargo machete
     @set -e; for file in install.sh benchmarks/*.sh scripts/*.sh; do bash -n "$file"; done
     @bash scripts/check-github-action-pins.sh
-    @uv run --project crates/bindings-python --only-dev ruff check --extend-exclude vendor/ghostty .
+    @uv run --project sdk/python --only-dev ruff check --extend-exclude vendor/ghostty .
 
 # Format every supported first-party file type
 format:
     @ruff format --extend-exclude '*.md,vendor/ghostty' .
     @cargo statement-spacing fix --format-first
-    @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r oxfmt --no-error-on-unmatched-pattern '!**/*.md' '!schemas/**' '!**/package.json' '!crates/bindings-node/types.d.ts' '!**/fixtures/**' '!**/snapshots/**' '!**/corpus/**' '!**/package-lock.json' '!crates/bindings-node/dts-header.d.ts' '!crates/bindings-node/index.d.ts' '!**/*-lock.json'
+    @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r oxfmt --no-error-on-unmatched-pattern '!**/*.md' '!schemas/**' '!**/package.json' '!sdk/node/types.d.ts' '!**/fixtures/**' '!**/snapshots/**' '!**/corpus/**' '!**/package-lock.json' '!sdk/node/dts-header.d.ts' '!sdk/node/index.d.ts' '!**/*-lock.json'
     @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r shfmt -f | xargs -r -d '\n' shfmt -w
     @git ls-files -co --exclude-standard -- Justfile justfile "*.just" | while IFS= read -r file; do just --justfile "$file" --fmt; done
     @just markdown fmt --exclude vendor/ghostty
-    @cd go && golangci-lint fmt
+    @cd sdk/go && golangci-lint fmt
     @cd tests/consumers/go_native && golangci-lint fmt
 
 # Run the complete native recording, replay, video, and screenshot verification test
@@ -172,8 +172,8 @@ fix: && format
     cargo clippy --locked --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
     cargo clippy --locked -p termtrace-sdk --no-default-features --all-targets --fix --allow-dirty --allow-staged
     cargo machete --fix
-    uv run --project crates/bindings-python --only-dev ruff check --fix --extend-exclude vendor/ghostty .
-    cd go && golangci-lint run --fix
+    uv run --project sdk/python --only-dev ruff check --fix --extend-exclude vendor/ghostty .
+    cd sdk/go && golangci-lint run --fix
     cd tests/consumers/go_native && golangci-lint run --fix
 
 # Measure all local test suites and print coverage
@@ -203,7 +203,7 @@ coverage:
         uv run --group dev coverage combine
         uv run --group dev coverage report
     )
-    uv run --project crates/bindings-python --only-dev --with maturin maturin develop --manifest-path crates/bindings-python/Cargo.toml
+    uv run --project sdk/python --only-dev --with maturin maturin develop --manifest-path sdk/python/Cargo.toml
     (
         cd tests/consumers/python_native
         export COVERAGE_FILE="$PWD/.coverage"
@@ -212,8 +212,8 @@ coverage:
         uv run --group dev coverage combine
         uv run --group dev coverage report
     )
-    bunx @napi-rs/cli build --cwd crates/bindings-node
-    npm --prefix crates/bindings-node run compile
+    bunx @napi-rs/cli build --cwd sdk/node
+    npm --prefix sdk/node run compile
     (cd tests/consumers/node_native && node --test --experimental-test-coverage test/*.test.ts)
     cargo llvm-cov report --package '*'
 
@@ -270,10 +270,10 @@ prepush:
     for file in "${changed[@]}"; do
         case "$file" in
             Cargo.toml | Cargo.lock | rust-toolchain.toml) workspace=true ;;
-            crates/*/Cargo.toml) manifests+=("$file") ;;
+            crates/*/Cargo.toml | sdk/python/Cargo.toml | sdk/node/Cargo.toml) manifests+=("$file") ;;
             *.rs) rust+=("$file") ;;
             *.py) python+=("$file") ;;
-            crates/bindings-node/types.d.ts | crates/bindings-node/dts-header.d.ts | crates/bindings-node/index.d.ts) ;;
+            sdk/node/types.d.ts | sdk/node/dts-header.d.ts | sdk/node/index.d.ts) ;;
             *.js | *.ts) node+=("$file") ;;
             *.sh) shell+=("$file") ;;
             *.md) markdown+=("$file") ;;
@@ -290,13 +290,13 @@ prepush:
         else
             packages=()
             for file in "${rust[@]}" "${manifests[@]}"; do
-                if [[ $file == crates/*/* ]]; then
-                    crate=${file#crates/}
-                    crate=${crate%%/*}
-                    packages+=("$(grep -m1 '^name = ' "crates/$crate/Cargo.toml" | cut -d'"' -f2)")
-                else
-                    packages+=(termtrace)
-                fi
+                case "$file" in
+                    crates/*/* | sdk/python/* | sdk/node/*)
+                        manifest="$(cut -d/ -f1-2 <<<"$file")/Cargo.toml"
+                        packages+=("$(grep -m1 '^name = ' "$manifest" | cut -d'"' -f2)")
+                        ;;
+                    *) packages+=(termtrace) ;;
+                esac
             done
             mapfile -t packages < <(printf '%s\n' "${packages[@]}" | sort -u)
             cargo clippy --locked --all-targets --all-features "${packages[@]/#/-p}"
@@ -326,7 +326,7 @@ prepush:
             done
             return 1
         }
-        for module in go tests/consumers/go_native; do
+        for module in sdk/go tests/consumers/go_native; do
             if touches "$module"; then
                 (cd "$module" && golangci-lint fmt -d && golangci-lint run ./...)
             fi
@@ -334,7 +334,7 @@ prepush:
     fi
 
 # Remove generated output, caches, and dependencies
-clean: (remove "node_modules" "vendor/ghostty/zig-out" "vendor/ghostty/.zig-cache" ".venv" "dist" "build" ".pytest_cache" ".pyrefly" ".ruff_cache" ".coverage" "htmlcov" ".coverage.*" "coverage.xml" "coverage" ".tools" ".zig-cache" "zig-cache" "zig-out" "fuzz/target" "fuzz/coverage" "tests/consumers/rust/target" "crates/bindings-python/.venv" "crates/bindings-python/dist" "crates/bindings-python/build" "crates/bindings-python/.pytest_cache" "crates/bindings-python/.pyrefly" "crates/bindings-python/.ruff_cache" "crates/bindings-python/.mypy_cache" "crates/bindings-python/.coverage" "crates/bindings-python/htmlcov" "crates/bindings-python/python/termtrace/*.so" "crates/bindings-node/node_modules" "crates/bindings-node/dist" "crates/bindings-node/coverage" "crates/bindings-node/*.node" "crates/bindings-node/contracts.js" "crates/bindings-node/contracts.d.ts" "crates/bindings-node/edit.js" "crates/bindings-node/edit.d.ts" "crates/bindings-node/locator.js" "crates/bindings-node/locator.d.ts" "crates/bindings-node/original.js" "crates/bindings-node/original.d.ts" "crates/bindings-node/testing.js" "crates/bindings-node/testing.d.ts" "tests/consumers/python_native/.venv" "tests/consumers/python_native/.pytest_cache" "tests/consumers/node_native/node_modules" "tests/consumers/node_native/dist" "tests/consumers/node_native/coverage" "benchmarks/.venv" "benchmarks/.pytest_cache" "mutants.out" "mutants.out.old" "**/__pycache__" "crates/bindings-node/**/*.tsbuildinfo" "tests/consumers/node_native/**/*.tsbuildinfo" "target/llvm-cov-target" "benchmarks/.coverage" "benchmarks/.coverage.*" "tests/consumers/python_native/.coverage" "tests/consumers/python_native/.coverage.*")
+clean: (remove "node_modules" "vendor/ghostty/zig-out" "vendor/ghostty/.zig-cache" ".venv" "dist" "build" ".pytest_cache" ".pyrefly" ".ruff_cache" ".coverage" "htmlcov" ".coverage.*" "coverage.xml" "coverage" ".tools" ".zig-cache" "zig-cache" "zig-out" "fuzz/target" "fuzz/coverage" "tests/consumers/rust/target" "sdk/python/.venv" "sdk/python/dist" "sdk/python/build" "sdk/python/.pytest_cache" "sdk/python/.pyrefly" "sdk/python/.ruff_cache" "sdk/python/.mypy_cache" "sdk/python/.coverage" "sdk/python/htmlcov" "sdk/python/python/termtrace/*.so" "sdk/node/node_modules" "sdk/node/dist" "sdk/node/coverage" "sdk/node/*.node" "sdk/node/contracts.js" "sdk/node/contracts.d.ts" "sdk/node/edit.js" "sdk/node/edit.d.ts" "sdk/node/locator.js" "sdk/node/locator.d.ts" "sdk/node/original.js" "sdk/node/original.d.ts" "sdk/node/testing.js" "sdk/node/testing.d.ts" "tests/consumers/python_native/.venv" "tests/consumers/python_native/.pytest_cache" "tests/consumers/node_native/node_modules" "tests/consumers/node_native/dist" "tests/consumers/node_native/coverage" "benchmarks/.venv" "benchmarks/.pytest_cache" "mutants.out" "mutants.out.old" "**/__pycache__" "sdk/node/**/*.tsbuildinfo" "tests/consumers/node_native/**/*.tsbuildinfo" "target/llvm-cov-target" "benchmarks/.coverage" "benchmarks/.coverage.*" "tests/consumers/python_native/.coverage" "tests/consumers/python_native/.coverage.*")
     @cargo clean
 
 # Check the same files and tools without writing
@@ -342,11 +342,11 @@ formatcheck:
     @ruff format --check --extend-exclude '*.md,vendor/ghostty' .
     @cargo fmt --check
     @cargo statement-spacing check
-    @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r oxfmt --check --no-error-on-unmatched-pattern '!**/*.md' '!schemas/**' '!**/package.json' '!crates/bindings-node/types.d.ts' '!**/fixtures/**' '!**/snapshots/**' '!**/corpus/**' '!**/package-lock.json' '!crates/bindings-node/dts-header.d.ts' '!crates/bindings-node/index.d.ts' '!**/*-lock.json'
+    @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r oxfmt --check --no-error-on-unmatched-pattern '!**/*.md' '!schemas/**' '!**/package.json' '!sdk/node/types.d.ts' '!**/fixtures/**' '!**/snapshots/**' '!**/corpus/**' '!**/package-lock.json' '!sdk/node/dts-header.d.ts' '!sdk/node/index.d.ts' '!**/*-lock.json'
     @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r shfmt -f | xargs -r -d '\n' shfmt -d
     @git ls-files -co --exclude-standard -- Justfile justfile "*.just" | while IFS= read -r file; do just --justfile "$file" --fmt --check; done
     @just markdown check --exclude vendor/ghostty
-    @cd go && golangci-lint fmt --diff
+    @cd sdk/go && golangci-lint fmt --diff
     @cd tests/consumers/go_native && golangci-lint fmt --diff
     @git ls-files -co --exclude-standard -z | while IFS= read -r -d '' file; do if [[ -f $file ]]; then printf '%s\0' "$file"; fi; done | xargs -0 -r editorconfig-checker -disable-indent-size -disable-indentation -disable-max-line-length -disable-charset -exclude '^fuzz/corpus/'
 
@@ -357,27 +357,27 @@ checkfull: (run-checks "formatcheck" "lockcheck" "audit" "lint" "bindings-lint" 
 [no-exit-message]
 lock:
     @cd "benchmarks" && uv lock
-    @cd "crates/bindings-python" && uv lock
+    @cd "sdk/python" && uv lock
     @cd "tests/consumers/python_native" && uv lock
     @cargo update --workspace
     @cd "fuzz" && cargo update --workspace
     @cd "tests/consumers/rust" && cargo update --workspace
-    @cd "crates/bindings-node" && npm install --package-lock-only --ignore-scripts
+    @cd "sdk/node" && npm install --package-lock-only --ignore-scripts
     @cd "tests/consumers/node_native" && npm install --package-lock-only --ignore-scripts
-    @cd "go" && go mod tidy
+    @cd "sdk/go" && go mod tidy
 
 # Verify dependency manifests and locks without changing files
 [no-exit-message]
 lockcheck:
     cd "benchmarks" && uv lock --check
-    cd "crates/bindings-python" && uv lock --check
+    cd "sdk/python" && uv lock --check
     cd "tests/consumers/python_native" && uv lock --check
     cargo metadata --locked --format-version 1 > /dev/null
     cd "fuzz" && cargo metadata --locked --format-version 1 > /dev/null
     cd "tests/consumers/rust" && cargo metadata --locked --format-version 1 > /dev/null
-    cd "crates/bindings-node" && npm ci --dry-run --ignore-scripts
+    cd "sdk/node" && npm ci --dry-run --ignore-scripts
     cd "tests/consumers/node_native" && npm ci --dry-run --ignore-scripts
-    cd "go" && go mod tidy -diff
+    cd "sdk/go" && go mod tidy -diff
 
 # List available recipes
 [default]

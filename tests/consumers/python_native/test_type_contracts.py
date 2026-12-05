@@ -29,7 +29,7 @@ def mypy(path: Path) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-m", "mypy", "--strict", "--no-incremental", str(path)],
         check=False,
         cwd=REPO,
-        env=dict(os.environ, MYPYPATH=str(REPO / "crates/bindings-python/python")),
+        env=dict(os.environ, MYPYPATH=str(REPO / "sdk/python/python")),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

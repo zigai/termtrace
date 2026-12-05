@@ -149,6 +149,7 @@ fn ignored_test_violations(root: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let mut pending = vec![
         root.join("build.rs"),
         root.join("crates"),
+        root.join("sdk"),
         root.join("src"),
         root.join("tests"),
     ];

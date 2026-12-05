@@ -33,9 +33,9 @@ jobs:
       # The package's devEngines pin the Node.js and npm versions that may install and build it.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: crates/bindings-node/package.json
-      - run: npm install --global "$(node -p 'require("./crates/bindings-node/package.json").packageManager')"
-      - run: npm ci --prefix crates/bindings-node
+          node-version-file: sdk/node/package.json
+      - run: npm install --global "$(node -p 'require("./sdk/node/package.json").packageManager')"
+      - run: npm ci --prefix sdk/node
       - run: sudo apt-get update && sudo apt-get install --yes ffmpeg bison libevent-dev libncurses-dev pkg-config
       # Termtrace needs tmux 3.6 or newer; Ubuntu 24.04 ships 3.4.
       - name: Install tmux 3.6a
@@ -199,8 +199,8 @@ jobs:
           mapfile -d '' assets < <(find dist -type f -print0 | sort -z)
           test "${#assets[@]}" -gt 0
           gh release create "${GITHUB_REF_NAME}" "${assets[@]}" --verify-tag --generate-notes
-      # The Go module lives in go/, so the Go proxy reads its versions from go/v* tags.
+      # The Go module lives in sdk/go/, so the Go proxy reads its versions from sdk/go/v* tags.
       - name: Tag the Go module
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/go/${GITHUB_REF_NAME}" -f "sha=${GITHUB_SHA}"
+        run: gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/sdk/go/${GITHUB_REF_NAME}" -f "sha=${GITHUB_SHA}"

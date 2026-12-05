@@ -6,7 +6,7 @@ requires-python = ">=3.10"
 dependencies = ["termtrace", "pytest>=8.0.0", "pytest-asyncio>=0.24", "pytest-xdist>=3.8.0"]
 
 [tool.uv.sources]
-termtrace = { path = "../../../crates/bindings-python", editable = true }
+termtrace = { path = "../../../sdk/python", editable = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -15,6 +15,6 @@ asyncio_mode = "auto"
 dev = ["coverage>=7.14.1", "mypy>=1.14.0"]
 
 [tool.coverage.run]
-source = ["../../../crates/bindings-python/python/termtrace"]
+source = ["../../../sdk/python/python/termtrace"]
 parallel = true
 patch = ["subprocess"]

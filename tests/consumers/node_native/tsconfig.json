@@ -12,5 +12,5 @@
     "skipLibCheck": false
   },
   "include": ["test/**/*.ts"],
-  "references": [{ "path": "../../../crates/bindings-node" }]
+  "references": [{ "path": "../../../sdk/node" }]
 }

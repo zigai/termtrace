@@ -18,7 +18,7 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/zigai/termtrace/go/internal/rpc"
+	"github.com/zigai/termtrace/sdk/go/internal/rpc"
 )
 
 var errVersionMismatch = errors.New("termtrace: version mismatch")

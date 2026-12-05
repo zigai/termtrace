@@ -2,7 +2,7 @@
 
 Use individual CLI commands (`termtrace send`, `termtrace screen --json`, etc.) when a workflow will finish in
 two or three actions. Beyond that, use an SDK in the caller's language (Rust `termtrace_sdk`, Python
-`termtrace`, TypeScript `@zigai/termtrace`, or Go `github.com/zigai/termtrace/go`) so repeated observations
+`termtrace`, TypeScript `@zigai/termtrace`, or Go `github.com/zigai/termtrace/sdk/go`) so repeated observations
 and actions do not pay process startup and discovery costs. All four call the same Rust services.
 
 Use `termtrace test` when assertions should be repeatable scenarios. SDK workflows are appropriate for branching, loops,
@@ -158,7 +158,7 @@ await withTermtrace(async ({ record }) => {
 });
 ```
 
-## Go SDK (`github.com/zigai/termtrace/go`)
+## Go SDK (`github.com/zigai/termtrace/sdk/go`)
 
 The Go module is pure Go. It runs the installed `termtrace` CLI as a hidden `sdk-server` and needs the
 same CLI version. Every call takes a `context.Context`; canceling it cancels the call.

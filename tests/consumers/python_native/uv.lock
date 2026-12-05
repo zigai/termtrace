@@ -112,7 +112,7 @@ requires-dist = [
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
-    { name = "termtrace", editable = "../../../crates/bindings-python" },
+    { name = "termtrace", editable = "../../../sdk/python" },
 ]
 
 [package.metadata.requires-dev]
@@ -702,7 +702,7 @@ wheels = [
 [[package]]
 name = "termtrace"
 version = "0.1.2"
-source = { editable = "../../../crates/bindings-python" }
+source = { editable = "../../../sdk/python" }
 
 [package.metadata]
 requires-dist = [{ name = "pytest", marker = "extra == 'pytest'", specifier = ">=8.0.0" }]

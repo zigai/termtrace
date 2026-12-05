@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	termtrace "github.com/zigai/termtrace/go"
+	termtrace "github.com/zigai/termtrace/sdk/go"
 )
 
 //exhaustruct:optional

@@ -114,7 +114,7 @@ jobs:
           tools: just@1.59.0,shfmt@3.14.1,editorconfig-checker@3.11.3
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go/go.mod
+          go-version-file: sdk/go/go.mod
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
@@ -171,14 +171,14 @@ jobs:
           tools: just@1.59.0,cargo-audit@0.22.2
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go/go.mod
+          go-version-file: sdk/go/go.mod
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
           install-only: true
       - name: Install Node.js dependencies and linter
         run: |
-          npm ci --prefix crates/bindings-node
+          npm ci --prefix sdk/node
           npm ci --prefix tests/consumers/node_native
           npm install --global oxlint@1.96.0
       - run: just lockcheck audit bindings-lint
@@ -281,7 +281,7 @@ jobs:
           ghostty-key: ${{ needs.ghostty.outputs.key }}
           rust-cache: node
           ghostty-on-path: "true"
-      - run: npm ci --prefix crates/bindings-node
+      - run: npm ci --prefix sdk/node
       - run: npm ci --prefix tests/consumers/node_native
       - run: just build-node test-node
 
@@ -314,9 +314,9 @@ jobs:
           ghostty-on-path: "true"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go/go.mod
+          go-version-file: sdk/go/go.mod
           cache-dependency-path: |
-            go/go.mod
+            sdk/go/go.mod
             tests/consumers/go_native/go.mod
             tests/consumers/go_native/go.work
       - run: just build-go

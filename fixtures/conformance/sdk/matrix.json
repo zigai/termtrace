@@ -2560,7 +2560,7 @@
       "id": "testing.pytest",
       "family": "testing",
       "core": {
-        "path": "crates/bindings-python/python/termtrace/pytest_plugin.py",
+        "path": "sdk/python/python/termtrace/pytest_plugin.py",
         "symbol": "termtrace_session"
       },
       "canonical_model": "TerminalTestConfig / FinalizationReport / TestFailure",
@@ -2607,7 +2607,7 @@
       "id": "testing.node_helper",
       "family": "testing",
       "core": {
-        "path": "crates/bindings-node/testing.ts",
+        "path": "sdk/node/testing.ts",
         "symbol": "withTermtrace"
       },
       "canonical_model": "TerminalTestConfig / FinalizationReport / TestFailure",

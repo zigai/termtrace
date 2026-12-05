@@ -1,17 +1,17 @@
 {
-  "name": "@zigai/termtrace-linux-arm64-gnu",
+  "name": "@zigai/termtrace-linux-x64-gnu",
   "version": "0.1.2",
-  "description": "Native Termtrace binding and CLI for Linux arm64 (glibc)",
-  "main": "termtrace.linux-arm64-gnu.node",
+  "description": "Native Termtrace binding and CLI for Linux x64 (glibc)",
+  "main": "termtrace.linux-x64-gnu.node",
   "files": [
-    "termtrace.linux-arm64-gnu.node",
+    "termtrace.linux-x64-gnu.node",
     "termtrace"
   ],
   "os": [
     "linux"
   ],
   "cpu": [
-    "arm64"
+    "x64"
   ],
   "libc": [
     "glibc"
@@ -20,7 +20,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/zigai/termtrace.git",
-    "directory": "crates/bindings-node"
+    "directory": "sdk/node"
   },
   "engines": {
     "node": ">=22.19.0"

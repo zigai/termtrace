@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	termtrace "github.com/zigai/termtrace/go"
+	termtrace "github.com/zigai/termtrace/sdk/go"
 )
 
 func uuid4() string {

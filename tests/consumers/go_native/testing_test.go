@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	termtrace "github.com/zigai/termtrace/go"
-	"github.com/zigai/termtrace/go/termtracetest"
+	termtrace "github.com/zigai/termtrace/sdk/go"
+	"github.com/zigai/termtrace/sdk/go/termtracetest"
 )
 
 var errOperational = errors.New("operational failure")

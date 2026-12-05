@@ -8,7 +8,7 @@
     "typecheck": "tsc"
   },
   "dependencies": {
-    "@zigai/termtrace": "file:../../../crates/bindings-node"
+    "@zigai/termtrace": "file:../../../sdk/node"
   },
   "devDependencies": {
     "@types/node": "~22.19.21",

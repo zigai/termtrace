@@ -32,12 +32,12 @@ dist/
 # JavaScript and TypeScript package outputs
 node_modules/
 *.tsbuildinfo
-/crates/bindings-node/*.js
-!/crates/bindings-node/index.js
-/crates/bindings-node/*.d.ts
-!/crates/bindings-node/index.d.ts
-!/crates/bindings-node/types.d.ts
-!/crates/bindings-node/dts-header.d.ts
+/sdk/node/*.js
+!/sdk/node/index.js
+/sdk/node/*.d.ts
+!/sdk/node/index.d.ts
+!/sdk/node/types.d.ts
+!/sdk/node/dts-header.d.ts
 
 # Coverage, profiling, and crash outputs
 /coverage/
@@ -72,4 +72,4 @@ Thumbs.db
 coverage/
 
 # Release CLI copied into the Python package while building a wheel
-/crates/bindings-python/python/termtrace/termtrace
+/sdk/python/python/termtrace/termtrace

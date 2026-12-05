@@ -17,8 +17,8 @@ members = [
     "crates/scenario",
     "crates/schema",
     "crates/test-fixture",
-    "crates/bindings-python",
-    "crates/bindings-node",
+    "sdk/python",
+    "sdk/node",
 ]
 exclude = ["fuzz", "tests/consumers/rust"]
 

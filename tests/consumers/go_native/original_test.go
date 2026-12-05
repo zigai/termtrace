@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	termtrace "github.com/zigai/termtrace/go"
+	termtrace "github.com/zigai/termtrace/sdk/go"
 )
 
 const winchLoop = "trap 'echo winch $(stty size)' WINCH; echo ready; while :; do sleep 0.05; done"

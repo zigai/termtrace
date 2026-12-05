@@ -19,7 +19,7 @@ const INITIALISMS: [&str; 19] = [
     "pid", "pty", "rgb", "url", "utf8", "uuid",
 ];
 
-/// Declarations written by hand in `go/values.go`, by schema name, and the Go type they map to.
+/// Declarations written by hand in `sdk/go/values.go`, by schema name, and the Go type they map to.
 const HAND_WRITTEN: [(&str, &str); 5] = [
     ("ExactPath", "Path"),
     ("PathValue", "Path"),
@@ -31,7 +31,7 @@ const HAND_WRITTEN: [(&str, &str); 5] = [
 type Result<T> = result::Result<T, Box<dyn Error>>;
 
 fn main() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../go");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/go");
     let catalog = catalog()?;
 
     let sdk = sdk_catalog()?;

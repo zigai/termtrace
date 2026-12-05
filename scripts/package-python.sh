@@ -10,8 +10,8 @@ fi
 readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly target=$1
 readonly cli=$2
-readonly bundled="$root/crates/bindings-python/python/termtrace/termtrace"
+readonly bundled="$root/sdk/python/python/termtrace/termtrace"
 
 install -m 0755 "$cli" "$bundled"
 trap 'rm -f "$bundled"' EXIT
-uvx --from maturin==1.16.0 maturin build --release --locked --compatibility pypi --target "$target" --manifest-path "$root/crates/bindings-python/Cargo.toml" --out "$root/dist/python"
+uvx --from maturin==1.16.0 maturin build --release --locked --compatibility pypi --target "$target" --manifest-path "$root/sdk/python/Cargo.toml" --out "$root/dist/python"

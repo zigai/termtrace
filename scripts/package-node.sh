@@ -3,7 +3,7 @@
 set -euo pipefail
 
 readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-readonly package_dir="$root/crates/bindings-node"
+readonly package_dir="$root/sdk/node"
 readonly out="$root/dist/npm"
 mkdir -p "$out" "$root/target"
 readonly stage="$(mktemp -d "$root/target/npm-package.XXXXXX")"

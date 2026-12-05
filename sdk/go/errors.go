@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/zigai/termtrace/go/internal/rpc"
+	"github.com/zigai/termtrace/sdk/go/internal/rpc"
 )
 
 // Error is a failure the server reported.
