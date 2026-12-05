@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// Pinned Ghostty source revision used by the semantic adapter.
-pub const GHOSTTY_REVISION: &str = "9781c0afc8225510e33127466f0815eb51086d7d";
+pub const GHOSTTY_REVISION: &str = "573c4a21e02311ae87844af26b6a7a179f82858e";
 /// Derived artifact format version.
 pub const STATE_FORMAT_VERSION: u32 = 11;
 /// Replay-index member listing the retained semantic states.

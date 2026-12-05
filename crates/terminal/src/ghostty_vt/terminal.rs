@@ -22,12 +22,9 @@ const MAX_CONTINUATION_BYTES: usize = MAX_APC_SEQUENCE_BYTES;
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 const CAN: u8 = 0x18;
-const GROUND: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_GROUND.cast_unsigned();
-
-const OSC_START: u32 =
-    sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_START.cast_unsigned();
-
-const OSC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_END.cast_unsigned();
+const GROUND: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_GROUND;
+const OSC_START: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_START;
+const OSC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_END;
 
 mod checkpoint;
 mod effects;
@@ -184,7 +181,7 @@ impl GhosttyVt {
         max_scrollback: usize,
         callbacks: Callbacks,
     ) -> Result<Self> {
-        if let Err(error) = configure_terminal_resource_policy(terminal, max_scrollback) {
+        if let Err(error) = configure_terminal(terminal, max_scrollback) {
             unsafe { sys::ghostty_terminal_free(terminal) };
 
             return Err(error);
@@ -877,10 +874,7 @@ pub(super) fn check(operation: &'static str, result: sys::GhosttyResult) -> Resu
     return Err(Error::GhosttyVt { operation, result });
 }
 
-fn configure_terminal_resource_policy(
-    terminal: sys::GhosttyTerminal,
-    max_scrollback_bytes: usize,
-) -> Result<()> {
+fn configure_terminal(terminal: sys::GhosttyTerminal, max_scrollback_bytes: usize) -> Result<()> {
     check("limit scrollback bytes", unsafe {
         sys::ghostty_terminal_set(
             terminal,
@@ -908,12 +902,22 @@ fn configure_terminal_resource_policy(
     })?;
 
     let continuation_max_bytes = MAX_CONTINUATION_BYTES;
-
-    return check("track unfinished VT input", unsafe {
+    check("track unfinished VT input", unsafe {
         sys::ghostty_terminal_set(
             terminal,
             sys::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
             (&raw const continuation_max_bytes).cast::<c_void>(),
+        )
+    })?;
+
+    // The C API turns Glyph Protocol off by default while the Ghostty app keeps it on.
+    let glyph_protocol = true;
+
+    return check("enable Glyph Protocol", unsafe {
+        sys::ghostty_terminal_set(
+            terminal,
+            sys::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL,
+            (&raw const glyph_protocol).cast::<c_void>(),
         )
     });
 }

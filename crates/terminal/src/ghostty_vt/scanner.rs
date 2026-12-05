@@ -6,22 +6,13 @@ use std::{ffi::c_void, ptr};
 
 const ESC: u8 = 0x1b;
 const SCROLLBACK_BYTES: usize = 1024;
-const GROUND: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_GROUND.cast_unsigned();
-
-const APC_START: u32 =
-    sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_APC_START.cast_unsigned();
-
-const APC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_APC_END.cast_unsigned();
-
-const DCS_START: u32 =
-    sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_DCS_START.cast_unsigned();
-
-const DCS_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_DCS_END.cast_unsigned();
-
-const OSC_START: u32 =
-    sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_START.cast_unsigned();
-
-const OSC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_END.cast_unsigned();
+const GROUND: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_GROUND;
+const APC_START: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_APC_START;
+const APC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_APC_END;
+const DCS_START: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_DCS_START;
+const DCS_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_DCS_END;
+const OSC_START: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_START;
+const OSC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_END;
 const STARTS: u32 = APC_START | DCS_START | OSC_START;
 const ENDS: u32 = APC_END | DCS_END | OSC_END;
 

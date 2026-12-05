@@ -6,11 +6,7 @@ use super::{
     terminal::check,
 };
 use crate::{Error, Result};
-use std::{
-    ffi::{c_char, c_void},
-    mem::size_of,
-    ptr,
-};
+use std::{ffi::c_void, mem::size_of, ptr};
 use termtrace_model::value::ByteString;
 
 /// Encode one focus transition with the pinned terminal encoder.
@@ -34,12 +30,7 @@ pub fn encode_focus(event: FocusEvent) -> Result<ByteString> {
     let mut output = vec![0_u8; required];
     let mut written = 0;
     check("encode focus event", unsafe {
-        sys::ghostty_focus_encode(
-            event,
-            output.as_mut_ptr().cast::<c_char>(),
-            output.len(),
-            &raw mut written,
-        )
+        sys::ghostty_focus_encode(event, output.as_mut_ptr(), output.len(), &raw mut written)
     })?;
     output.truncate(written);
 
@@ -66,47 +57,58 @@ pub(super) fn encode_key(
         sys::ghostty_key_encoder_new(ptr::null(), &raw mut encoder)
     })?;
     let encoder = KeyEncoderGuard(encoder);
-    unsafe {
-        sys::ghostty_key_encoder_setopt_from_terminal(encoder.0, terminal);
-    }
+    check("configure key encoder from terminal", unsafe {
+        sys::ghostty_key_encoder_set_from_terminal(encoder.0, terminal)
+    })?;
 
     let option_as_alt = sys::GhosttyOptionAsAlt_GHOSTTY_OPTION_AS_ALT_FALSE;
-    unsafe {
-        sys::ghostty_key_encoder_setopt(
+    check("set key encoder option-as-alt", unsafe {
+        sys::ghostty_key_encoder_set(
             encoder.0,
             sys::GhosttyKeyEncoderOption_GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
             (&raw const option_as_alt).cast::<c_void>(),
-        );
-    }
+        )
+    })?;
 
     let mut event = ptr::null_mut();
     check("create key event", unsafe {
         sys::ghostty_key_event_new(ptr::null(), &raw mut event)
     })?;
     let event = KeyEventGuard(event);
-    unsafe {
-        sys::ghostty_key_event_set_action(event.0, sys::GhosttyKeyAction_GHOSTTY_KEY_ACTION_PRESS);
-        sys::ghostty_key_event_set_key(event.0, physical_key);
-        sys::ghostty_key_event_set_mods(event.0, modifier_bits(modifiers));
+    check("set key event action", unsafe {
+        sys::ghostty_key_event_set_action(event.0, sys::GhosttyKeyAction_GHOSTTY_KEY_ACTION_PRESS)
+    })?;
+    check("set key event key", unsafe {
+        sys::ghostty_key_event_set_key(event.0, physical_key)
+    })?;
+    check("set key event modifiers", unsafe {
+        sys::ghostty_key_event_set_mods(event.0, modifier_bits(modifiers))
+    })?;
 
-        if let Some((unshifted, produced)) = produced.as_ref() {
+    if let Some((unshifted, produced)) = produced.as_ref() {
+        check("set key event text", unsafe {
             sys::ghostty_key_event_set_utf8(
                 event.0,
-                produced.as_ptr().cast::<c_char>(),
-                produced.len(),
-            );
+                sys::GhosttyString {
+                    ptr: produced.as_ptr(),
+                    len: produced.len(),
+                },
+            )
+        })?;
+        check("set key event unshifted codepoint", unsafe {
+            sys::ghostty_key_event_set_unshifted_codepoint(event.0, u32::from(*unshifted))
+        })?;
 
-            sys::ghostty_key_event_set_unshifted_codepoint(event.0, u32::from(*unshifted));
-
-            if modifiers.shift {
+        if modifiers.shift {
+            check("set key event consumed modifiers", unsafe {
                 sys::ghostty_key_event_set_consumed_mods(
                     event.0,
                     modifier_bits(KeyModifiers {
                         shift: true,
                         ..KeyModifiers::default()
                     }),
-                );
-            }
+                )
+            })?;
         }
     }
 
@@ -132,7 +134,7 @@ pub(super) fn encode_key(
         sys::ghostty_key_encoder_encode(
             encoder.0,
             event.0,
-            output.as_mut_ptr().cast::<c_char>(),
+            output.as_mut_ptr(),
             output.len(),
             &raw mut written,
         )
@@ -170,7 +172,9 @@ pub(super) fn encode_mouse(
         sys::ghostty_mouse_encoder_new(ptr::null(), &raw mut encoder)
     })?;
     let encoder = MouseEncoderGuard(encoder);
-    unsafe { sys::ghostty_mouse_encoder_setopt_from_terminal(encoder.0, terminal) };
+    check("configure mouse encoder from terminal", unsafe {
+        sys::ghostty_mouse_encoder_set_from_terminal(encoder.0, terminal)
+    })?;
 
     let size = sys::GhosttyMouseEncoderSize {
         size: size_of::<sys::GhosttyMouseEncoderSize>(),
@@ -183,13 +187,14 @@ pub(super) fn encode_mouse(
         padding_right: 0,
         padding_left: 0,
     };
-    unsafe {
-        sys::ghostty_mouse_encoder_setopt(
+
+    check("set mouse encoder size", unsafe {
+        sys::ghostty_mouse_encoder_set(
             encoder.0,
             sys::GhosttyMouseEncoderOption_GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
             (&raw const size).cast::<c_void>(),
-        );
-    }
+        )
+    })?;
 
     let mut event = ptr::null_mut();
     check("create mouse event", unsafe {
@@ -216,17 +221,22 @@ pub(super) fn encode_mouse(
         x: (f32::from(column) + 0.5) * f32::from(cell_width),
         y: (f32::from(row) + 0.5) * f32::from(cell_height),
     };
-    unsafe {
-        sys::ghostty_mouse_event_set_action(event.0, action);
 
-        // A null button is pointer motion with no button held; the encoder's event starts
-        // with no button, so only a pressed button needs to be recorded.
-        if let Some(button) = button {
-            sys::ghostty_mouse_event_set_button(event.0, button);
-        }
+    check("set mouse event action", unsafe {
+        sys::ghostty_mouse_event_set_action(event.0, action)
+    })?;
 
-        sys::ghostty_mouse_event_set_position(event.0, position);
+    // A null button is pointer motion with no button held; the encoder's event starts
+    // with no button, so only a pressed button needs to be recorded.
+    if let Some(button) = button {
+        check("set mouse event button", unsafe {
+            sys::ghostty_mouse_event_set_button(event.0, button)
+        })?;
     }
+
+    check("set mouse event position", unsafe {
+        sys::ghostty_mouse_event_set_position(event.0, position)
+    })?;
 
     let mut required = 0;
     let first = unsafe {
@@ -243,7 +253,7 @@ pub(super) fn encode_mouse(
         sys::ghostty_mouse_encoder_encode(
             encoder.0,
             event.0,
-            output.as_mut_ptr().cast::<c_char>(),
+            output.as_mut_ptr(),
             output.len(),
             &raw mut written,
         )
@@ -302,14 +312,14 @@ fn physical_key(key: NamedKey) -> Result<(sys::GhosttyKey, Option<[u8; 1]>)> {
         NamedKey::ArrowLeft => sys::GhosttyKey_GHOSTTY_KEY_ARROW_LEFT,
         NamedKey::ArrowRight => sys::GhosttyKey_GHOSTTY_KEY_ARROW_RIGHT,
         NamedKey::Function(number) if (1..=24).contains(&number) => {
-            return Ok((sys::GhosttyKey_GHOSTTY_KEY_F1 + i32::from(number - 1), None));
+            return Ok((sys::GhosttyKey_GHOSTTY_KEY_F1 + u32::from(number - 1), None));
         }
         NamedKey::Letter(letter) => {
             if let Ok(byte) = u8::try_from(letter)
                 && byte.is_ascii_alphabetic()
             {
                 let lower = byte.to_ascii_lowercase();
-                let index = i32::from(lower - b'a');
+                let index = u32::from(lower - b'a');
 
                 return Ok((sys::GhosttyKey_GHOSTTY_KEY_A + index, Some([lower])));
             }

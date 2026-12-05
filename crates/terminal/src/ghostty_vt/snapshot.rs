@@ -17,6 +17,19 @@ use std::{
 };
 use termtrace_model::value::ByteString;
 
+// Bindgen cannot evaluate the casting `GHOSTTY_STYLE_FLAG_*` macros in style.h, so the bits are
+// restated here.
+const GHOSTTY_STYLE_FLAG_BOLD: sys::GhosttyStyleFlags = 1 << 0;
+const GHOSTTY_STYLE_FLAG_ITALIC: sys::GhosttyStyleFlags = 1 << 1;
+const GHOSTTY_STYLE_FLAG_FAINT: sys::GhosttyStyleFlags = 1 << 2;
+const GHOSTTY_STYLE_FLAG_BLINK: sys::GhosttyStyleFlags = 1 << 3;
+const GHOSTTY_STYLE_FLAG_INVERSE: sys::GhosttyStyleFlags = 1 << 4;
+const GHOSTTY_STYLE_FLAG_INVISIBLE: sys::GhosttyStyleFlags = 1 << 5;
+const GHOSTTY_STYLE_FLAG_STRIKETHROUGH: sys::GhosttyStyleFlags = 1 << 6;
+const GHOSTTY_STYLE_FLAG_OVERLINE: sys::GhosttyStyleFlags = 1 << 7;
+const GHOSTTY_STYLE_UNDERLINE_SHIFT: u32 = sys::GHOSTTY_STYLE_UNDERLINE_SHIFT;
+const GHOSTTY_STYLE_UNDERLINE_MASK: sys::GhosttyStyleFlags = 0x7 << GHOSTTY_STYLE_UNDERLINE_SHIFT;
+
 // Mode numbers with their ANSI flag, ANSI modes first, in the order snapshots list them.
 const MODES: [(u16, bool); 41] = [
     (2, true),
@@ -225,34 +238,29 @@ pub(super) fn format(terminal: sys::GhosttyTerminal, format: Format) -> Result<V
         Format::Html => sys::GhosttyFormatterFormat_GHOSTTY_FORMATTER_FORMAT_HTML,
     };
 
-    let screen = sys::GhosttyFormatterScreenExtra {
-        size: size_of::<sys::GhosttyFormatterScreenExtra>(),
-        cursor: true,
-        style: true,
-        hyperlink: true,
-        protection: true,
-        kitty_keyboard: true,
-        charsets: true,
-    };
-    let extra = sys::GhosttyFormatterTerminalExtra {
-        size: size_of::<sys::GhosttyFormatterTerminalExtra>(),
-        palette: true,
-        modes: true,
-        scrolling_region: true,
-        tabstops: true,
-        pwd: true,
-        keyboard: true,
-        screen,
-    };
-    let options = sys::GhosttyFormatterTerminalOptions {
-        size: size_of::<sys::GhosttyFormatterTerminalOptions>(),
-        emit,
-        unwrap: false,
-        trim: true,
-        extra,
-        selection: ptr::null(),
-    };
-    let formatter = Formatter::new(terminal, options)?;
+    let formatter = Formatter::new(terminal)?;
+    formatter.set(
+        "set formatter output format",
+        sys::GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_EMIT,
+        &emit,
+    )?;
+    formatter.set(
+        "set formatter unwrap",
+        sys::GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_UNWRAP,
+        &false,
+    )?;
+    formatter.set(
+        "set formatter trim",
+        sys::GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_TRIM,
+        &true,
+    )?;
+
+    let extras: sys::GhosttyFormatterExtras = sys::GHOSTTY_FORMATTER_EXTRAS_ALL;
+    formatter.set(
+        "set formatter extras",
+        sys::GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_EXTRAS,
+        &extras,
+    )?;
     return formatter.output();
 }
 
@@ -407,17 +415,14 @@ struct TerminalView {
 impl TerminalView {
     fn read(terminal: sys::GhosttyTerminal) -> Result<Self> {
         let mut view = Self {
-            style: sys::GhosttyStyle {
-                size: size_of::<sys::GhosttyStyle>(),
-                ..Default::default()
-            },
+            style: sys::GhosttyStyle::default(),
             title: sys::GhosttyString::default(),
             working_directory: sys::GhosttyString::default(),
         };
         get_multi(
             [
                 (
-                    sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_STYLE,
+                    sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE,
                     (&raw mut view.style).cast::<c_void>(),
                     "get active cursor style",
                 ),
@@ -557,7 +562,7 @@ fn decode_dirty_state(dirty: sys::GhosttyRenderStateDirty) -> Result<DirtyState>
         result => {
             return Err(Error::GhosttyVt {
                 operation: "decode dirty state",
-                result,
+                result: result.cast_signed(),
             });
         }
     }
@@ -691,7 +696,7 @@ fn reset_render_dirty(render: sys::GhosttyRenderState) -> Result<()> {
     return check("reset render dirty state", unsafe {
         sys::ghostty_render_state_set(
             render,
-            sys::GhosttyRenderStateOption_GHOSTTY_RENDER_STATE_OPTION_DIRTY,
+            sys::GhosttyRenderStateOption_GHOSTTY_RENDER_STATE_OPT_DIRTY,
             (&raw const clean).cast::<c_void>(),
         )
     });
@@ -873,16 +878,24 @@ impl Drop for RenderIterators {
 struct Formatter(sys::GhosttyFormatter);
 
 impl Formatter {
-    fn new(
-        terminal: sys::GhosttyTerminal,
-        options: sys::GhosttyFormatterTerminalOptions,
-    ) -> Result<Self> {
+    fn new(terminal: sys::GhosttyTerminal) -> Result<Self> {
         let mut formatter = ptr::null_mut();
         check("create terminal formatter", unsafe {
-            sys::ghostty_formatter_terminal_new(ptr::null(), &raw mut formatter, terminal, options)
+            sys::ghostty_formatter_terminal_new(ptr::null(), &raw mut formatter, terminal)
         })?;
 
         return Ok(Self(formatter));
+    }
+
+    fn set<T>(
+        &self,
+        operation: &'static str,
+        option: sys::GhosttyFormatterOption,
+        value: &T,
+    ) -> Result<()> {
+        return check(operation, unsafe {
+            sys::ghostty_formatter_set(self.0, option, ptr::from_ref(value).cast::<c_void>())
+        });
     }
 
     fn output(&self) -> Result<Vec<u8>> {
@@ -939,11 +952,7 @@ fn read_cell(
     column: u16,
     selected: bool,
 ) -> Result<CellState> {
-    let mut style = sys::GhosttyStyle {
-        size: size_of::<sys::GhosttyStyle>(),
-        ..Default::default()
-    };
-
+    let mut style = sys::GhosttyStyle::default();
     let mut raw: sys::GhosttyCell = Default::default();
     let mut stack_buffer = [0_u8; 24];
     let mut buffer = sys::GhosttyBuffer {
@@ -1067,7 +1076,7 @@ fn decode_wide_kind(wide: sys::GhosttyCellWide) -> Result<WideKind> {
         result => {
             return Err(Error::GhosttyVt {
                 operation: "decode cell wide kind",
-                result,
+                result: result.cast_signed(),
             });
         }
     }
@@ -1113,7 +1122,7 @@ fn optional_cell_color(
 
     match result {
         sys::GhosttyResult_GHOSTTY_SUCCESS => return Ok(Some(color.into())),
-        sys::GhosttyResult_GHOSTTY_INVALID_VALUE => return Ok(None),
+        sys::GhosttyResult_GHOSTTY_NO_VALUE => return Ok(None),
         result => {
             return Err(Error::GhosttyVt {
                 operation: "get cell color",
@@ -1124,24 +1133,27 @@ fn optional_cell_color(
 }
 
 fn decode_style(style: sys::GhosttyStyle) -> Result<CellStyle> {
+    let has_flag = |flag: sys::GhosttyStyleFlags| return style.flags & flag != 0;
     return Ok(CellStyle {
         foreground: decode_color(style.fg_color)?,
         background: decode_color(style.bg_color)?,
         underline_color: decode_color(style.underline_color)?,
-        bold: style.bold,
-        italic: style.italic,
-        faint: style.faint,
-        blink: style.blink,
-        inverse: style.inverse,
-        invisible: style.invisible,
-        strikethrough: style.strikethrough,
-        overline: style.overline,
-        underline: style.underline,
+        bold: has_flag(GHOSTTY_STYLE_FLAG_BOLD),
+        italic: has_flag(GHOSTTY_STYLE_FLAG_ITALIC),
+        faint: has_flag(GHOSTTY_STYLE_FLAG_FAINT),
+        blink: has_flag(GHOSTTY_STYLE_FLAG_BLINK),
+        inverse: has_flag(GHOSTTY_STYLE_FLAG_INVERSE),
+        invisible: has_flag(GHOSTTY_STYLE_FLAG_INVISIBLE),
+        strikethrough: has_flag(GHOSTTY_STYLE_FLAG_STRIKETHROUGH),
+        overline: has_flag(GHOSTTY_STYLE_FLAG_OVERLINE),
+        underline: i32::from(
+            (style.flags & GHOSTTY_STYLE_UNDERLINE_MASK) >> GHOSTTY_STYLE_UNDERLINE_SHIFT,
+        ),
     });
 }
 
 fn decode_color(color: sys::GhosttyStyleColor) -> Result<ColorSpec> {
-    match color.tag {
+    match u32::from(color.tag) {
         sys::GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_NONE => return Ok(ColorSpec::None),
         sys::GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_PALETTE => {
             return Ok(ColorSpec::Palette(unsafe { color.value.palette }));
@@ -1149,33 +1161,29 @@ fn decode_color(color: sys::GhosttyStyleColor) -> Result<ColorSpec> {
         sys::GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_RGB => {
             return Ok(ColorSpec::Rgb(unsafe { color.value.rgb }.into()));
         }
-        result => {
+        tag => {
             return Err(Error::GhosttyVt {
                 operation: "decode style color",
-                result,
+                result: tag.cast_signed(),
             });
         }
     }
 }
 
-fn decode_cursor_style(style: sys::GhosttyRenderStateCursorVisualStyle) -> Result<CursorStyle> {
+fn decode_cursor_style(style: sys::GhosttyCursorStyle) -> Result<CursorStyle> {
     match style {
-        sys::GhosttyRenderStateCursorVisualStyle_GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR => {
-            return Ok(CursorStyle::Bar);
-        }
-        sys::GhosttyRenderStateCursorVisualStyle_GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK => {
-            return Ok(CursorStyle::Block);
-        }
-        sys::GhosttyRenderStateCursorVisualStyle_GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE => {
+        sys::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BAR => return Ok(CursorStyle::Bar),
+        sys::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK => return Ok(CursorStyle::Block),
+        sys::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_UNDERLINE => {
             return Ok(CursorStyle::Underline);
         }
-        sys::GhosttyRenderStateCursorVisualStyle_GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW => {
+        sys::GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => {
             return Ok(CursorStyle::HollowBlock);
         }
         result => {
             return Err(Error::GhosttyVt {
                 operation: "decode cursor style",
-                result,
+                result: result.cast_signed(),
             });
         }
     }

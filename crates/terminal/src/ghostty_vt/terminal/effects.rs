@@ -140,10 +140,6 @@ unsafe extern "C" fn clipboard_write(
     let Some(write) = (unsafe { write.as_ref() }) else {
         return;
     };
-    if write.size < size_of::<sys::GhosttyClipboardWrite>() {
-        return;
-    }
-
     let target = match write.location {
         sys::GhosttyClipboardLocation_GHOSTTY_CLIPBOARD_LOCATION_STANDARD => {
             ClipboardTarget::Standard
@@ -200,10 +196,6 @@ unsafe extern "C" fn desktop_notification(
     let Some(notification) = (unsafe { notification.as_ref() }) else {
         return;
     };
-    if notification.size < size_of::<sys::GhosttyTerminalDesktopNotification>() {
-        return;
-    }
-
     report(
         userdata,
         TerminalEffect::DesktopNotification {
@@ -221,10 +213,6 @@ unsafe extern "C" fn progress_report(
     let Some(progress) = (unsafe { progress.as_ref() }) else {
         return;
     };
-    if progress.size < size_of::<sys::GhosttyTerminalProgressReport>() {
-        return;
-    }
-
     let state = match progress.state {
         sys::GhosttyTerminalProgressState_GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE => {
             ProgressState::Remove
@@ -259,9 +247,6 @@ unsafe extern "C" fn semantic_prompt(
     let Some(event) = (unsafe { event.as_ref() }) else {
         return;
     };
-    if event.size < size_of::<sys::GhosttyTerminalSemanticPrompt>() {
-        return;
-    }
 
     let optional = |string| {
         let bytes = unsafe { borrowed(string) };
