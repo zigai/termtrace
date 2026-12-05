@@ -6,13 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-import termtrace from "@zigai/termtrace";
-import type {
-    ArtifactProvenancePresentationOutput,
-    PresentationSourceNative,
+import {
+    Edit,
+    Termtrace,
+    select,
+    type ArtifactProvenancePresentationOutput,
+    type PresentationSourceNative,
 } from "@zigai/termtrace";
-
-const { Termtrace, Edit, select } = termtrace;
 
 const binary = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)

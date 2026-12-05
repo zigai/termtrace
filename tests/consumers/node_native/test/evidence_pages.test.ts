@@ -3,10 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import termtrace from "@zigai/termtrace";
-import type { ByteOutputPage, EventPageCursor, ProjectedEventPage } from "@zigai/termtrace";
+import {
+    Events,
+    Output,
+    Termtrace,
+    type ByteOutputPage,
+    type EventPageCursor,
+    type ProjectedEventPage,
+} from "@zigai/termtrace";
 
-const { Termtrace, Events, Output } = termtrace;
 const root = path.resolve(import.meta.dirname, "../../../..");
 const fixture = JSON.parse(
     fs.readFileSync(path.join(root, "fixtures/conformance/sdk/evidence-pages.json"), "utf8"),
@@ -93,6 +98,7 @@ test("public native pages retain exact bytes, follow positions and completion re
         }
         for (const limit of [0, 4194305]) await assert.rejects(output.page(null, limit));
         assert.throws(() => output.page({ ...first.cursor, byte_offset: -1n }, 2), TypeError);
+        // @ts-expect-error Unknown event kinds are rejected at runtime.
         await assert.rejects(events.page(null, 1, false, ["invented"]));
         // @ts-expect-error Misspelled verification levels are rejected at runtime.
         assert.throws(() => client.verifySession(recording.path, "signatur"), TypeError);

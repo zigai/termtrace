@@ -4,23 +4,23 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import termtrace from "@zigai/termtrace";
-import type {
-    EvidencePolicy,
-    FinalizationReport,
-    MutationFailure,
-    QueryResult,
-    Recording,
-    ScreenFrame as Frame,
-    ScreenMatch,
-    SnapshotProfile,
-    TermtraceError,
+import {
+    LocatorSpec,
+    ScreenFrame,
+    Termtrace,
+    finalizeRecordings,
+    type EvidencePolicy,
+    type FinalizationReport,
+    type MutationFailure,
+    type QueryResult,
+    type Recording,
+    type ScreenMatch,
+    type SnapshotProfile,
+    type TermtraceError,
 } from "@zigai/termtrace";
 import * as t from "@zigai/termtrace/testing";
 import { assertScreenText, normalizedSnapshot, withTermtrace } from "@zigai/termtrace/testing";
 import type { TermtraceTestDiagnostics, WithTermtraceContext } from "@zigai/termtrace/testing";
-
-const { ScreenFrame, LocatorSpec, Termtrace, finalizeRecordings } = termtrace;
 
 type Diagnosed = { termtrace: TermtraceTestDiagnostics };
 
@@ -587,7 +587,11 @@ test("ESM named imports: action -> presented observation -> shared assertion", a
 });
 
 // Compile-time API checks: tsc verifies these; the test runner never calls them.
-async function consumer(frame: Frame, query: QueryResult, selected: ScreenMatch): Promise<void> {
+async function consumer(
+    frame: ScreenFrame,
+    query: QueryResult,
+    selected: ScreenMatch,
+): Promise<void> {
     t.assertScreenText(frame, "READY");
     t.assertCount(query, 1);
     t.assertExists(query);

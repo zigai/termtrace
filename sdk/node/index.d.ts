@@ -75,6 +75,13 @@ export interface MutationFailure extends ActorTermtraceError {
   step?: bigint
   send_request_id?: string
 }
+type LocatorErrorOf<Failure, Carried> = Failure extends unknown
+  ? ActorTermtraceError & Failure & Carried & { details: Failure }
+  : never
+/** A locator query, timeout, or cancellation failure; waits also carry their last frame. */
+export type LocatorError =
+  | LocatorErrorOf<QueryError, unknown>
+  | LocatorErrorOf<LocatorWaitFailure, { frame: ScreenFrame | null }>
 export interface OriginalCaptureError extends ManagementTermtraceError {
   reason: string
   completion: SessionCompletion | null
@@ -330,7 +337,7 @@ export type JsDiagnostics = Diagnostics
 
 export declare class Events {
   constructor(path: Arg<ExactPath>)
-  page(cursor?: Arg<EventPageCursor> | undefined | null, limit?: Arg<number> | undefined | null, metadataOnly?: boolean | undefined | null, eventTypes?: Array<string> | undefined | null): Promise<Model<ProjectedEventPage>>
+  page(cursor?: Arg<EventPageCursor> | undefined | null, limit?: Arg<number> | undefined | null, metadataOnly?: boolean | undefined | null, eventTypes?: Array<Event['type']> | null): Promise<Model<ProjectedEventPage>>
   follow(nextEventSeq?: Arg<bigint> | undefined | null): Promise<Model<EventFollowPosition>>
   cursorToJson(cursor: Arg<EventPageCursor>): string
   cursorFromJson(text: string): Model<EventPageCursor>

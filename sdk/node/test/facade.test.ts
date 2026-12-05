@@ -4,14 +4,30 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import termtrace from "../index.js";
-import type { MutationFailure, TermtraceError } from "../index.js";
-
-const { ActionResult, Termtrace } = termtrace;
+import { ActionResult, Termtrace, type MutationFailure, type TermtraceError } from "../index.js";
 
 const TERMTRACE_BIN = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
     : path.resolve(import.meta.dirname, "../../../target/debug/termtrace");
+
+test("every value the declarations export is an ESM named export", async () => {
+    const declarations = fs.readFileSync(path.join(import.meta.dirname, "../index.d.ts"), "utf8");
+    const declared = [
+        ...Array.from(
+            declarations.matchAll(/^export declare (?:class|function) (\w+)/gm),
+            (match) => match[1],
+        ),
+        ...Array.from(declarations.matchAll(/^export \{ ([^}]+) \}/gm), (match) =>
+            match[1].split(",").map((name) => name.trim()),
+        ).flat(),
+    ];
+    const namespace: Record<string, unknown> = await import("../index.js");
+    assert.ok(declared.includes("Termtrace") && declared.includes("select"));
+    assert.deepEqual(
+        declared.filter((name) => namespace[name] === undefined),
+        [],
+    );
+});
 
 test("the package entry point keeps the typed, fluent, and sealing facade", async () => {
     assert.throws(() => ActionResult.fromJson("{}"), TypeError);

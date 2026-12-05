@@ -382,7 +382,7 @@ pub enum LocatorCondition {
     /// No match.
     Absent,
     /// Exactly this many matches.
-    Count(usize),
+    Count(#[schemars(extend("x-termtrace-safe-number" = true))] usize),
 }
 
 impl LocatorCondition {

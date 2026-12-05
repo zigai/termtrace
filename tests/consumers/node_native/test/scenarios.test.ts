@@ -5,10 +5,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import termtrace from "@zigai/termtrace";
-import type { ScenarioSuiteReport } from "@zigai/termtrace";
-
-const { Termtrace, scenarioCiFailed, writeScenarioJunit } = termtrace;
+import {
+    Termtrace,
+    scenarioCiFailed,
+    writeScenarioJunit,
+    type ScenarioSuiteReport,
+} from "@zigai/termtrace";
 
 const binary = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)

@@ -1511,8 +1511,8 @@ class FrameSettings(TypedDict):
 class FrameSettingsInput(TypedDict):
     "Everything that controls one framed capture."
 
-    background: NotRequired[FrameBackground | None]
-    canvas: NotRequired[FrameCanvas | None]
+    background: NotRequired[Literal["transparent"] | str | FrameBackground | None]
+    canvas: NotRequired[Literal["auto"] | str | int | FrameCanvas | None]
     crop: NotRequired[FrameCropInput | None]
     dpi: NotRequired[int | None]
     edge: NotRequired[FrameEdgeInput | None]
@@ -1520,7 +1520,7 @@ class FrameSettingsInput(TypedDict):
     position: NotRequired[FramePosition | None]
     preset: NotRequired[FramePreset]
     radius_points: NotRequired[float | None]
-    shadow: NotRequired[FrameShadow | None]
+    shadow: NotRequired[Literal["none", "soft", "strong"] | FrameShadow | None]
     title: NotRequired[str | None]
     title_font: NotRequired[FrameTitleFontInput | None]
     titlebar_color: NotRequired[str | None]

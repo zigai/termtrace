@@ -3,26 +3,24 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-import termtrace from "../index.js";
-import type {
-    LocatorSpec as Locator,
-    MatchRange,
-    ScreenFrame as Frame,
-    ScreenFrameData,
-    ScreenFrameSourceActor,
-    ScreenMatch,
-    TermtraceError,
+import {
+    LocatorSpec,
+    ScreenFrame,
+    type LocatorError,
+    type MatchRange,
+    type ScreenFrameData,
+    type ScreenFrameSourceActor,
+    type ScreenMatch,
+    type TermtraceError,
 } from "../index.js";
-
-const { LocatorSpec, ScreenFrame } = termtrace;
 
 const fixtures = path.join(import.meta.dirname, "../../../fixtures/conformance/locators");
 const parity = JSON.parse(fs.readFileSync(path.join(fixtures, "parity.json"), "utf8"));
 // The frame is decoded natively from raw text so its u64 fields never pass through Number.
 const frameJson = fs.readFileSync(path.join(fixtures, parity.frame), "utf8");
 
-function spec(description: any): Locator {
-    let locator: Locator;
+function spec(description: any): LocatorSpec {
+    let locator: LocatorSpec;
     if ("text" in description) locator = LocatorSpec.text(description.text);
     else if ("exact" in description) locator = LocatorSpec.exact(description.exact);
     else if ("regex" in description) locator = LocatorSpec.regex(description.regex);
@@ -36,7 +34,7 @@ function spec(description: any): Locator {
 
 const triples = (ranges: MatchRange[]) => ranges.map((r) => [r.row, r.start_column, r.end_column]);
 
-function checkCase(frame: Frame, testCase: any) {
+function checkCase(frame: ScreenFrame, testCase: any) {
     const { name, expect } = testCase;
     let found: ScreenMatch[];
     try {
@@ -46,20 +44,22 @@ function checkCase(frame: Frame, testCase: any) {
         else if (operation === "nth") found = [result.nth(testCase.index)];
         else found = [result[operation as "first" | "single"]()];
     } catch (caught) {
-        const error = caught as TermtraceError & Record<string, unknown>;
+        const error = caught as LocatorError;
         assert.ok(expect.error, `${name}: ${error.message}`);
         assert.equal(error.kind, expect.error.kind, name);
         assert.deepEqual(error.effect, { kind: "not_applied" }, name);
         for (const field of ["count", "index", "state_hash"]) {
             if (field in expect.error && !(field === "count" && expect.error.kind === "no_match"))
                 assert.equal(
-                    error[field],
+                    Reflect.get(error, field),
                     field === "state_hash" ? expect.error[field] : BigInt(expect.error[field]),
                     `${name}: ${field}`,
                 );
         }
-        if (expect.error.ranges)
-            assert.deepEqual(triples(error.ranges as MatchRange[]), expect.error.ranges, name);
+        if (expect.error.ranges) {
+            assert.ok("ranges" in error, name);
+            assert.deepEqual(triples(error.ranges), expect.error.ranges, name);
+        }
         return;
     }
     assert.ok(expect.matches, `${name}: unexpected success`);

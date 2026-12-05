@@ -75,6 +75,13 @@ export interface MutationFailure extends ActorTermtraceError {
   step?: bigint
   send_request_id?: string
 }
+type LocatorErrorOf<Failure, Carried> = Failure extends unknown
+  ? ActorTermtraceError & Failure & Carried & { details: Failure }
+  : never
+/** A locator query, timeout, or cancellation failure; waits also carry their last frame. */
+export type LocatorError =
+  | LocatorErrorOf<QueryError, unknown>
+  | LocatorErrorOf<LocatorWaitFailure, { frame: ScreenFrame | null }>
 export interface OriginalCaptureError extends ManagementTermtraceError {
   reason: string
   completion: SessionCompletion | null

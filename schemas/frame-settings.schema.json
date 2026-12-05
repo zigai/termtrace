@@ -450,6 +450,15 @@
     "background": {
       "anyOf": [
         {
+          "const": "transparent",
+          "x-termtrace-shorthand": true
+        },
+        {
+          "pattern": "^#",
+          "type": "string",
+          "x-termtrace-shorthand": true
+        },
+        {
           "$ref": "#/$defs/FrameBackground"
         },
         {
@@ -461,6 +470,21 @@
     },
     "canvas": {
       "anyOf": [
+        {
+          "const": "auto",
+          "x-termtrace-shorthand": true
+        },
+        {
+          "pattern": "^[0-9]+(:[0-9]+)?$",
+          "type": "string",
+          "x-termtrace-shorthand": true
+        },
+        {
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer",
+          "x-termtrace-shorthand": true
+        },
         {
           "$ref": "#/$defs/FrameCanvas"
         },
@@ -542,6 +566,14 @@
     },
     "shadow": {
       "anyOf": [
+        {
+          "enum": [
+            "none",
+            "soft",
+            "strong"
+          ],
+          "x-termtrace-shorthand": true
+        },
         {
           "$ref": "#/$defs/FrameShadow"
         },

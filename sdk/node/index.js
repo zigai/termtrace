@@ -207,25 +207,56 @@ if (typeof Symbol.asyncDispose !== "undefined" && nativeBinding.Recording) {
 module.exports = nativeBinding;
 module.exports.default = nativeBinding;
 
-// Static CommonJS names preserve ordinary ESM named imports for the additive namespaces.
-module.exports.Events = nativeBinding.Events;
-module.exports.Output = nativeBinding.Output;
-
+// Node detects CommonJS names for ESM named imports only from static assignments like these.
+module.exports.ActionBuilder = nativeBinding.ActionBuilder;
+module.exports.ActionResult = nativeBinding.ActionResult;
+module.exports.CancelToken = nativeBinding.CancelToken;
 module.exports.Diagnostics = nativeBinding.Diagnostics;
-module.exports.Evidence = nativeBinding.Evidence;
-module.exports.Registry = nativeBinding.Registry;
-
-module.exports.Tmux = nativeBinding.Tmux;
-module.exports.System = nativeBinding.System;
-module.exports.Instrumentation = nativeBinding.Instrumentation;
-module.exports.Native = nativeBinding.Native;
-
 module.exports.Edit = nativeBinding.Edit;
+module.exports.Events = nativeBinding.Events;
+module.exports.Evidence = nativeBinding.Evidence;
+module.exports.ExpectationMismatchError = nativeBinding.ExpectationMismatchError;
+module.exports.Instrumentation = nativeBinding.Instrumentation;
+module.exports.Locator = nativeBinding.Locator;
+module.exports.LocatorSpec = nativeBinding.LocatorSpec;
+module.exports.LocatorWaitResult = nativeBinding.LocatorWaitResult;
+module.exports.Native = nativeBinding.Native;
+module.exports.OriginalRecording = nativeBinding.OriginalRecording;
+module.exports.Output = nativeBinding.Output;
+module.exports.Pointer = nativeBinding.Pointer;
+module.exports.QueryResult = nativeBinding.QueryResult;
+module.exports.Recording = nativeBinding.Recording;
+module.exports.Registry = nativeBinding.Registry;
+module.exports.ResolvedState = nativeBinding.ResolvedState;
+module.exports.Screen = nativeBinding.Screen;
+module.exports.ScreenFrame = nativeBinding.ScreenFrame;
+module.exports.ScreenMatch = nativeBinding.ScreenMatch;
 module.exports.Selector = nativeBinding.Selector;
-module.exports.select = nativeBinding.select;
-module.exports.scope = nativeBinding.scope;
+module.exports.Session = nativeBinding.Session;
+module.exports.System = nativeBinding.System;
+module.exports.Termtrace = nativeBinding.Termtrace;
+module.exports.Tmux = nativeBinding.Tmux;
+module.exports.assertCount = nativeBinding.assertCount;
+module.exports.assertCursor = nativeBinding.assertCursor;
+module.exports.assertExists = nativeBinding.assertExists;
+module.exports.assertMaskedSnapshotFile = nativeBinding.assertMaskedSnapshotFile;
+module.exports.assertMatchStyle = nativeBinding.assertMatchStyle;
+module.exports.assertMatchText = nativeBinding.assertMatchText;
+module.exports.assertNeutralRegion = nativeBinding.assertNeutralRegion;
+module.exports.assertNoPresentedTransient = nativeBinding.assertNoPresentedTransient;
+module.exports.assertNoWrappedRows = nativeBinding.assertNoWrappedRows;
+module.exports.assertNotExists = nativeBinding.assertNotExists;
+module.exports.assertScreenText = nativeBinding.assertScreenText;
+module.exports.assertSnapshotFile = nativeBinding.assertSnapshotFile;
+module.exports.failNegation = nativeBinding.failNegation;
+module.exports.finalizeRecordings = nativeBinding.finalizeRecordings;
+module.exports.maskedSnapshot = nativeBinding.maskedSnapshot;
 module.exports.normalizeEdit = nativeBinding.normalizeEdit;
-module.exports.sourceForOutputFrame = nativeBinding.sourceForOutputFrame;
+module.exports.normalizedSnapshot = nativeBinding.normalizedSnapshot;
 module.exports.outputFramesForSourceFrame = nativeBinding.outputFramesForSourceFrame;
-module.exports.writeScenarioJunit = nativeBinding.writeScenarioJunit;
 module.exports.scenarioCiFailed = nativeBinding.scenarioCiFailed;
+module.exports.scope = nativeBinding.scope;
+module.exports.select = nativeBinding.select;
+module.exports.sourceForOutputFrame = nativeBinding.sourceForOutputFrame;
+module.exports.version = nativeBinding.version;
+module.exports.writeScenarioJunit = nativeBinding.writeScenarioJunit;

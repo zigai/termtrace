@@ -94,7 +94,7 @@ impl JsEvents {
         cursor: Option<Arg<EventPageCursor>>,
         limit: Option<Arg<u16>>,
         metadata_only: Option<bool>,
-        event_types: Option<Vec<String>>,
+        #[napi(ts_arg_type = "Array<Event['type']> | null")] event_types: Option<Vec<String>>,
     ) -> napi::Result<Model<ProjectedEventPage>> {
         let path = self.path.clone();
         return tokio::task::spawn_blocking(move || {

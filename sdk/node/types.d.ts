@@ -1588,9 +1588,9 @@ export interface FrameRowRange {
 /** Everything that controls one framed capture. */
 export interface FrameSettings {
   /** Canvas fill. */
-  background?: FrameBackground | null
+  background?: "transparent" | string | FrameBackground | null
   /** Canvas sizing rule. */
-  canvas?: FrameCanvas | null
+  canvas?: "auto" | string | number | FrameCanvas | null
   /** Recording grid crop. */
   crop?: FrameCrop | null
   /** Capture DPI used to turn points into pixels. */
@@ -1606,7 +1606,7 @@ export interface FrameSettings {
   /** Window corner radius in points. */
   radius_points?: number | null
   /** Shadow under the window. */
-  shadow?: FrameShadow | null
+  shadow?: "none" | "soft" | "strong" | FrameShadow | null
   /** Title text; omitted draws no title. */
   title?: string | null
   /** Title font, overriding the preset's font. */
@@ -2079,7 +2079,7 @@ export type LocatorCondition = "exists" | "absent" | LocatorConditionCount
 
 /** Exactly this many matches. */
 export interface LocatorConditionCount {
-  count: bigint
+  count: bigint | number
 }
 
 /** Typed details of a locator query, timeout, or cancellation failure. */
@@ -2579,7 +2579,7 @@ export interface OriginalLaunchOptions {
   /** Terminate after this many output bytes, retaining all of them. */
   output_byte_budget?: bigint | null
   /** Acquisition and recorder startup deadline. */
-  startup_timeout_ms?: bigint | null
+  startup_timeout_ms?: bigint | number | null
   /** Registry state root for `alias`. */
   state_root?: string | null
   /** Initial Ghostty window size in pixels; the grid follows its font metrics. */

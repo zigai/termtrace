@@ -575,6 +575,7 @@ pub struct OriginalLaunchOptions {
     pub environment: Option<EnvironmentSpec>,
     /// Acquisition and recorder startup deadline.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub startup_timeout_ms: Option<u64>,
     /// Terminate after this many output bytes, retaining all of them.
     #[serde(default)]

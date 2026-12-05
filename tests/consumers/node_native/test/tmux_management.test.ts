@@ -4,14 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import termtrace from "@zigai/termtrace";
-import type {
-    ManagementTermtraceError,
-    TmuxCatalogGaps,
-    TmuxCatalogTracks,
+import {
+    Registry,
+    Tmux,
+    type ManagementTermtraceError,
+    type TmuxCatalogGaps,
+    type TmuxCatalogTracks,
 } from "@zigai/termtrace";
-
-const { Tmux, Registry } = termtrace;
 const binary =
     process.env.TERMTRACE_BIN ||
     path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");

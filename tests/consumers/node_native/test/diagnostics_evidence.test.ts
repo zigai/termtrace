@@ -5,27 +5,28 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import termtrace from "@zigai/termtrace";
-import type {
-    ApplicationAcknowledgement,
-    EnvironmentSpec,
-    EventApplication,
-    JsonValue,
-    ManagementTermtraceError,
-    RegistryEntry,
-    RestartConfiguration,
-    RestartFailureFacts,
-    SaveOutcome,
-    StatePoint,
-    Termtrace as TermtraceClient,
-    TimelineEntry,
-    TimelineItemSemanticState,
-    TimelinePage,
-    TmuxGapCatalogEntry,
-    VerificationReport,
+import {
+    Edit,
+    Instrumentation,
+    Registry,
+    Termtrace,
+    select,
+    type ApplicationAcknowledgement,
+    type EnvironmentSpec,
+    type EventApplication,
+    type JsonValue,
+    type ManagementTermtraceError,
+    type RegistryEntry,
+    type RestartConfiguration,
+    type RestartFailureFacts,
+    type SaveOutcome,
+    type StatePoint,
+    type TimelineEntry,
+    type TimelineItemSemanticState,
+    type TimelinePage,
+    type TmuxGapCatalogEntry,
+    type VerificationReport,
 } from "@zigai/termtrace";
-
-const { Termtrace, Instrumentation, Registry, Edit, select } = termtrace;
 type SemanticStateEntry = TimelineEntry & { item: TimelineItemSemanticState };
 const repo = path.resolve(import.meta.dirname, "../../../..");
 const binary = process.env.TERMTRACE_BIN || path.join(repo, "target/debug/termtrace");
@@ -672,7 +673,7 @@ function nested(
     void unsafe;
     return timestamp + seq;
 }
-async function surfaces(client: TermtraceClient): Promise<void> {
+async function surfaces(client: Termtrace): Promise<void> {
     await client.evidence(new Uint8Array([47])).save(new Uint8Array([47]), ["png", "deep-json"], {
         selector: "monotonic_ns",
         monotonic_ns: 9007199254740993n,

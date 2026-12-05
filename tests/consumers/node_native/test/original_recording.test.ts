@@ -6,17 +6,16 @@ import path from "node:path";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 
-import termtrace from "@zigai/termtrace";
-import type {
-    ManagementTermtraceError,
-    OriginalCaptureError,
-    OriginalLaunchOptions,
-    OriginalRecording,
-    RecordOriginalOptions,
-    TermtraceError,
+import {
+    CancelToken,
+    Termtrace,
+    type ManagementTermtraceError,
+    type OriginalCaptureError,
+    type OriginalLaunchOptions,
+    type OriginalRecording,
+    type RecordOriginalOptions,
+    type TermtraceError,
 } from "@zigai/termtrace";
-
-const { CancelToken, Termtrace } = termtrace;
 
 const TERMTRACE_BIN = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
@@ -24,7 +23,6 @@ const TERMTRACE_BIN = process.env.TERMTRACE_BIN
 const OPTIONS: RecordOriginalOptions = {
     grid: { cols: 80, rows: 24 },
     canvas: { width: 1280, height: 720 },
-    // @ts-expect-error The declared type is bigint, but the binding also accepts a safe number.
     startup_timeout_ms: 60000,
 };
 const LOOP = "trap 'echo winch $(stty size)' WINCH; echo ready; while :; do sleep 0.05; done";

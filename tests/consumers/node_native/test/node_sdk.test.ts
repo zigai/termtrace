@@ -6,44 +6,49 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 
-import termtrace from "@zigai/termtrace";
 import { withTermtrace, type TermtraceTestDiagnostics } from "@zigai/termtrace/testing";
-import type {
-    ActionResult as ActionResultHandle,
-    ActorTermtraceError,
-    ArtifactProvenancePresentationOutput,
-    CursorState,
-    EditFailureError,
-    EditInput,
-    LaunchOptions,
-    LocatorFailure,
-    MatchedCell,
-    MatchRange,
-    MutationFailure,
-    Observation,
-    PointerOutcome,
-    PostconditionSummaryScreen,
-    PresentationPlan,
-    Recording,
-    Screen,
-    ScreenFrame as ScreenFrameHandle,
-    ScreenFrameDataCells,
-    ScreenFrameSourceActor,
-    ScreenMatch,
-    SendStepSpec,
-    Session,
-    SessionStatus,
-    StableScreenCapture,
-    StatePoint,
-    StyleFilter,
-    Termtrace as TermtraceClient,
-    TermtraceError,
-    VideoOptions,
-    VisualProfile,
-    VisualProfileReport,
+import {
+    ActionResult,
+    CancelToken,
+    Edit,
+    LocatorSpec,
+    ScreenFrame,
+    Termtrace,
+    normalizeEdit,
+    outputFramesForSourceFrame,
+    scope,
+    select,
+    sourceForOutputFrame,
+    type ArtifactProvenancePresentationOutput,
+    type CursorState,
+    type EditFailureError,
+    type EditInput,
+    type LaunchOptions,
+    type LocatorError,
+    type LocatorFailure,
+    type MatchedCell,
+    type MatchRange,
+    type MutationFailure,
+    type Observation,
+    type PointerOutcome,
+    type PostconditionSummaryScreen,
+    type PresentationPlan,
+    type Recording,
+    type Screen,
+    type ScreenFrameDataCells,
+    type ScreenFrameSourceActor,
+    type ScreenMatch,
+    type SendStepSpec,
+    type Session,
+    type SessionStatus,
+    type StableScreenCapture,
+    type StatePoint,
+    type StyleFilter,
+    type TermtraceError,
+    type VideoOptions,
+    type VisualProfile,
+    type VisualProfileReport,
 } from "@zigai/termtrace";
-
-const { Termtrace } = termtrace;
 
 const TERMTRACE_BIN = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
@@ -401,19 +406,12 @@ test("withTermtrace retains real session evidence after a test failure", async (
     }
 });
 
-const { CancelToken, LocatorSpec, ScreenFrame } = termtrace;
 const CAPTURE_QUANTUM_MS = 250;
 const locatorFixtures = path.resolve(
     import.meta.dirname,
     "../../../../fixtures/conformance/locators",
 );
 const parity = JSON.parse(fs.readFileSync(path.join(locatorFixtures, "parity.json"), "utf8"));
-
-type LocatorError = ActorTermtraceError & {
-    frame: ScreenFrameHandle | null;
-    state_hash?: string | null;
-    ranges?: MatchRange[];
-};
 
 function paritySpec(description: any) {
     let locator;
@@ -430,7 +428,7 @@ function paritySpec(description: any) {
 
 const triples = (ranges: MatchRange[]) => ranges.map((r) => [r.row, r.start_column, r.end_column]);
 
-function checkParityCase(frame: ScreenFrameHandle, testCase: any) {
+function checkParityCase(frame: ScreenFrame, testCase: any) {
     const { name, expect } = testCase;
     let found: ScreenMatch[];
     try {
@@ -445,13 +443,15 @@ function checkParityCase(frame: ScreenFrameHandle, testCase: any) {
         for (const field of ["count", "index", "state_hash"]) {
             if (field in expect.error && !(field === "count" && expect.error.kind === "no_match"))
                 assert.strictEqual(
-                    (error as unknown as Record<string, unknown>)[field],
+                    Reflect.get(error, field),
                     field === "state_hash" ? expect.error[field] : BigInt(expect.error[field]),
                     `${name}: ${field}`,
                 );
         }
-        if (expect.error.ranges)
-            assert.deepStrictEqual(triples(error.ranges!), expect.error.ranges, name);
+        if (expect.error.ranges) {
+            assert.ok("ranges" in error, name);
+            assert.deepStrictEqual(triples(error.ranges), expect.error.ranges, name);
+        }
         return;
     }
     assert.ok(expect.matches, `${name}: unexpected success`);
@@ -516,7 +516,6 @@ test("live locator parity, rich frames, and waits", async () => {
                 (
                     await screen
                         .getByText("Save")
-                        // @ts-expect-error The declared count is bigint; the runtime also accepts a number.
                         .waitFor({ condition: { count: 2 }, timeoutMs: 5000 })
                 ).matches.length,
                 2,
@@ -573,7 +572,7 @@ test("live locator parity, rich frames, and waits", async () => {
                     assert.strictEqual(error.kind, "locator_timeout");
                     assert.deepStrictEqual(error.effect, { kind: "not_applied" });
                     assert.ok(error.frame instanceof ScreenFrame);
-                    assert.strictEqual(error.state_hash, error.frame!.stateHash);
+                    assert.strictEqual(error.state_hash, error.frame.stateHash);
                     return true;
                 },
             );
@@ -657,8 +656,6 @@ test("live locator parity, rich frames, and waits", async () => {
         fs.rmSync(tmpdir, { recursive: true, force: true });
     }
 });
-
-const { ActionResult } = termtrace;
 
 const INTERACTION = JSON.parse(
     fs.readFileSync(
@@ -1300,9 +1297,6 @@ test("native visual profile failures stop before the application starts", async 
     assert.ok(!fs.existsSync(root) || fs.readdirSync(root).length === 0);
 });
 
-const { Edit, normalizeEdit, outputFramesForSourceFrame, scope, select, sourceForOutputFrame } =
-    termtrace;
-
 const SDK_FIXTURES = fs.realpathSync(
     path.resolve(import.meta.dirname, "../../../../fixtures/conformance/sdk"),
 );
@@ -1661,7 +1655,7 @@ function reported(text: string, event: string) {
     );
 }
 
-async function withClient(body: (tt: TermtraceClient, tmpdir: string) => Promise<void>) {
+async function withClient(body: (tt: Termtrace, tmpdir: string) => Promise<void>) {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-behavior-"));
     try {
         await body(new Termtrace(TERMTRACE_BIN, path.join(tmpdir, "sessions")), tmpdir);
@@ -1670,7 +1664,7 @@ async function withClient(body: (tt: TermtraceClient, tmpdir: string) => Promise
     }
 }
 
-async function withReporter(tt: TermtraceClient, body: (rec: Recording) => Promise<void>) {
+async function withReporter(tt: Termtrace, body: (rec: Recording) => Promise<void>) {
     const rec = await tt.launch(INPUT_REPORTER, { rows: 40, cols: 80 });
     try {
         await rec.screen().waitForText("REPORTER_READY", 5000);
@@ -1923,11 +1917,8 @@ test("frame writes a PNG and rejects invalid settings", async () => {
         assert.deepStrictEqual(outcome.settings.background, { kind: "color", value: "#102030" });
 
         const shorthand = await tt.frame(source, path.join(tmpdir, "framed", "shorthand.png"), {
-            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             background: "#161b22",
-            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             shadow: "soft",
-            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             canvas: "16:9",
         });
         assert.deepStrictEqual(shorthand.settings.background, { kind: "color", value: "#161b22" });
@@ -1937,7 +1928,6 @@ test("frame writes a PNG and rejects invalid settings", async () => {
             value: { width: 16, height: 9 },
         });
         const transparent = await tt.frame(source, path.join(tmpdir, "framed", "clear.png"), {
-            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             background: "transparent",
         });
         assert.deepStrictEqual(transparent.settings.background, { kind: "transparent" });
@@ -1964,7 +1954,7 @@ test("frame writes a PNG and rejects invalid settings", async () => {
     });
 });
 
-async function recordFrameSession(tt: TermtraceClient, body: string) {
+async function recordFrameSession(tt: Termtrace, body: string) {
     const script = `printf 'header\\nline one\\nline two\\n${body}\\nfooter\\n'; sleep 0.3`;
     const rec = await tt.record(["/bin/sh", "-c", script], 10, 40);
     await rec.screen().waitForText("footer", 5000);
@@ -2051,7 +2041,7 @@ test("frame and compare accept sessions and reject mixed inputs", async () => {
     });
 });
 
-async function recordVideoSession(tt: TermtraceClient, body: string) {
+async function recordVideoSession(tt: Termtrace, body: string) {
     const script = `printf 'header\\n'; sleep 0.2; printf 'line one\\n'; sleep 0.2; printf '${body}\\n'; sleep 0.2`;
     const rec = await tt.record(["/bin/sh", "-c", script], 10, 40);
     await rec.screen().waitForText("header", 5000);
@@ -2157,9 +2147,7 @@ test("frame video frames one session and rejects invalid settings", async () => 
             session,
             out,
             {
-                // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
                 background: "#161b22",
-                // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
                 shadow: "none",
             },
             { from: "start", to: "end", hold_end_ms: 200n },
@@ -2198,7 +2186,7 @@ test("frame video frames one session and rejects invalid settings", async () => 
 });
 
 // Compile-time API checks: tsc verifies these; the test runner never calls them.
-async function consumer(tt: TermtraceClient): Promise<void> {
+async function consumer(tt: Termtrace): Promise<void> {
     const options: LaunchOptions = {
         environment: { base: "clear", set: { X: new Uint8Array([1, 255]) }, copy: ["HOME"] },
         output_byte_budget: 1024n,
@@ -2210,7 +2198,7 @@ async function consumer(tt: TermtraceClient): Promise<void> {
         .withRequestId("019fddda-17c8-7000-87da-8785e71ab5e0")
         .sendBytes(new Uint8Array([0]));
     const id: string = builder.requestId;
-    const result: ActionResultHandle = await builder
+    const result: ActionResult = await builder
         .untilScreenWhere({ predicate: "contains", text: "OK" }, 500)
         .run();
     const written: bigint = result.input.bytes_written;
@@ -2242,7 +2230,7 @@ async function consumer(tt: TermtraceClient): Promise<void> {
     } catch (error) {
         const failure = error as MutationFailure;
         const failed: string = failure.request_id;
-        const incomplete: ActionResultHandle | undefined = failure.result;
+        const incomplete: ActionResult | undefined = failure.result;
         void failed;
         void incomplete;
     }
@@ -2292,7 +2280,7 @@ async function consumer(tt: TermtraceClient): Promise<void> {
     void customPreset;
 
     const reporter = await tt.launch(["/bin/sh"], { cwd: "/srv/app", startup_timeout_ms: 500n });
-    const pasted: ActionResultHandle = await reporter
+    const pasted: ActionResult = await reporter
         .actions()
         .paste("words")
         .pace(20)

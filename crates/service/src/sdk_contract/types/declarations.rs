@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 const FRAME_EXTENSION: &str = "x-termtrace-frame";
 const EXPLICIT_NULL_EXTENSION: &str = "x-termtrace-explicit-null";
+const SAFE_NUMBER_EXTENSION: &str = "x-termtrace-safe-number";
 const WIDE_FORMATS: [&str; 6] = ["int64", "uint64", "int128", "uint128", "int", "uint"];
 
 /// An integer that may exceed the exact range of a double.
@@ -20,14 +21,17 @@ pub struct WideInteger {
     pub bits: u16,
     /// Whether the value is carried as decimal text instead of a JSON number.
     pub decimal_text: bool,
+    /// Whether an input may also be given as a JavaScript safe-integer number.
+    pub safe_number: bool,
 }
 
 impl WideInteger {
-    fn from_format(format: &str, decimal_text: bool) -> Self {
+    fn from_format(format: &str, decimal_text: bool, schema: &Json) -> Self {
         return Self {
             signed: !format.starts_with('u'),
             bits: if format.ends_with("128") { 128 } else { 64 },
             decimal_text,
+            safe_number: schema.get(SAFE_NUMBER_EXTENSION).is_some_and(Json::truthy),
         };
     }
 }
@@ -444,6 +448,7 @@ impl Resolver<'_> {
             return Ok(TypeExpr::WideInteger(WideInteger::from_format(
                 format,
                 decimal_text,
+                schema,
             )));
         }
 
@@ -497,7 +502,7 @@ impl Resolver<'_> {
                 if let Some(format) =
                     format.filter(|format| return WIDE_FORMATS.contains(format)) =>
             {
-                TypeExpr::WideInteger(WideInteger::from_format(format, false))
+                TypeExpr::WideInteger(WideInteger::from_format(format, false, schema))
             }
             Some("integer") => TypeExpr::Integer,
             Some("number") => TypeExpr::Number,

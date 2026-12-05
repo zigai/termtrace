@@ -1,11 +1,14 @@
 //! Window frame settings for framed terminal captures.
 
-use schemars::JsonSchema;
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{
     de::{self, value::MapAccessDeserializer, MapAccess, Unexpected, Visitor},
     Deserialize, Deserializer, Serialize,
 };
+use serde_json::{json, Value};
 use std::{fmt, marker::PhantomData};
+
+const SHORTHAND_EXTENSION: &str = "x-termtrace-shorthand";
 
 /// Preset that supplies the default frame chrome, colors, and spacing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -209,15 +212,18 @@ pub struct FrameSettings {
     pub edge: Option<FrameEdge>,
     /// Shadow under the window.
     #[serde(default)]
+    #[schemars(schema_with = "shadow_input")]
     pub shadow: Option<FrameShadow>,
     /// Empty canvas margin in points.
     #[serde(default)]
     pub padding_points: Option<f32>,
     /// Canvas fill.
     #[serde(default)]
+    #[schemars(schema_with = "background_input")]
     pub background: Option<FrameBackground>,
     /// Canvas sizing rule.
     #[serde(default)]
+    #[schemars(schema_with = "canvas_input")]
     pub canvas: Option<FrameCanvas>,
     /// Window placement on a fixed canvas.
     #[serde(default)]
@@ -234,6 +240,57 @@ impl Default for FramePreset {
     fn default() -> Self {
         return Self::Macos;
     }
+}
+
+// Input schemas list the shorthand forms the `Deserialize` impls accept, marked so generators
+// for clients that only send the tagged forms can drop them.
+fn with_shorthand<T: JsonSchema>(generator: &mut SchemaGenerator, shorthand: Vec<Value>) -> Schema {
+    if !generator.contract().is_deserialize() {
+        return generator.subschema_for::<Option<T>>();
+    }
+
+    let mut branches = shorthand
+        .into_iter()
+        .map(|mut branch| {
+            if let Value::Object(fields) = &mut branch {
+                fields.insert(SHORTHAND_EXTENSION.to_owned(), Value::Bool(true));
+            }
+
+            return branch;
+        })
+        .collect::<Vec<_>>();
+    branches.push(generator.subschema_for::<T>().to_value());
+    branches.push(json!({ "type": "null" }));
+
+    return json_schema!({ "anyOf": branches });
+}
+
+fn shadow_input(generator: &mut SchemaGenerator) -> Schema {
+    return with_shorthand::<FrameShadow>(
+        generator,
+        vec![json!({ "enum": ["none", "soft", "strong"] })],
+    );
+}
+
+fn background_input(generator: &mut SchemaGenerator) -> Schema {
+    return with_shorthand::<FrameBackground>(
+        generator,
+        vec![
+            json!({ "const": "transparent" }),
+            json!({ "type": "string", "pattern": "^#" }),
+        ],
+    );
+}
+
+fn canvas_input(generator: &mut SchemaGenerator) -> Schema {
+    return with_shorthand::<FrameCanvas>(
+        generator,
+        vec![
+            json!({ "const": "auto" }),
+            json!({ "type": "string", "pattern": "^[0-9]+(:[0-9]+)?$" }),
+            json!({ "type": "integer", "minimum": 0, "maximum": u16::MAX }),
+        ],
+    );
 }
 
 #[derive(Deserialize)]

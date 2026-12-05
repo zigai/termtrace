@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import termtrace from "@zigai/termtrace";
-import type { JsOutputPage, ScreenFrame, TermtraceError } from "@zigai/termtrace";
-
-const { Termtrace } = termtrace;
+import {
+    Termtrace,
+    type JsOutputPage,
+    type ScreenFrame,
+    type TermtraceError,
+} from "@zigai/termtrace";
 
 const repo = path.resolve(import.meta.dirname, "../../../..");
 const fixture = JSON.parse(

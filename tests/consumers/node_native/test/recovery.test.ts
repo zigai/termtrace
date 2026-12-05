@@ -4,9 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import termtrace from "@zigai/termtrace";
+import { Events, Termtrace } from "@zigai/termtrace";
 
-const { Termtrace, Events } = termtrace;
 const binary =
     process.env.TERMTRACE_BIN ||
     path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
