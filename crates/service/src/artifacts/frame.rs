@@ -9,6 +9,7 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
+    env,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
 };
@@ -17,7 +18,7 @@ use termtrace_evidence::session::read_manifest;
 use termtrace_model::{
     artifact::{frame::FrameSettings, visual::VisualManifest},
     execution::session::SessionManifest,
-    execution::visual_profile::PaddingPoints,
+    execution::visual_profile::{PaddingPoints, DEFAULT_PROFILE_DPI},
     terminal::{observation::StatePoint, state::SemanticState},
     value::ExactPath,
 };
@@ -248,7 +249,14 @@ pub(super) fn capture_session(
     )?;
 
     let balance = padding_balance(&manifest.ghostty_overrides, &effective_config)?;
-    let geometry = grid_geometry(&manifest, &state, &png, padding, balance, dpi)?;
+    let geometry = grid_geometry(
+        &manifest,
+        &state,
+        &png,
+        padding,
+        balance,
+        capture_dpi(&session_manifest),
+    )?;
 
     return Ok(SessionCapture {
         png,
@@ -259,11 +267,22 @@ pub(super) fn capture_session(
 }
 
 fn recording_dpi(manifest: &SessionManifest) -> Option<u32> {
-    return manifest
-        .visual_profile
-        .as_ref()
-        .and_then(|recorded| return recorded.profile.native.as_ref())
-        .and_then(|native| return native.dpi);
+    return manifest.native_profile_dpi();
+}
+
+fn capture_dpi(manifest: &SessionManifest) -> u32 {
+    if let Some(dpi) = manifest.native_profile_dpi() {
+        return dpi;
+    }
+    return capture_dpi_with_gdk_scale(env::var("GDK_SCALE").ok().as_deref());
+}
+
+fn capture_dpi_with_gdk_scale(gdk_scale: Option<&str>) -> u32 {
+    let scale = gdk_scale
+        .and_then(|value| return value.trim().parse::<u32>().ok())
+        .filter(|value| return *value > 0)
+        .unwrap_or(1);
+    return DEFAULT_PROFILE_DPI.saturating_mul(scale);
 }
 
 fn resolve_dpi(recorded: Option<u32>, requested: Option<u32>) -> Result<u32> {
@@ -282,16 +301,33 @@ pub(super) fn session_dpi(session: &Path, requested: Option<u32>) -> Result<u32>
     return resolve_dpi(recording_dpi(&read_manifest(session)?), requested);
 }
 
+const GHOSTTY_DEFAULT_PADDING_POINTS: u32 = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConfiguredPadding {
+    left: u32,
+    right: u32,
+    top: u32,
+}
+
 fn configured_padding(
     overrides: &[String],
     config: &str,
     recorded: Option<PaddingPoints>,
-) -> Result<(u32, u32)> {
-    let fallback_x = u32::from(recorded.map_or(0, |padding| return padding.x));
-    let fallback_y = u32::from(recorded.map_or(0, |padding| return padding.y));
-    let x = leading_padding(overrides, config, "window-padding-x")?.unwrap_or(fallback_x);
-    let y = leading_padding(overrides, config, "window-padding-y")?.unwrap_or(fallback_y);
-    return Ok((x, y));
+) -> Result<ConfiguredPadding> {
+    let fallback_x = recorded.map_or(GHOSTTY_DEFAULT_PADDING_POINTS, |padding| {
+        return u32::from(padding.x);
+    });
+    let fallback_y = recorded.map_or(GHOSTTY_DEFAULT_PADDING_POINTS, |padding| {
+        return u32::from(padding.y);
+    });
+
+    let (left, right) =
+        padding_pair(overrides, config, "window-padding-x")?.unwrap_or((fallback_x, fallback_x));
+
+    let (top, _) =
+        padding_pair(overrides, config, "window-padding-y")?.unwrap_or((fallback_y, fallback_y));
+    return Ok(ConfiguredPadding { left, right, top });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -312,9 +348,7 @@ fn padding_balance(overrides: &[String], config: &str) -> Result<PaddingBalance>
     };
 }
 
-/// Left or top padding of a Ghostty padding setting, which is either one value for both sides
-/// or a `left,right` or `top,bottom` pair.
-fn leading_padding(overrides: &[String], config: &str, key: &str) -> Result<Option<u32>> {
+fn padding_pair(overrides: &[String], config: &str, key: &str) -> Result<Option<(u32, u32)>> {
     return setting(overrides, config, key)
         .map(|raw| {
             let not_padding = || {
@@ -328,12 +362,12 @@ fn leading_padding(overrides: &[String], config: &str, key: &str) -> Result<Opti
                 .trim()
                 .parse::<u32>()
                 .map_err(|_error| return not_padding())?;
-            trailing
+            let trailing = trailing
                 .trim()
                 .parse::<u32>()
                 .map_err(|_error| return not_padding())?;
 
-            return Ok(leading);
+            return Ok((leading, trailing));
         })
         .transpose();
 }
@@ -376,7 +410,7 @@ fn grid_geometry(
     manifest: &VisualManifest,
     state: &SemanticState,
     png: &[u8],
-    padding_points: (u32, u32),
+    padding_points: ConfiguredPadding,
     balance: PaddingBalance,
     dpi: u32,
 ) -> Result<FrameGridGeometry> {
@@ -404,13 +438,14 @@ fn grid_geometry(
     let height = u32::from(manifest.height);
     let text_width = u32::from(report.text_width);
     let text_height = u32::from(report.text_height);
-    let padding_x = padding_pixels(padding_points.0, dpi);
-    let padding_y = padding_pixels(padding_points.1, dpi);
-    if padding_x.saturating_add(text_width) > width
-        || padding_y.saturating_add(text_height) > height
+    let padding_left = padding_pixels(padding_points.left, dpi);
+    let padding_right = padding_pixels(padding_points.right, dpi);
+    let padding_top = padding_pixels(padding_points.top, dpi);
+    if padding_left.saturating_add(text_width) > width
+        || padding_top.saturating_add(text_height) > height
     {
         return Err(invalid(format!(
-            "native capture padding {padding_x}x{padding_y} and text area {text_width}x{text_height} exceed its {width}x{height} image"
+            "native capture padding {padding_left}x{padding_top} and text area {text_width}x{text_height} exceed its {width}x{height} image"
         )));
     }
 
@@ -420,7 +455,11 @@ fn grid_geometry(
             u32::from(report.cols) * u32::from(report.cell_width),
             u32::from(report.rows) * u32::from(report.cell_height),
         ),
-        (padding_x, padding_y),
+        ConfiguredPadding {
+            left: padding_left,
+            right: padding_right,
+            top: padding_top,
+        },
         u32::from(report.cell_width),
         balance,
     );
@@ -433,16 +472,15 @@ fn grid_geometry(
     });
 }
 
-/// Capture pixels left of and above the grid inside an image of `image` pixels.
 fn grid_origin(
     image: (u32, u32),
     grid: (u32, u32),
-    padding: (u32, u32),
+    padding: ConfiguredPadding,
     cell_width: u32,
     balance: PaddingBalance,
 ) -> (u32, u32) {
     if balance == PaddingBalance::Off {
-        return padding;
+        return (padding.left, padding.top);
     }
 
     let left = image.0.saturating_sub(grid.0) / 2;
@@ -452,9 +490,10 @@ fn grid_origin(
         return (left, top);
     }
 
-    // Ghostty caps the balanced top padding at the explicit horizontal padding plus half a
-    // cell and moves the rest below the grid.
-    return (left, top.min(u32::midpoint(2 * padding.0, cell_width)));
+    // Ghostty caps the balanced top padding at the balanced explicit horizontal padding plus half
+    // a cell width and moves the rest below the grid.
+    let horizontal = padding.left.saturating_add(padding.right);
+    return (left, top.min(u32::midpoint(horizontal, cell_width)));
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -468,10 +507,24 @@ fn invalid(reason: impl Into<String>) -> Error {
 mod tests {
     use super::*;
 
+    fn symmetric_padding(x: u32, y: u32) -> ConfiguredPadding {
+        return ConfiguredPadding {
+            left: x,
+            right: x,
+            top: y,
+        };
+    }
+
     #[test]
     fn unbalanced_padding_places_the_grid_at_the_configured_padding() {
         assert_eq!(
-            grid_origin((120, 90), (80, 40), (6, 4), 10, PaddingBalance::Off),
+            grid_origin(
+                (120, 90),
+                (80, 40),
+                symmetric_padding(6, 4),
+                10,
+                PaddingBalance::Off
+            ),
             (6, 4)
         );
     }
@@ -479,7 +532,13 @@ mod tests {
     #[test]
     fn equal_balance_centers_the_grid_and_rounds_odd_remainders_down() {
         assert_eq!(
-            grid_origin((121, 87), (80, 40), (6, 4), 10, PaddingBalance::Equal),
+            grid_origin(
+                (121, 87),
+                (80, 40),
+                symmetric_padding(6, 4),
+                10,
+                PaddingBalance::Equal
+            ),
             (20, 23)
         );
     }
@@ -487,12 +546,38 @@ mod tests {
     #[test]
     fn true_balance_caps_the_top_padding_and_centers_the_columns() {
         assert_eq!(
-            grid_origin((121, 87), (80, 40), (6, 4), 10, PaddingBalance::CappedTop),
+            grid_origin(
+                (121, 87),
+                (80, 40),
+                symmetric_padding(6, 4),
+                10,
+                PaddingBalance::CappedTop
+            ),
             (20, 11)
         );
         assert_eq!(
-            grid_origin((121, 51), (80, 40), (6, 4), 11, PaddingBalance::CappedTop),
+            grid_origin(
+                (121, 51),
+                (80, 40),
+                symmetric_padding(6, 4),
+                11,
+                PaddingBalance::CappedTop
+            ),
             (20, 5)
+        );
+        assert_eq!(
+            grid_origin(
+                (121, 87),
+                (80, 40),
+                ConfiguredPadding {
+                    left: 4,
+                    right: 12,
+                    top: 4,
+                },
+                10,
+                PaddingBalance::CappedTop
+            ),
+            (20, 13)
         );
     }
 
@@ -521,28 +606,49 @@ mod tests {
         assert!(padding_balance(&[], "window-padding-balance = sideways\n").is_err());
         assert_eq!(
             configured_padding(&overrides, config, None).expect("padding"),
-            (4, 6)
+            symmetric_padding(4, 6)
         );
     }
 
     #[test]
-    fn padding_pairs_place_the_grid_at_their_left_and_top_values() {
+    fn padding_pairs_and_defaults_match_ghostty_padding_rules() {
         let paired = "window-padding-x = 10,14\nwindow-padding-y = 8, 12\n";
         assert_eq!(
             configured_padding(&[], paired, None).expect("paired padding"),
-            (10, 8)
+            ConfiguredPadding {
+                left: 10,
+                right: 14,
+                top: 8,
+            }
         );
 
         let single = "window-padding-x = 10\nwindow-padding-y = 6\n";
         assert_eq!(
             configured_padding(&[], single, None).expect("single padding"),
-            (10, 6)
+            symmetric_padding(10, 6)
         );
         assert_eq!(
             configured_padding(&[], "", Some(PaddingPoints { x: 3, y: 5 }))
                 .expect("recorded padding"),
-            (3, 5)
+            symmetric_padding(3, 5)
         );
+        assert_eq!(
+            configured_padding(&[], "", None).expect("ghostty default padding"),
+            symmetric_padding(
+                GHOSTTY_DEFAULT_PADDING_POINTS,
+                GHOSTTY_DEFAULT_PADDING_POINTS
+            )
+        );
+    }
+
+    #[test]
+    fn capture_dpi_defaults_to_96_and_scales_with_positive_gdk_scale() {
+        assert_eq!(capture_dpi_with_gdk_scale(None), 96);
+        assert_eq!(capture_dpi_with_gdk_scale(Some("")), 96);
+        assert_eq!(capture_dpi_with_gdk_scale(Some("0")), 96);
+        assert_eq!(capture_dpi_with_gdk_scale(Some("invalid")), 96);
+        assert_eq!(capture_dpi_with_gdk_scale(Some("1")), 96);
+        assert_eq!(capture_dpi_with_gdk_scale(Some("2")), 192);
     }
 
     #[test]
