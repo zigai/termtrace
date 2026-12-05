@@ -22,8 +22,9 @@ const SEMANTIC_ROW_HASH_DOMAIN: &[u8] = b"termtrace-semantic-row-v3\0";
 /// Currently infallible; the `ScreenFrameError` result is part of the stable hashing signature.
 pub fn semantic_state_hash(state: &SemanticState) -> Result<String, ScreenFrameError> {
     let mut hash = semantic_state_metadata_hasher(state);
+    let mut scratch = Vec::new();
     for row in &state.grid {
-        hash.update(hash_semantic_row(row)?.as_bytes());
+        hash.update(hash_semantic_row_into(row, &mut scratch)?.as_bytes());
     }
 
     return Ok(hash.finalize().to_hex().to_string());
@@ -109,8 +110,24 @@ fn hash_cell(hasher: &mut Vec<u8>, cell: &CellState) {
 ///
 /// Currently infallible; the `ScreenFrameError` result is part of the stable hashing signature.
 pub fn hash_semantic_row(row: &RowState) -> Result<blake3::Hash, ScreenFrameError> {
+    return hash_semantic_row_into(row, &mut Vec::new());
+}
+
+/// Hash one semantic row like [`hash_semantic_row`], encoding it in a caller-owned buffer.
+///
+/// `scratch` is cleared first, so one buffer can serve many rows without reallocating.
+///
+/// # Errors
+///
+/// Currently infallible; the `ScreenFrameError` result is part of the stable hashing signature.
+pub fn hash_semantic_row_into(
+    row: &RowState,
+    scratch: &mut Vec<u8>,
+) -> Result<blake3::Hash, ScreenFrameError> {
     // One update over a buffer: blake3 is slow on many tiny updates and hashes the same bytes.
-    let mut hash = Vec::with_capacity(row.cells.len().saturating_mul(32).saturating_add(64));
+    let hash = scratch;
+    hash.clear();
+    hash.reserve(row.cells.len().saturating_mul(32).saturating_add(64));
     hash.extend_from_slice(SEMANTIC_ROW_HASH_DOMAIN);
     hash.extend_from_slice(&row.row.to_le_bytes());
     hash.extend_from_slice(&[u8::from(row.soft_wrapped), u8::from(row.wrap_continuation)]);
@@ -118,10 +135,10 @@ pub fn hash_semantic_row(row: &RowState) -> Result<blake3::Hash, ScreenFrameErro
     hash.extend_from_slice(&cell_count.to_le_bytes());
 
     for cell in row.cells.iter() {
-        hash_cell(&mut hash, cell);
+        hash_cell(hash, cell);
     }
 
-    return Ok(blake3::hash(&hash));
+    return Ok(blake3::hash(hash));
 }
 
 /// Compose a v3 state hash from metadata and cached row hashes in grid order.
@@ -353,12 +370,37 @@ pub fn project_screen_frame(
     presented: bool,
     capture_quality: CaptureQuality,
 ) -> Result<ScreenFrame, ScreenFrameError> {
+    return project_screen_frame_with_state_hash(
+        state,
+        semantic_state_hash(state)?,
+        request,
+        source,
+        presented,
+        capture_quality,
+    );
+}
+
+/// Project one exact semantic state like [`project_screen_frame`], with its known state hash.
+///
+/// `state_hash` must be [`semantic_state_hash`] of `state`, such as one composed from cached
+/// row hashes by [`semantic_state_hash_from_row_hashes`].
+///
+/// # Errors
+///
+/// Returns the errors of [`project_screen_frame`].
+pub fn project_screen_frame_with_state_hash(
+    state: &SemanticState,
+    state_hash: String,
+    request: &ScreenProjectionRequest,
+    source: ScreenFrameSource,
+    presented: bool,
+    capture_quality: CaptureQuality,
+) -> Result<ScreenFrame, ScreenFrameError> {
     validate_semantic_state(state)?;
     let region = validate_screen_region(request, state.cols, state.rows)?;
     validate_projection_clone_bytes(state, region, request.detail)?;
 
     let data = project_data(state, region, request.detail);
-    let state_hash = semantic_state_hash(state)?;
 
     let mut frame = ScreenFrame {
         version: SCREEN_FRAME_VERSION,
@@ -622,14 +664,19 @@ fn appearance(cell: &CellState) -> ScreenAppearance {
     };
 }
 
+fn has_appearance(cell: &CellState, appearance: &ScreenAppearance) -> bool {
+    return cell.selected == appearance.selected
+        && cell.resolved_foreground == appearance.resolved_foreground
+        && cell.resolved_background == appearance.resolved_background
+        && cell.style == appearance.style;
+}
+
 fn project_spans(cells: &[CellState]) -> Vec<ScreenSpan> {
     let mut spans: Vec<ScreenSpan> = Vec::new();
     for cell in cells {
-        let cell_appearance = appearance(cell);
-
         if let Some(span) = spans
             .last_mut()
-            .filter(|span| return span.appearance == cell_appearance)
+            .filter(|span| return has_appearance(cell, &span.appearance))
         {
             span.end_column = cell.column.saturating_add(1);
             span.cell_count = span.cell_count.saturating_add(1);
@@ -648,7 +695,7 @@ fn project_spans(cells: &[CellState]) -> Vec<ScreenSpan> {
             end_column: cell.column.saturating_add(1),
             cell_count: 1,
             text,
-            appearance: cell_appearance,
+            appearance: appearance(cell),
             cells: vec![SpanCell {
                 grapheme: cell.grapheme.to_string(),
                 wide_kind: cell.wide_kind,
@@ -683,9 +730,38 @@ struct ScreenFrameHashInput<'frame> {
     data: &'frame ScreenFrameContent,
 }
 
+// Serde writes JSON in tiny pieces, and blake3 is slow on many tiny updates.
+const HASH_WRITE_BUFFER_BYTES: usize = 8192;
+
 struct CountingHashWriter {
     count: u64,
     hasher: blake3::Hasher,
+    buffer: [u8; HASH_WRITE_BUFFER_BYTES],
+    buffered: usize,
+}
+
+impl CountingHashWriter {
+    fn new() -> Self {
+        return Self {
+            count: 0,
+            hasher: blake3::Hasher::new(),
+            buffer: [0; HASH_WRITE_BUFFER_BYTES],
+            buffered: 0,
+        };
+    }
+
+    fn hash_buffered(&mut self) {
+        self.hasher
+            .update(self.buffer.get(..self.buffered).unwrap_or_default());
+
+        self.buffered = 0;
+    }
+
+    fn finalize(mut self) -> (blake3::Hash, u64) {
+        self.hash_buffered();
+
+        return (self.hasher.finalize(), self.count);
+    }
 }
 
 impl Write for CountingHashWriter {
@@ -695,12 +771,30 @@ impl Write for CountingHashWriter {
             .checked_add(u64::try_from(buf.len()).unwrap_or(u64::MAX))
             .ok_or_else(|| return io::Error::other("screen frame byte count overflow"))?;
 
-        self.hasher.update(buf);
+        let end = self.buffered.saturating_add(buf.len());
+
+        if let Some(slot) = self.buffer.get_mut(self.buffered..end) {
+            slot.copy_from_slice(buf);
+            self.buffered = end;
+        } else {
+            self.hash_buffered();
+
+            match self.buffer.get_mut(..buf.len()) {
+                Some(slot) if buf.len() < HASH_WRITE_BUFFER_BYTES => {
+                    slot.copy_from_slice(buf);
+                    self.buffered = buf.len();
+                }
+                _ => {
+                    self.hasher.update(buf);
+                }
+            }
+        }
 
         return Ok(buf.len());
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.hash_buffered();
         return Ok(());
     }
 }
@@ -727,14 +821,12 @@ pub fn screen_frame_hash_and_bytes(frame: &ScreenFrame) -> Result<(String, u64),
         data: &frame.data,
     };
 
-    let mut writer = CountingHashWriter {
-        count: 0,
-        hasher: blake3::Hasher::new(),
-    };
+    let mut writer = CountingHashWriter::new();
     writer.hasher.update(SCREEN_FRAME_HASH_DOMAIN);
     serde_json::to_writer(&mut writer, &input).map_err(ScreenFrameError::serialization)?;
-    let hash = writer.hasher.finalize().to_hex().to_string();
-    let total_bytes = writer.count.saturating_add(80);
+    let (hash, count) = writer.finalize();
+    let hash = hash.to_hex().to_string();
+    let total_bytes = count.saturating_add(80);
 
     return Ok((hash, total_bytes));
 }

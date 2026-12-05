@@ -4,9 +4,9 @@ use crate::storage::{
     identifier_index::{index_error, IdentifierSet, RequestIndex, RequestPosition},
     Error, Result,
 };
-use rusqlite::{params, Connection, OptionalExtension as _};
+use rusqlite::{params, Connection, OptionalExtension as _, Statement};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::value::{to_raw_value, RawValue};
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
@@ -21,7 +21,7 @@ pub use termtrace_model::execution::request_journal::{
     MUTATION_JOURNAL_FORMAT, MUTATION_JOURNAL_VERSION,
 };
 use termtrace_model::{
-    execution::event::{Event, InputSource},
+    execution::event::{Event, EventLogHeader, EventRecord, InputSource},
     execution::layout::SessionLayout,
     execution::request_journal::MutationJournalRecord,
     protocol::control::{
@@ -75,6 +75,23 @@ struct MutationJournalBody<'record, Response: Serialize + ?Sized = ControlRespon
     response: &'record Response,
 }
 
+// Field order matches `MutationJournalRecord`, so this encodes it byte for byte.
+#[derive(Serialize)]
+struct EncodedRecord<'record> {
+    format: &'record str,
+    version: u32,
+    seq: u64,
+    prev_hash: &'record str,
+    hash: &'record str,
+    request_id: Uuid,
+    command_hash: &'record str,
+    operation_ids: &'record [Uuid],
+    event_start_seq: u64,
+    event_end_seq: u64,
+    event_hash: &'record str,
+    response: &'record RawValue,
+}
+
 /// Append-only, hash-chained journal of completed mutation requests.
 #[derive(Debug)]
 pub struct MutationJournal {
@@ -105,10 +122,8 @@ impl MutationJournal {
 
         sync_parent_directory(&path)?;
 
-        let index = RequestIndex::create(&session.join("mutation-index.sqlite3"))?;
-
         return Ok(Self {
-            index,
+            index: RequestIndex::default(),
             path,
             writer: BufWriter::new(file),
             next_seq: 0,
@@ -224,6 +239,14 @@ impl MutationJournal {
             ));
         }
 
+        let invalid_json = |source| {
+            return Error::InvalidJson {
+                path: self.path.clone(),
+                json_path: "$".to_owned(),
+                source,
+            };
+        };
+        let response_json = to_raw_value(&response).map_err(invalid_json)?;
         let body = MutationJournalBody {
             format: MUTATION_JOURNAL_FORMAT,
             version: MUTATION_JOURNAL_VERSION,
@@ -235,9 +258,26 @@ impl MutationJournal {
             event_start_seq,
             event_end_seq,
             event_hash: &event_hash,
-            response: &response,
+            response: &*response_json,
         };
         let hash = hash_body(&body, &self.path)?;
+        let mut encoded = serde_json::to_vec(&EncodedRecord {
+            format: MUTATION_JOURNAL_FORMAT,
+            version: MUTATION_JOURNAL_VERSION,
+            seq: self.next_seq,
+            prev_hash: &self.previous_hash,
+            hash: &hash,
+            request_id,
+            command_hash: &command_hash,
+            operation_ids: &operation_ids,
+            event_start_seq,
+            event_end_seq,
+            event_hash: &event_hash,
+            response: &response_json,
+        })
+        .map_err(invalid_json)?;
+        encoded.push(b'\n');
+
         let record = MutationJournalRecord {
             format: MUTATION_JOURNAL_FORMAT.to_owned(),
             version: MUTATION_JOURNAL_VERSION,
@@ -252,14 +292,7 @@ impl MutationJournal {
             event_hash,
             response,
         };
-        let mut encoded = serde_json::to_vec(&record).map_err(|source| {
-            return Error::InvalidJson {
-                path: self.path.clone(),
-                json_path: "$".to_owned(),
-                source,
-            };
-        })?;
-        encoded.push(b'\n');
+
         let record_bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
 
         if record_bytes > MAX_MUTATION_JOURNAL_RECORD_BYTES
@@ -454,169 +487,271 @@ impl MutationJournalCursor {
 ///
 /// Returns an error when journal records or their event boundaries are inconsistent.
 pub fn validate_mutation_journal(session: &Path) -> Result<u64> {
-    let path = SessionLayout::new(session).mutation_journal();
-    let mut journal = MutationJournalCursor::open(&path)?;
-    let database = Connection::open("").map_err(index_error)?;
-    database
-        .execute_batch(
-            "PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; PRAGMA temp_store=FILE;
-        CREATE TABLE boundaries (seq INTEGER PRIMARY KEY, hash TEXT);
-        CREATE TABLE operations (seq INTEGER PRIMARY KEY, id BLOB NOT NULL, is_host INTEGER NOT NULL);",
-        )
-        .map_err(index_error)?;
-
-    let mut identifiers = IdentifierSet::default();
-    let mut count = 0_u64;
-    let mut final_hash = String::new();
-
-    while let Some(record) = journal.next_record()? {
-        if !identifiers.insert(record.request_id)? {
-            return Err(Error::invalid(
-                "mutation journal repeats a request identifier",
-            ));
-        }
-
-        database
-            .execute(
-                "INSERT OR IGNORE INTO boundaries (seq) VALUES (?1)",
-                [record.event_end_seq],
-            )
-            .map_err(index_error)?;
-
-        count += 1;
-        final_hash = record.hash;
-    }
-
-    if count == 0 {
+    let Some(check) = MutationJournalCheck::begin(session)? else {
         return Ok(0);
-    }
-
+    };
+    let mut observer = check.observer()?;
     let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
-    let header_bytes = serde_json::to_vec(cursor.header()).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.clone(),
-            json_path: "$".to_owned(),
-            source,
-        };
-    })?;
+    observer.observe_header(cursor.header());
 
-    let header_hash = blake3::hash(&header_bytes).to_hex().to_string();
-    database
-        .execute("UPDATE boundaries SET hash=?1 WHERE seq=0", [&header_hash])
-        .map_err(index_error)?;
-
-    {
-        let mut boundary = database
-            .prepare("UPDATE boundaries SET hash=?1 WHERE seq=?2")
-            .map_err(index_error)?;
-        let mut operation = database
-            .prepare("INSERT INTO operations VALUES (?1, ?2, ?3)")
-            .map_err(index_error)?;
-
-        let mut host_operations = HashSet::new();
-        while let Some(event) = cursor.next_record()? {
-            boundary
-                .execute(params![event.hash, event.seq + 1])
-                .map_err(index_error)?;
-
-            if let Some((id, is_host)) = event_operation(&event.event, &mut host_operations) {
-                operation
-                    .execute(params![
-                        event.seq,
-                        id.as_bytes().as_slice(),
-                        if is_host { 1 } else { 0 },
-                    ])
-                    .map_err(index_error)?;
-            }
-        }
+    while let Some(event) = cursor.next_record()? {
+        observer.observe(&event);
     }
 
     let _pending = cursor.finish()?;
 
-    let mut journal = MutationJournalCursor::open(&path)?;
-    let mut verified_count = 0;
-    let mut verified_hash = String::new();
+    observer.end()?;
 
-    while let Some(record) = journal.next_record()? {
-        let expected_hash: Option<String> = database
-            .query_row(
-                "SELECT hash FROM boundaries WHERE seq=?1",
-                [record.event_end_seq],
-                |row| return row.get(0),
+    return check.finish();
+}
+
+// `begin` reads the journal, an observer receives the event-log header and every record in
+// order during the caller's own validated pass, and `finish` checks the journal against what
+// was observed.
+pub(crate) struct MutationJournalCheck {
+    path: PathBuf,
+    database: Connection,
+    needed_boundaries: HashSet<u64>,
+    count: u64,
+    final_hash: String,
+}
+
+// Rows written while observing share one transaction, which `MutationJournalCheck::finish`
+// commits. Failures are deferred to `end`, so the caller's pass reports only its own errors.
+pub(crate) struct JournalObserver<'check> {
+    path: &'check Path,
+    needed_boundaries: &'check HashSet<u64>,
+    boundary: Statement<'check>,
+    operation: Statement<'check>,
+    host_operations: HashSet<Uuid>,
+    error: Option<Error>,
+}
+
+impl MutationJournalCheck {
+    pub(crate) fn begin(session: &Path) -> Result<Option<Self>> {
+        let path = SessionLayout::new(session).mutation_journal();
+        let mut journal = MutationJournalCursor::open(&path)?;
+        let database = Connection::open("").map_err(index_error)?;
+        database
+            .execute_batch(
+                "PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; PRAGMA temp_store=FILE;
+            CREATE TABLE boundaries (seq INTEGER PRIMARY KEY, hash TEXT);
+            CREATE TABLE operations (seq INTEGER PRIMARY KEY, id BLOB NOT NULL, is_host INTEGER NOT NULL);",
             )
-            .optional()
-            .map_err(index_error)?
-            .flatten();
+            .map_err(index_error)?;
 
-        if expected_hash.as_ref() != Some(&record.event_hash) {
-            return Err(Error::invalid(
-                "mutation journal event hash does not match the canonical boundary",
-            ));
-        }
+        let mut identifiers = IdentifierSet::default();
+        let mut needed_boundaries = HashSet::new();
+        let mut count = 0_u64;
+        let mut final_hash = String::new();
 
-        if record.event_end_seq > record.event_start_seq {
-            let mut statement = database
-                .prepare(
-                    "SELECT id FROM operations WHERE seq>=?1 AND seq<?2 AND is_host=0 ORDER BY seq",
-                )
-                .map_err(index_error)?;
-            let mut rows = statement
-                .query([record.event_start_seq, record.event_end_seq])
-                .map_err(index_error)?;
-
-            let mut previous = None;
-            let mut matched_count = 0;
-
-            while let Some(row) = rows.next().map_err(index_error)? {
-                let bytes: Vec<u8> = row.get(0).map_err(index_error)?;
-                let id = Uuid::from_slice(&bytes).map_err(|source| {
-                    return Error::invalid_with_source(
-                        "canonical operation identifier index is invalid",
-                        source,
-                    );
-                })?;
-
-                if previous == Some(id) {
-                    continue;
-                }
-
-                previous = Some(id);
-
-                if record.operation_ids.get(matched_count) == Some(&id) {
-                    matched_count += 1;
-                }
-            }
-
-            if matched_count != record.operation_ids.len() {
+        while let Some(record) = journal.next_record()? {
+            if !identifiers.insert(record.request_id)? {
                 return Err(Error::invalid(
-                    "mutation journal operation IDs do not match its canonical range",
+                    "mutation journal repeats a request identifier",
                 ));
             }
-        } else if !record.operation_ids.is_empty() {
-            return Err(Error::invalid(
-                "event-free mutation journal outcome names canonical operations",
-            ));
+
+            needed_boundaries.insert(record.event_end_seq);
+            count += 1;
+            final_hash = record.hash;
         }
 
-        if let Some(boundaries) = response_boundaries(&record.response)
-            && (boundaries.observed.next_event_seq != record.event_end_seq
-                || boundaries.observed.event_hash != record.event_hash)
+        if count == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(Self {
+            path,
+            database,
+            needed_boundaries,
+            count,
+            final_hash,
+        }));
+    }
+
+    pub(crate) fn observer(&self) -> Result<JournalObserver<'_>> {
+        self.database.execute_batch("BEGIN").map_err(index_error)?;
         {
-            return Err(Error::invalid(
-                "mutation response boundary does not match its canonical range",
-            ));
+            let mut boundary = self
+                .database
+                .prepare("INSERT INTO boundaries (seq) VALUES (?1)")
+                .map_err(index_error)?;
+            for seq in &self.needed_boundaries {
+                boundary.execute([seq]).map_err(index_error)?;
+            }
         }
 
-        verified_count += 1;
-        verified_hash = record.hash;
+        return Ok(JournalObserver {
+            path: &self.path,
+            needed_boundaries: &self.needed_boundaries,
+            boundary: self
+                .database
+                .prepare("UPDATE boundaries SET hash=?1 WHERE seq=?2")
+                .map_err(index_error)?,
+            operation: self
+                .database
+                .prepare("INSERT INTO operations VALUES (?1, ?2, ?3)")
+                .map_err(index_error)?,
+            host_operations: HashSet::new(),
+            error: None,
+        });
     }
 
-    if verified_count != count || verified_hash != final_hash {
-        return Err(Error::invalid(
-            "mutation journal changed during verification",
-        ));
+    pub(crate) fn finish(self) -> Result<u64> {
+        self.database.execute_batch("COMMIT").map_err(index_error)?;
+
+        let database = &self.database;
+
+        let mut journal = MutationJournalCursor::open(&self.path)?;
+        let mut verified_count = 0;
+        let mut verified_hash = String::new();
+
+        while let Some(record) = journal.next_record()? {
+            let expected_hash: Option<String> = database
+                .query_row(
+                    "SELECT hash FROM boundaries WHERE seq=?1",
+                    [record.event_end_seq],
+                    |row| return row.get(0),
+                )
+                .optional()
+                .map_err(index_error)?
+                .flatten();
+
+            if expected_hash.as_ref() != Some(&record.event_hash) {
+                return Err(Error::invalid(
+                    "mutation journal event hash does not match the canonical boundary",
+                ));
+            }
+
+            if record.event_end_seq > record.event_start_seq {
+                let mut statement = database
+                    .prepare(
+                        "SELECT id FROM operations WHERE seq>=?1 AND seq<?2 AND is_host=0 ORDER BY seq",
+                    )
+                    .map_err(index_error)?;
+                let mut rows = statement
+                    .query([record.event_start_seq, record.event_end_seq])
+                    .map_err(index_error)?;
+
+                let mut previous = None;
+                let mut matched_count = 0;
+
+                while let Some(row) = rows.next().map_err(index_error)? {
+                    let bytes: Vec<u8> = row.get(0).map_err(index_error)?;
+                    let id = Uuid::from_slice(&bytes).map_err(|source| {
+                        return Error::invalid_with_source(
+                            "canonical operation identifier index is invalid",
+                            source,
+                        );
+                    })?;
+
+                    if previous == Some(id) {
+                        continue;
+                    }
+
+                    previous = Some(id);
+
+                    if record.operation_ids.get(matched_count) == Some(&id) {
+                        matched_count += 1;
+                    }
+                }
+
+                if matched_count != record.operation_ids.len() {
+                    return Err(Error::invalid(
+                        "mutation journal operation IDs do not match its canonical range",
+                    ));
+                }
+            } else if !record.operation_ids.is_empty() {
+                return Err(Error::invalid(
+                    "event-free mutation journal outcome names canonical operations",
+                ));
+            }
+
+            if let Some(boundaries) = response_boundaries(&record.response)
+                && (boundaries.observed.next_event_seq != record.event_end_seq
+                    || boundaries.observed.event_hash != record.event_hash)
+            {
+                return Err(Error::invalid(
+                    "mutation response boundary does not match its canonical range",
+                ));
+            }
+
+            verified_count += 1;
+            verified_hash = record.hash;
+        }
+
+        if verified_count != self.count || verified_hash != self.final_hash {
+            return Err(Error::invalid(
+                "mutation journal changed during verification",
+            ));
+        }
+        return Ok(self.count);
     }
-    return Ok(count);
+}
+
+impl JournalObserver<'_> {
+    pub(crate) fn observe_header(&mut self, header: &EventLogHeader) {
+        if self.error.is_some() || !self.needed_boundaries.contains(&0) {
+            return;
+        }
+
+        let result = serde_json::to_vec(header)
+            .map_err(|source| {
+                return Error::InvalidJson {
+                    path: self.path.to_path_buf(),
+                    json_path: "$".to_owned(),
+                    source,
+                };
+            })
+            .and_then(|header_bytes| {
+                let header_hash = blake3::hash(&header_bytes).to_hex().to_string();
+                return self
+                    .boundary
+                    .execute(params![header_hash, 0])
+                    .map(drop)
+                    .map_err(index_error);
+            });
+        if let Err(error) = result {
+            self.error = Some(error);
+        }
+    }
+
+    pub(crate) fn observe(&mut self, event: &EventRecord) {
+        if self.error.is_some() {
+            return;
+        }
+
+        if let Err(error) = self.record_event(event) {
+            self.error = Some(error);
+        }
+    }
+
+    fn record_event(&mut self, event: &EventRecord) -> Result<()> {
+        if self
+            .needed_boundaries
+            .contains(&event.seq.saturating_add(1))
+        {
+            self.boundary
+                .execute(params![event.hash, event.seq + 1])
+                .map_err(index_error)?;
+        }
+
+        if let Some((id, is_host)) = event_operation(&event.event, &mut self.host_operations) {
+            self.operation
+                .execute(params![
+                    event.seq,
+                    id.as_bytes().as_slice(),
+                    if is_host { 1 } else { 0 },
+                ])
+                .map_err(index_error)?;
+        }
+
+        return Ok(());
+    }
+
+    pub(crate) fn end(self) -> Result<()> {
+        return self.error.map_or(Ok(()), Err);
+    }
 }
 
 fn response_boundaries(response: &ControlResponse) -> Option<&ActorBoundaries> {

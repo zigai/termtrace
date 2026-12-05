@@ -189,7 +189,7 @@ impl BundleDraft {
 
         {
             let mut writer = BudgetWriter::new(
-                &mut manifest_file,
+                BufWriter::new(&mut manifest_file),
                 self.remaining_bytes.min(MAX_BUNDLE_MANIFEST_BYTES),
             );
             serde_json::to_writer_pretty(&mut writer, &manifest).map_err(|source| {
@@ -201,6 +201,7 @@ impl BundleDraft {
             })?;
             writer
                 .write_all(b"\n")
+                .and_then(|()| return writer.flush())
                 .map_err(|source| return Error::filesystem(&manifest_path, source))?;
         }
 

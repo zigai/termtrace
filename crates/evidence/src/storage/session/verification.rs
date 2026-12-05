@@ -5,7 +5,7 @@ use super::{
 use crate::{
     auxiliary::{
         receipt::{payload, read_receipt, verify_ssh_receipt},
-        request_journal::validate_mutation_journal,
+        request_journal::{JournalObserver, MutationJournalCheck},
     },
     storage::{
         artifact::{read_artifact_roots, verify_session_artifacts},
@@ -91,13 +91,32 @@ pub fn verify_session_with_trust(
         return report;
     }
 
-    let log = match EventLogSummary::read(layout.event_log()) {
+    // The journal is checked against boundaries gathered during the event-log pass below,
+    // so the log is read once; journal failures are reported after the content checks.
+    let journal_check = (level != VerificationLevel::Structure
+        && layout.mutation_journal().exists())
+    .then(|| return MutationJournalCheck::begin(session_directory));
+
+    let mut journal_observer = match &journal_check {
+        Some(Ok(Some(check))) => Some(check.observer()),
+        _ => None,
+    };
+
+    let log = match EventLogSummary::read_observing(layout.event_log(), |record| {
+        if let Some(Ok(observer)) = journal_observer.as_mut() {
+            observer.observe(record);
+        }
+    }) {
         Ok(log) => log,
         Err(error) => {
             finding(&mut report, "event_log_invalid", error.to_string());
             return report;
         }
     };
+
+    if let Some(Ok(observer)) = journal_observer.as_mut() {
+        observer.observe_header(&log.header);
+    }
 
     report.final_event_hash = log
         .terminal
@@ -153,8 +172,19 @@ pub fn verify_session_with_trust(
         }
     }
 
-    if layout.mutation_journal().exists() {
-        match validate_mutation_journal(session_directory) {
+    let observed = journal_observer.map_or(Ok(()), |observer| {
+        return observer.and_then(JournalObserver::end);
+    });
+
+    if let Some(journal) = journal_check {
+        let validated = journal.and_then(|check| {
+            return check.map_or(Ok(0), |check| {
+                observed?;
+                return check.finish();
+            });
+        });
+
+        match validated {
             Ok(count) => {
                 report.mutation_journal_status = MutationJournalStatus::Verified;
                 report.mutation_journal_records_verified = count;

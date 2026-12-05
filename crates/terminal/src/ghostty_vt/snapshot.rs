@@ -17,9 +17,57 @@ use std::{
 };
 use termtrace_model::value::ByteString;
 
+// Mode numbers with their ANSI flag, ANSI modes first, in the order snapshots list them.
+const MODES: [(u16, bool); 41] = [
+    (2, true),
+    (4, true),
+    (12, true),
+    (20, true),
+    (1, false),
+    (3, false),
+    (4, false),
+    (5, false),
+    (6, false),
+    (7, false),
+    (8, false),
+    (9, false),
+    (12, false),
+    (25, false),
+    (40, false),
+    (45, false),
+    (47, false),
+    (66, false),
+    (67, false),
+    (69, false),
+    (1000, false),
+    (1002, false),
+    (1003, false),
+    (1004, false),
+    (1005, false),
+    (1006, false),
+    (1007, false),
+    (1015, false),
+    (1016, false),
+    (1035, false),
+    (1036, false),
+    (1039, false),
+    (1045, false),
+    (1047, false),
+    (1048, false),
+    (1049, false),
+    (2004, false),
+    (2026, false),
+    (2027, false),
+    (2031, false),
+    (2048, false),
+];
+
+type ModeConfigs = [sys::GhosttyTerminalModeConfig; MODES.len()];
+
 pub(super) struct Snapshot<'engine> {
     terminal: sys::GhosttyTerminal,
     render: &'engine mut sys::GhosttyRenderState,
+    iterators: &'engine mut RenderIterators,
     last_snapshot: &'engine mut Option<SemanticState>,
     unmarked_rows: &'engine mut bool,
 }
@@ -28,12 +76,14 @@ impl<'engine> Snapshot<'engine> {
     pub(super) fn new(
         terminal: sys::GhosttyTerminal,
         render: &'engine mut sys::GhosttyRenderState,
+        iterators: &'engine mut RenderIterators,
         last_snapshot: &'engine mut Option<SemanticState>,
         unmarked_rows: &'engine mut bool,
     ) -> Self {
         return Self {
             terminal,
             render,
+            iterators,
             last_snapshot,
             unmarked_rows,
         };
@@ -64,93 +114,80 @@ impl<'engine> Snapshot<'engine> {
         })?;
 
         let unmarked_rows = mem::take(self.unmarked_rows);
-        let mut dirty = self.dirty_state()?;
-        let cols = self.render_get(
-            "get columns",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS,
-        )?;
-        let rows = self.render_get(
-            "get rows",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROWS,
-        )?;
-        let cursor = self.cursor_state()?;
-        let active_style = self.active_style()?;
-        let metadata = self.terminal_metadata()?;
+        let render = RenderView::read(*self.render)?;
+        let terminal = TerminalView::read(self.terminal)?;
+        let mode_configs = read_modes(self.terminal)?;
+        let mut dirty = render.dirty;
+        let (cols, rows) = (render.cols, render.rows);
+        let cursor = render.cursor()?;
+        let active_style = decode_style(terminal.style)?;
+
+        if dirty == DirtyState::Clean
+            && !unmarked_rows
+            && let Some(state) = self.last_snapshot.as_mut()
+            && state.cols == cols
+            && state.rows == rows
+        {
+            let modes_unchanged = modes_match(&state.modes, &mode_configs);
+            let metadata_unchanged = terminal.metadata_matches(&state.metadata)?;
+
+            if modes_unchanged
+                && metadata_unchanged
+                && state.cursor == cursor
+                && render.colors_match(&state.colors)
+                && state.active_style == active_style
+            {
+                return Ok(None);
+            }
+
+            reset_render_dirty(*self.render)?;
+            state.cursor = cursor;
+            render.refresh_colors(&mut state.colors);
+
+            if !modes_unchanged {
+                state.modes = mode_state_of(&mode_configs);
+            }
+
+            if !metadata_unchanged {
+                state.metadata = terminal.metadata()?;
+            }
+
+            state.active_style = active_style;
+            state.dirty = DirtyState::Clean;
+            state.dirty_rows.clear();
+
+            for row in &mut state.grid {
+                row.dirty = false;
+            }
+
+            return Ok(Some(state.clone()));
+        }
+
         // Ghostty refreshes the default and cursor colors on every update without marking
         // anything dirty; only palette changes do.
-        let colors = self.color_state(
+        let colors = render.color_state(
             self.last_snapshot
                 .as_ref()
                 .filter(|_| return dirty == DirtyState::Clean)
                 .map(|state| return &state.colors),
-        )?;
+        );
 
-        if dirty == DirtyState::Clean && !unmarked_rows {
-            let unchanged = match self.last_snapshot.as_ref() {
-                Some(state) if state.cols == cols && state.rows == rows => {
-                    state.cursor == cursor
-                        && state.colors == colors
-                        && state.active_style == active_style
-                        && state.metadata == metadata
-                        && self.modes_equal(&state.modes)?
-                }
-                _ => false,
-            };
-
-            if unchanged {
-                return Ok(None);
-            }
-
-            let modes_outcome = match self.last_snapshot.as_ref() {
-                Some(state) if state.cols == cols && state.rows == rows => {
-                    if self.modes_equal(&state.modes)? {
-                        Some(None)
-                    } else {
-                        Some(Some(self.mode_state()?))
-                    }
-                }
-                _ => None,
-            };
-            if let Some(new_modes) = modes_outcome {
-                reset_render_dirty(*self.render)?;
-
-                let Some(state) = self.last_snapshot.as_mut() else {
-                    return Ok(None);
-                };
-                state.cursor = cursor;
-                state.colors = colors;
-
-                if let Some(modes) = new_modes {
-                    state.modes = modes;
-                }
-
-                state.active_style = active_style;
-                state.metadata = metadata;
-                state.dirty = DirtyState::Clean;
-                state.dirty_rows.clear();
-
-                for row in &mut state.grid {
-                    row.dirty = false;
-                }
-
-                return Ok(Some(state.clone()));
-            }
-        }
-
+        let metadata = terminal.metadata()?;
+        let modes = mode_state_of(&mode_configs);
         let previous = self.last_snapshot.as_ref();
-
-        let modes = match previous {
-            Some(state) if self.modes_equal(&state.modes)? => state.modes.clone(),
-            _ => self.mode_state()?,
+        let grid = if unmarked_rows {
+            fresh_grid(
+                self.terminal,
+                self.render,
+                self.iterators,
+                (cols, rows),
+                &mut dirty,
+                previous,
+            )?
+        } else {
+            read_grid(*self.render, self.iterators, (cols, rows), dirty, previous)?
         };
 
-        let mut grid = self.grid(cols, rows, dirty, previous)?;
-
-        if unmarked_rows {
-            self.refresh_unmarked_rows(cols, &mut grid, &mut dirty)?;
-        }
-
-        let previous = self.last_snapshot.as_ref();
         let dirty_rows = grid
             .iter()
             .filter_map(|row| return row.dirty.then_some(row.row))
@@ -219,355 +256,433 @@ pub(super) fn format(terminal: sys::GhosttyTerminal, format: Format) -> Result<V
     return formatter.output();
 }
 
-impl Snapshot<'_> {
-    fn render_get<T: Default>(
-        &self,
-        operation: &'static str,
-        key: sys::GhosttyRenderStateData,
-    ) -> Result<T> {
-        let mut value = T::default();
-        check(operation, unsafe {
-            sys::ghostty_render_state_get(*self.render, key, (&raw mut value).cast::<c_void>())
-        })?;
-        return Ok(value);
+// Batches Ghostty `_get_multi` queries; each query is a key, its output, and the operation
+// named when that key fails. Ghostty stops at the first failing key and reports its index.
+fn get_multi<K: Copy, const N: usize>(
+    queries: [(K, *mut c_void, &'static str); N],
+    get: impl FnOnce(usize, *const K, *mut *mut c_void, *mut usize) -> sys::GhosttyResult,
+) -> Result<()> {
+    let keys = queries.map(|(key, _, _)| return key);
+    let mut values = queries.map(|(_, value, _)| return value);
+
+    let mut written = 0_usize;
+    let result = get(N, keys.as_ptr(), values.as_mut_ptr(), &raw mut written);
+    if result == sys::GhosttyResult_GHOSTTY_SUCCESS {
+        return Ok(());
     }
 
-    fn active_style(&self) -> Result<CellStyle> {
-        let mut style = sys::GhosttyStyle {
-            size: size_of::<sys::GhosttyStyle>(),
+    let operation = queries
+        .get(written)
+        .map_or("get multiple values", |&(_, _, operation)| return operation);
+    return Err(Error::GhosttyVt { operation, result });
+}
+
+struct RenderView {
+    dirty: DirtyState,
+    cols: u16,
+    rows: u16,
+    cursor: sys::GhosttyRenderStateCursor,
+    colors: sys::GhosttyRenderStateColors,
+}
+
+impl RenderView {
+    fn read(render: sys::GhosttyRenderState) -> Result<Self> {
+        let mut dirty: sys::GhosttyRenderStateDirty = 0;
+        let mut cols = 0_u16;
+        let mut rows = 0_u16;
+        let mut cursor = sys::GhosttyRenderStateCursor {
+            size: size_of::<sys::GhosttyRenderStateCursor>(),
             ..Default::default()
         };
-        check("get active cursor style", unsafe {
-            sys::ghostty_terminal_get(
-                self.terminal,
-                sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_STYLE,
-                (&raw mut style).cast::<c_void>(),
-            )
-        })?;
-        return decode_style(style);
-    }
 
-    fn terminal_metadata(&self) -> Result<TerminalMetadata> {
-        return Ok(TerminalMetadata {
-            title: ByteString::new(self.terminal_string(
-                "get terminal title",
-                sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_TITLE,
-            )?),
-            working_directory: ByteString::new(self.terminal_string(
-                "get terminal working directory",
-                sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_PWD,
-            )?),
-        });
-    }
-
-    fn terminal_string(
-        &self,
-        operation: &'static str,
-        key: sys::GhosttyTerminalData,
-    ) -> Result<Vec<u8>> {
-        let mut value = sys::GhosttyString::default();
-        check(operation, unsafe {
-            sys::ghostty_terminal_get(self.terminal, key, (&raw mut value).cast::<c_void>())
-        })?;
-
-        if value.len == 0 {
-            return Ok(Vec::new());
-        }
-
-        if value.ptr.is_null() {
-            return Err(invalid_snapshot(
-                "terminal string has a non-zero length and null pointer",
-            ));
-        }
-        return Ok(unsafe { slice::from_raw_parts(value.ptr, value.len) }.to_vec());
-    }
-
-    fn mode(&self, value: u16, ansi: bool) -> Result<bool> {
-        return terminal_mode(self.terminal, value, ansi);
-    }
-
-    fn modes_equal(&self, previous: &ModeState) -> Result<bool> {
-        if previous.synchronized_output != self.mode(2026, false)? {
-            return Ok(false);
-        }
-
-        if previous.bracketed_paste != self.mode(2004, false)? {
-            return Ok(false);
-        }
-
-        if previous.wraparound != self.mode(7, false)? {
-            return Ok(false);
-        }
-
-        for mode in &previous.values {
-            if matches!(mode.number, 2026 | 2004 | 7) && !mode.ansi {
-                continue;
-            }
-
-            if self.mode(mode.number, mode.ansi)? != mode.enabled {
-                return Ok(false);
-            }
-        }
-
-        return Ok(true);
-    }
-
-    fn mode_state(&self) -> Result<ModeState> {
-        const ANSI_MODES: &[u16] = &[2, 4, 12, 20];
-
-        const DEC_MODES: &[u16] = &[
-            1, 3, 4, 5, 6, 7, 8, 9, 12, 25, 40, 45, 47, 66, 67, 69, 1000, 1002, 1003, 1004, 1005,
-            1006, 1007, 1015, 1016, 1035, 1036, 1039, 1045, 1047, 1048, 1049, 2004, 2026, 2027,
-            2031, 2048,
-        ];
-
-        let mut values = Vec::with_capacity(ANSI_MODES.len() + DEC_MODES.len());
-        for &number in ANSI_MODES {
-            values.push(TerminalMode {
-                number,
-                ansi: true,
-                enabled: self.mode(number, true)?,
-            });
-        }
-
-        let mut synchronized_output = false;
-        let mut alternate_screen = false;
-        let mut wraparound = false;
-        let mut bracketed_paste = false;
-
-        for &number in DEC_MODES {
-            let enabled = self.mode(number, false)?;
-            match number {
-                2026 => synchronized_output = enabled,
-                47 | 1047 | 1049 => alternate_screen |= enabled,
-                7 => wraparound = enabled,
-                2004 => bracketed_paste = enabled,
-                _ => {}
-            }
-
-            values.push(TerminalMode {
-                number,
-                ansi: false,
-                enabled,
-            });
-        }
-
-        return Ok(ModeState {
-            synchronized_output,
-            alternate_screen,
-            wraparound,
-            bracketed_paste,
-            values,
-        });
-    }
-
-    fn dirty_state(&self) -> Result<DirtyState> {
-        let dirty: sys::GhosttyRenderStateDirty = self.render_get(
-            "get dirty state",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_DIRTY,
-        )?;
-
-        match dirty {
-            sys::GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE => {
-                return Ok(DirtyState::Clean);
-            }
-            sys::GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => {
-                return Ok(DirtyState::Partial);
-            }
-            sys::GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL => {
-                return Ok(DirtyState::Full);
-            }
-            result => {
-                return Err(Error::GhosttyVt {
-                    operation: "decode dirty state",
-                    result,
-                });
-            }
-        }
-    }
-
-    fn cursor_state(&self) -> Result<CursorState> {
-        let visible = self.render_get(
-            "get cursor visibility",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE,
-        )?;
-        let blinking = self.render_get(
-            "get cursor blinking",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING,
-        )?;
-        let in_viewport: bool = self.render_get(
-            "get cursor viewport presence",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE,
-        )?;
-
-        let (column, row, wide_tail) = if in_viewport {
-            (
-                Some(self.render_get(
-                    "get cursor column",
-                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X,
-                )?),
-                Some(self.render_get(
-                    "get cursor row",
-                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y,
-                )?),
-                Some(self.render_get(
-                    "get cursor wide tail",
-                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_WIDE_TAIL,
-                )?),
-            )
-        } else {
-            (None, None, None)
-        };
-
-        let raw_style: sys::GhosttyRenderStateCursorVisualStyle = self.render_get(
-            "get cursor style",
-            sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
-        )?;
-
-        let style = decode_cursor_style(raw_style)?;
-
-        return Ok(CursorState {
-            visible,
-            blinking,
-            in_viewport,
-            column,
-            row,
-            wide_tail,
-            style,
-        });
-    }
-
-    fn color_state(&self, unchanged_palette: Option<&ColorState>) -> Result<ColorState> {
         let mut colors = sys::GhosttyRenderStateColors {
             size: size_of::<sys::GhosttyRenderStateColors>(),
             ..Default::default()
         };
-        check("get render colors", unsafe {
-            sys::ghostty_render_state_get(
-                *self.render,
-                sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLORS,
-                (&raw mut colors).cast::<c_void>(),
-            )
-        })?;
+        get_multi(
+            [
+                (
+                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                    (&raw mut dirty).cast::<c_void>(),
+                    "get dirty state",
+                ),
+                (
+                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS,
+                    (&raw mut cols).cast::<c_void>(),
+                    "get columns",
+                ),
+                (
+                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROWS,
+                    (&raw mut rows).cast::<c_void>(),
+                    "get rows",
+                ),
+                (
+                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                    (&raw mut cursor).cast::<c_void>(),
+                    "get cursor",
+                ),
+                (
+                    sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLORS,
+                    (&raw mut colors).cast::<c_void>(),
+                    "get render colors",
+                ),
+            ],
+            |count, keys, values, written| {
+                return unsafe {
+                    sys::ghostty_render_state_get_multi(render, count, keys, values, written)
+                };
+            },
+        )?;
 
-        return Ok(ColorState {
-            background: colors.background.into(),
-            foreground: colors.foreground.into(),
-            cursor: colors.cursor_has_value.then(|| return colors.cursor.into()),
-            palette: unchanged_palette.map_or_else(
-                || return colors.palette.into_iter().map(Into::into).collect(),
-                |previous| return previous.palette.clone(),
-            ),
+        return Ok(Self {
+            dirty: decode_dirty_state(dirty)?,
+            cols,
+            rows,
+            cursor,
+            colors,
         });
     }
 
-    fn grid(
-        &self,
-        cols: u16,
-        rows: u16,
-        dirty: DirtyState,
-        previous: Option<&SemanticState>,
-    ) -> Result<Vec<RowState>> {
-        let reusable = previous.filter(|state| return state.cols == cols && state.rows == rows);
+    fn cursor(&self) -> Result<CursorState> {
+        let cursor = &self.cursor;
+        let in_viewport = cursor.viewport_has_value;
 
-        if dirty == DirtyState::Clean
-            && let Some(previous) = reusable
-        {
+        return Ok(CursorState {
+            visible: cursor.visible,
+            blinking: cursor.blinking,
+            in_viewport,
+            column: in_viewport.then_some(cursor.viewport_x),
+            row: in_viewport.then_some(cursor.viewport_y),
+            wide_tail: in_viewport.then_some(cursor.wide_tail),
+            style: decode_cursor_style(cursor.visual_style)?,
+        });
+    }
+
+    fn cursor_color(&self) -> Option<Rgb> {
+        return self
+            .colors
+            .cursor_has_value
+            .then(|| return self.colors.cursor.into());
+    }
+
+    fn colors_match(&self, previous: &ColorState) -> bool {
+        return previous.background == Rgb::from(self.colors.background)
+            && previous.foreground == Rgb::from(self.colors.foreground)
+            && previous.cursor == self.cursor_color();
+    }
+
+    fn refresh_colors(&self, colors: &mut ColorState) {
+        colors.background = self.colors.background.into();
+        colors.foreground = self.colors.foreground.into();
+        colors.cursor = self.cursor_color();
+    }
+
+    fn color_state(&self, unchanged_palette: Option<&ColorState>) -> ColorState {
+        return ColorState {
+            background: self.colors.background.into(),
+            foreground: self.colors.foreground.into(),
+            cursor: self.cursor_color(),
+            palette: unchanged_palette.map_or_else(
+                || {
+                    return self
+                        .colors
+                        .palette
+                        .iter()
+                        .copied()
+                        .map(Into::into)
+                        .collect();
+                },
+                |previous| return previous.palette.clone(),
+            ),
+        };
+    }
+}
+
+struct TerminalView {
+    style: sys::GhosttyStyle,
+    title: sys::GhosttyString,
+    working_directory: sys::GhosttyString,
+}
+
+impl TerminalView {
+    fn read(terminal: sys::GhosttyTerminal) -> Result<Self> {
+        let mut view = Self {
+            style: sys::GhosttyStyle {
+                size: size_of::<sys::GhosttyStyle>(),
+                ..Default::default()
+            },
+            title: sys::GhosttyString::default(),
+            working_directory: sys::GhosttyString::default(),
+        };
+        get_multi(
+            [
+                (
+                    sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_STYLE,
+                    (&raw mut view.style).cast::<c_void>(),
+                    "get active cursor style",
+                ),
+                (
+                    sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_TITLE,
+                    (&raw mut view.title).cast::<c_void>(),
+                    "get terminal title",
+                ),
+                (
+                    sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_PWD,
+                    (&raw mut view.working_directory).cast::<c_void>(),
+                    "get terminal working directory",
+                ),
+            ],
+            |count, keys, values, written| {
+                return unsafe {
+                    sys::ghostty_terminal_get_multi(terminal, count, keys, values, written)
+                };
+            },
+        )?;
+        return Ok(view);
+    }
+
+    fn metadata_matches(&self, previous: &TerminalMetadata) -> Result<bool> {
+        return Ok(previous.title.as_bytes() == terminal_bytes(&self.title)?
+            && previous.working_directory.as_bytes() == terminal_bytes(&self.working_directory)?);
+    }
+
+    fn metadata(&self) -> Result<TerminalMetadata> {
+        return Ok(TerminalMetadata {
+            title: ByteString::new(terminal_bytes(&self.title)?.to_vec()),
+            working_directory: ByteString::new(terminal_bytes(&self.working_directory)?.to_vec()),
+        });
+    }
+}
+
+// Ghostty keeps a terminal string until the terminal next changes, which no snapshot does.
+fn terminal_bytes(value: &sys::GhosttyString) -> Result<&[u8]> {
+    if value.len == 0 {
+        return Ok(&[]);
+    }
+
+    if value.ptr.is_null() {
+        return Err(invalid_snapshot(
+            "terminal string has a non-zero length and null pointer",
+        ));
+    }
+    return Ok(unsafe { slice::from_raw_parts(value.ptr, value.len) });
+}
+
+fn mode_key(number: u16, ansi: bool) -> sys::GhosttyMode {
+    return (number & 0x7fff) | (u16::from(ansi) << 15);
+}
+
+fn read_modes(terminal: sys::GhosttyTerminal) -> Result<ModeConfigs> {
+    let mut configs = MODES.map(|(number, ansi)| {
+        return sys::GhosttyTerminalModeConfig {
+            mode: mode_key(number, ansi),
+            value: false,
+        };
+    });
+
+    let keys = [sys::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_MODE; MODES.len()];
+    let mut values = [ptr::null_mut::<c_void>(); MODES.len()];
+    for (value, config) in values.iter_mut().zip(&mut configs) {
+        *value = (&raw mut *config).cast::<c_void>();
+    }
+
+    check("get terminal mode", unsafe {
+        sys::ghostty_terminal_get_multi(
+            terminal,
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    })?;
+
+    return Ok(configs);
+}
+
+fn modes_match(previous: &ModeState, configs: &ModeConfigs) -> bool {
+    return previous.values.len() == MODES.len()
+        && previous.values.iter().zip(MODES).zip(configs).all(
+            |((mode, (number, ansi)), config)| {
+                return mode.number == number && mode.ansi == ansi && mode.enabled == config.value;
+            },
+        );
+}
+
+fn mode_state_of(configs: &ModeConfigs) -> ModeState {
+    let mut state = ModeState {
+        synchronized_output: false,
+        alternate_screen: false,
+        wraparound: false,
+        bracketed_paste: false,
+        values: Vec::with_capacity(MODES.len()),
+    };
+    for ((number, ansi), config) in MODES.into_iter().zip(configs) {
+        let enabled = config.value;
+
+        if !ansi {
+            match number {
+                2026 => state.synchronized_output = enabled,
+                47 | 1047 | 1049 => state.alternate_screen |= enabled,
+                7 => state.wraparound = enabled,
+                2004 => state.bracketed_paste = enabled,
+                _ => {}
+            }
+        }
+
+        state.values.push(TerminalMode {
+            number,
+            ansi,
+            enabled,
+        });
+    }
+
+    return state;
+}
+
+pub(super) fn mode_state(terminal: sys::GhosttyTerminal) -> Result<ModeState> {
+    return Ok(mode_state_of(&read_modes(terminal)?));
+}
+
+fn decode_dirty_state(dirty: sys::GhosttyRenderStateDirty) -> Result<DirtyState> {
+    match dirty {
+        sys::GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE => {
+            return Ok(DirtyState::Clean);
+        }
+        sys::GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => {
+            return Ok(DirtyState::Partial);
+        }
+        sys::GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL => {
+            return Ok(DirtyState::Full);
+        }
+        result => {
+            return Err(Error::GhosttyVt {
+                operation: "decode dirty state",
+                result,
+            });
+        }
+    }
+}
+
+fn read_grid(
+    render: sys::GhosttyRenderState,
+    iterators: &mut RenderIterators,
+    (cols, rows): (u16, u16),
+    dirty: DirtyState,
+    previous: Option<&SemanticState>,
+) -> Result<Vec<RowState>> {
+    let reusable = previous.filter(|state| return state.cols == cols && state.rows == rows);
+
+    if dirty == DirtyState::Clean
+        && let Some(previous) = reusable
+    {
+        let mut grid = previous.grid.clone();
+        for row in &mut grid {
+            row.dirty = false;
+        }
+
+        return Ok(grid);
+    }
+
+    iterators.populate(render)?;
+    let grid = match reusable {
+        Some(previous) if dirty == DirtyState::Partial => {
             let mut grid = previous.grid.clone();
             for row in &mut grid {
                 row.dirty = false;
             }
 
-            return Ok(grid);
-        }
+            // Partial dirtiness lets Ghostty skip clean rows, which keep their previous value.
+            let mut y = 0_u16;
 
-        let mut handles = RenderIterators::of(*self.render)?;
-        let grid = match reusable {
-            Some(previous) if dirty == DirtyState::Partial => {
-                let mut grid = previous.grid.clone();
-                for row in &mut grid {
-                    row.dirty = false;
-                }
-
-                // Partial dirtiness lets Ghostty skip clean rows, which keep their previous value.
-                let mut y = 0_u16;
-
-                while unsafe {
-                    sys::ghostty_render_state_row_iterator_next_dirty(handles.row, &raw mut y)
-                } {
-                    let row_state = handles.read_row(y, cols)?;
-                    let slot = grid.get_mut(usize::from(y)).ok_or_else(|| {
-                        return invalid_snapshot("dirty row is outside the viewport");
-                    })?;
-                    *slot = row_state;
-                }
-
-                grid
+            while unsafe {
+                sys::ghostty_render_state_row_iterator_next_dirty(iterators.row, &raw mut y)
+            } {
+                let row_state = iterators.read_row(y, cols)?;
+                let slot = grid.get_mut(usize::from(y)).ok_or_else(|| {
+                    return invalid_snapshot("dirty row is outside the viewport");
+                })?;
+                *slot = row_state;
             }
-            _ => handles.all_rows(rows, cols)?,
-        };
 
-        if grid.len() != usize::from(rows) {
-            return Err(invalid_snapshot(
-                "render row count differs from terminal rows",
-            ));
+            grid
         }
+        _ => iterators.all_rows(cols)?,
+    };
 
-        check("clean render state", unsafe {
-            sys::ghostty_render_state_clean(*self.render)
-        })?;
-
-        return Ok(grid);
+    if grid.len() != usize::from(rows) {
+        return Err(invalid_snapshot(
+            "render row count differs from terminal rows",
+        ));
     }
 
-    // While grapheme clustering is off, Ghostty attaches a zero-width codepoint to the previous
-    // cell without marking its row dirty, so the render state can keep a stale copy of that row.
-    // A fresh render state reads every row, and rows that differ count as dirty.
-    fn refresh_unmarked_rows(
-        &mut self,
-        cols: u16,
-        grid: &mut [RowState],
-        dirty: &mut DirtyState,
-    ) -> Result<()> {
-        let mut fresh = RenderStateHandle::new()?;
-        check("update render state", unsafe {
-            sys::ghostty_render_state_update(fresh.0, self.terminal)
-        })?;
+    check("clean render state", unsafe {
+        sys::ghostty_render_state_clean(render)
+    })?;
 
-        let rows = u16::try_from(grid.len()).unwrap_or(u16::MAX);
-        let current = RenderIterators::of(fresh.0)?.all_rows(rows, cols)?;
+    return Ok(grid);
+}
 
-        if current.len() != grid.len() {
-            return Err(invalid_snapshot(
-                "render row count differs from terminal rows",
-            ));
-        }
+// While grapheme clustering is off, Ghostty attaches a zero-width codepoint to the previous
+// cell without marking its row dirty, so the render state can keep a stale copy of that row.
+// A fresh render state reads every row; a row is dirty when Ghostty marked it or when it
+// differs from the previous snapshot. The fresh state then replaces the stale one.
+fn fresh_grid(
+    terminal: sys::GhosttyTerminal,
+    render: &mut sys::GhosttyRenderState,
+    iterators: &mut RenderIterators,
+    (cols, rows): (u16, u16),
+    dirty: &mut DirtyState,
+    previous: Option<&SemanticState>,
+) -> Result<Vec<RowState>> {
+    let reusable = previous.filter(|state| return state.cols == cols && state.rows == rows);
+    let marked = if *dirty == DirtyState::Clean && reusable.is_some() {
+        Vec::new()
+    } else {
+        iterators.populate(*render)?;
 
-        check("clean render state", unsafe {
-            sys::ghostty_render_state_clean(fresh.0)
-        })?;
+        iterators.row_marks()?
+    };
 
-        reset_render_dirty(fresh.0)?;
-        mem::swap(self.render, &mut fresh.0);
+    let mut fresh = RenderStateHandle::new()?;
+    check("update render state", unsafe {
+        sys::ghostty_render_state_update(fresh.0, terminal)
+    })?;
 
-        for (row, current) in grid.iter_mut().zip(current) {
-            if row.cells != current.cells
-                || row.soft_wrapped != current.soft_wrapped
-                || row.wrap_continuation != current.wrap_continuation
-            {
-                *row = RowState {
-                    dirty: true,
-                    ..current
-                };
+    iterators.populate(fresh.0)?;
+    let mut grid = iterators.all_rows(cols)?;
 
-                if *dirty == DirtyState::Clean {
-                    *dirty = DirtyState::Partial;
-                }
-            }
-        }
-
-        return Ok(());
+    if grid.len() != usize::from(rows) {
+        return Err(invalid_snapshot(
+            "render row count differs from terminal rows",
+        ));
     }
+
+    check("clean render state", unsafe {
+        sys::ghostty_render_state_clean(fresh.0)
+    })?;
+
+    reset_render_dirty(fresh.0)?;
+    mem::swap(render, &mut fresh.0);
+
+    for row in &mut grid {
+        let index = usize::from(row.row);
+        let changed = reusable
+            .and_then(|previous| return previous.grid.get(index))
+            .is_some_and(|previous| return !same_row_content(previous, row));
+        row.dirty = changed || marked.get(index).copied().unwrap_or_default();
+
+        if changed && *dirty == DirtyState::Clean {
+            *dirty = DirtyState::Partial;
+        }
+    }
+
+    return Ok(grid);
+}
+
+fn same_row_content(left: &RowState, right: &RowState) -> bool {
+    return left.soft_wrapped == right.soft_wrapped
+        && left.wrap_continuation == right.wrap_continuation
+        && left.cells == right.cells;
 }
 
 fn reset_render_dirty(render: sys::GhosttyRenderState) -> Result<()> {
@@ -601,13 +716,13 @@ impl Drop for RenderStateHandle {
     }
 }
 
-struct RenderIterators {
+pub(super) struct RenderIterators {
     row: sys::GhosttyRenderStateRowIterator,
     cells: sys::GhosttyRenderStateRowCells,
 }
 
 impl RenderIterators {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let mut row = ptr::null_mut();
         check("create row iterator", unsafe {
             sys::ghostty_render_state_row_iterator_new(ptr::null(), &raw mut row)
@@ -624,20 +739,31 @@ impl RenderIterators {
         return Ok(Self { row, cells });
     }
 
-    fn of(render: sys::GhosttyRenderState) -> Result<Self> {
-        let mut handles = Self::new()?;
-        check("populate row iterator", unsafe {
+    fn populate(&mut self, render: sys::GhosttyRenderState) -> Result<()> {
+        return check("populate row iterator", unsafe {
             sys::ghostty_render_state_get(
                 render,
                 sys::GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                (&raw mut handles.row).cast::<c_void>(),
+                (&raw mut self.row).cast::<c_void>(),
             )
-        })?;
-        return Ok(handles);
+        });
     }
 
-    fn all_rows(&mut self, rows: u16, cols: u16) -> Result<Vec<RowState>> {
-        let mut grid = Vec::with_capacity(usize::from(rows));
+    fn row_marks(&mut self) -> Result<Vec<bool>> {
+        let mut marks = Vec::new();
+        while unsafe { sys::ghostty_render_state_row_iterator_next(self.row) } {
+            marks.push(row_get(
+                self.row,
+                "get row dirty state",
+                sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+            )?);
+        }
+
+        return Ok(marks);
+    }
+
+    fn all_rows(&mut self, cols: u16) -> Result<Vec<RowState>> {
+        let mut grid = Vec::new();
         while unsafe { sys::ghostty_render_state_row_iterator_next(self.row) } {
             let row = u16::try_from(grid.len()).unwrap_or(u16::MAX);
             grid.push(self.read_row(row, cols)?);
@@ -647,37 +773,55 @@ impl RenderIterators {
     }
 
     fn read_row(&mut self, row: u16, cols: u16) -> Result<RowState> {
-        let dirty = row_get(
-            self.row,
-            "get row dirty state",
-            sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+        let iterator = self.row;
+        let mut dirty = false;
+        let mut raw_row: sys::GhosttyRow = Default::default();
+        get_multi(
+            [
+                (
+                    sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                    (&raw mut dirty).cast::<c_void>(),
+                    "get row dirty state",
+                ),
+                (
+                    sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                    (&raw mut raw_row).cast::<c_void>(),
+                    "get raw row",
+                ),
+                (
+                    sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&raw mut self.cells).cast::<c_void>(),
+                    "populate row cells",
+                ),
+            ],
+            |count, keys, values, written| {
+                return unsafe {
+                    sys::ghostty_render_state_row_get_multi(iterator, count, keys, values, written)
+                };
+            },
         )?;
 
-        let raw_row: sys::GhosttyRow = row_get(
-            self.row,
-            "get raw row",
-            sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+        let mut soft_wrapped = false;
+        let mut wrap_continuation = false;
+        get_multi(
+            [
+                (
+                    sys::GhosttyRowData_GHOSTTY_ROW_DATA_WRAP,
+                    (&raw mut soft_wrapped).cast::<c_void>(),
+                    "get row wrap",
+                ),
+                (
+                    sys::GhosttyRowData_GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                    (&raw mut wrap_continuation).cast::<c_void>(),
+                    "get row wrap continuation",
+                ),
+            ],
+            |count, keys, values, written| {
+                return unsafe {
+                    sys::ghostty_row_get_multi(raw_row, count, keys, values, written)
+                };
+            },
         )?;
-
-        let soft_wrapped = raw_row_get(
-            raw_row,
-            "get row wrap",
-            sys::GhosttyRowData_GHOSTTY_ROW_DATA_WRAP,
-        )?;
-
-        let wrap_continuation = raw_row_get(
-            raw_row,
-            "get row wrap continuation",
-            sys::GhosttyRowData_GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
-        )?;
-
-        check("populate row cells", unsafe {
-            sys::ghostty_render_state_row_get(
-                self.row,
-                sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-                (&raw mut self.cells).cast::<c_void>(),
-            )
-        })?;
 
         let mut selection = sys::GhosttyRenderStateRowSelection {
             size: size_of::<sys::GhosttyRenderStateRowSelection>(),
@@ -685,7 +829,7 @@ impl RenderIterators {
         };
         let has_selection = unsafe {
             sys::ghostty_render_state_row_get(
-                self.row,
+                iterator,
                 sys::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION,
                 (&raw mut selection).cast::<c_void>(),
             ) == sys::GhosttyResult_GHOSTTY_SUCCESS
@@ -790,42 +934,6 @@ fn row_get<T: Default>(
     return Ok(value);
 }
 
-fn cell_get<T: Default>(
-    cells: sys::GhosttyRenderStateRowCells,
-    operation: &'static str,
-    key: sys::GhosttyRenderStateRowCellsData,
-) -> Result<T> {
-    let mut value = T::default();
-    check(operation, unsafe {
-        sys::ghostty_render_state_row_cells_get(cells, key, (&raw mut value).cast::<c_void>())
-    })?;
-    return Ok(value);
-}
-
-fn raw_row_get<T: Default>(
-    row: sys::GhosttyRow,
-    operation: &'static str,
-    key: sys::GhosttyRowData,
-) -> Result<T> {
-    let mut value = T::default();
-    check(operation, unsafe {
-        sys::ghostty_row_get(row, key, (&raw mut value).cast::<c_void>())
-    })?;
-    return Ok(value);
-}
-
-fn raw_cell_get<T: Default>(
-    cell: sys::GhosttyCell,
-    operation: &'static str,
-    key: sys::GhosttyCellData,
-) -> Result<T> {
-    let mut value = T::default();
-    check(operation, unsafe {
-        sys::ghostty_cell_get(cell, key, (&raw mut value).cast::<c_void>())
-    })?;
-    return Ok(value);
-}
-
 fn read_cell(
     cells: sys::GhosttyRenderStateRowCells,
     column: u16,
@@ -835,44 +943,119 @@ fn read_cell(
         size: size_of::<sys::GhosttyStyle>(),
         ..Default::default()
     };
-    check("get cell style", unsafe {
-        sys::ghostty_render_state_row_cells_get(
+
+    let mut raw: sys::GhosttyCell = Default::default();
+    let mut stack_buffer = [0_u8; 24];
+    let mut buffer = sys::GhosttyBuffer {
+        ptr: stack_buffer.as_mut_ptr(),
+        cap: stack_buffer.len(),
+        len: 0,
+    };
+
+    // The grapheme comes last, so one too long for the stack buffer still leaves the style and
+    // raw cell written.
+    let operations = ["get cell style", "get raw cell", "size cell grapheme"];
+    let keys = [
+        sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+        sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+        sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+    ];
+
+    let mut values = [
+        (&raw mut style).cast::<c_void>(),
+        (&raw mut raw).cast::<c_void>(),
+        (&raw mut buffer).cast::<c_void>(),
+    ];
+
+    let mut written = 0_usize;
+    let result = unsafe {
+        sys::ghostty_render_state_row_cells_get_multi(
             cells,
-            sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-            (&raw mut style).cast::<c_void>(),
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            &raw mut written,
         )
-    })?;
+    };
+    let grapheme = match result {
+        sys::GhosttyResult_GHOSTTY_SUCCESS => {
+            let bytes = stack_buffer.get(..buffer.len).ok_or(Error::GhosttyVt {
+                operation: "size cell grapheme",
+                result,
+            })?;
+            decode_grapheme(bytes)?
+        }
+        sys::GhosttyResult_GHOSTTY_OUT_OF_SPACE if written == keys.len() - 1 => {
+            read_long_grapheme(cells, buffer.len)?
+        }
+        result => {
+            return Err(Error::GhosttyVt {
+                operation: operations
+                    .get(written)
+                    .copied()
+                    .unwrap_or("get cell values"),
+                result,
+            });
+        }
+    };
+
+    let mut wide: sys::GhosttyCellWide = Default::default();
+    let mut content: sys::GhosttyCellContentTag = Default::default();
+    get_multi(
+        [
+            (
+                sys::GhosttyCellData_GHOSTTY_CELL_DATA_WIDE,
+                (&raw mut wide).cast::<c_void>(),
+                "get cell wide kind",
+            ),
+            (
+                sys::GhosttyCellData_GHOSTTY_CELL_DATA_CONTENT_TAG,
+                (&raw mut content).cast::<c_void>(),
+                "get cell content tag",
+            ),
+        ],
+        |count, keys, values, written| {
+            return unsafe { sys::ghostty_cell_get_multi(raw, count, keys, values, written) };
+        },
+    )?;
+
+    let style = decode_style(style)?;
+
+    // Ghostty resolves a foreground only from a style color, and a background also for a cell
+    // that holds only a background color; other cells skip the query that would fail.
+    let resolved_foreground = if style.foreground == ColorSpec::None {
+        None
+    } else {
+        optional_cell_color(
+            cells,
+            sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+        )?
+    };
+
+    let background_only = matches!(
+        content,
+        sys::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE
+            | sys::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_BG_COLOR_RGB
+    );
+
+    let resolved_background = if style.background == ColorSpec::None && !background_only {
+        None
+    } else {
+        optional_cell_color(
+            cells,
+            sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+        )?
+    };
 
     return Ok(CellState {
         column,
-        grapheme: read_grapheme(cells)?,
-        wide_kind: read_wide_kind(cells)?,
-        style: decode_style(style)?,
-        resolved_foreground: optional_cell_color(
-            cells,
-            sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-        )?,
-        resolved_background: optional_cell_color(
-            cells,
-            sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-        )?,
+        grapheme,
+        wide_kind: decode_wide_kind(wide)?,
+        style,
+        resolved_foreground,
+        resolved_background,
         selected,
     });
-}
-
-fn read_wide_kind(cells: sys::GhosttyRenderStateRowCells) -> Result<WideKind> {
-    let cell: sys::GhosttyCell = cell_get(
-        cells,
-        "get raw cell",
-        sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-    )?;
-
-    let wide: sys::GhosttyCellWide = raw_cell_get(
-        cell,
-        "get cell wide kind",
-        sys::GhosttyCellData_GHOSTTY_CELL_DATA_WIDE,
-    )?;
-    return decode_wide_kind(wide);
 }
 
 fn decode_wide_kind(wide: sys::GhosttyCellWide) -> Result<WideKind> {
@@ -890,48 +1073,24 @@ fn decode_wide_kind(wide: sys::GhosttyCellWide) -> Result<WideKind> {
     }
 }
 
-fn read_grapheme(cells: sys::GhosttyRenderStateRowCells) -> Result<CompactString> {
-    let mut stack_buffer = [0_u8; 24];
+fn decode_grapheme(bytes: &[u8]) -> Result<CompactString> {
+    let grapheme = str::from_utf8(bytes).map_err(|source| {
+        return Error::InvalidUtf8 {
+            operation: "decode cell grapheme",
+            source,
+        };
+    })?;
+
+    return Ok(CompactString::new(grapheme));
+}
+
+fn read_long_grapheme(cells: sys::GhosttyRenderStateRowCells, len: usize) -> Result<CompactString> {
+    let mut bytes = vec![0_u8; len];
     let mut buffer = sys::GhosttyBuffer {
-        ptr: stack_buffer.as_mut_ptr(),
-        cap: stack_buffer.len(),
+        ptr: bytes.as_mut_ptr(),
+        cap: bytes.len(),
         len: 0,
     };
-    let first = unsafe {
-        sys::ghostty_render_state_row_cells_get(
-            cells,
-            sys::GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-            (&raw mut buffer).cast::<c_void>(),
-        )
-    };
-
-    if first == sys::GhosttyResult_GHOSTTY_SUCCESS {
-        if buffer.len == 0 {
-            return Ok(CompactString::new(""));
-        }
-
-        if let Some(bytes) = stack_buffer.get(..buffer.len) {
-            let grapheme = str::from_utf8(bytes).map_err(|source| {
-                return Error::InvalidUtf8 {
-                    operation: "decode cell grapheme",
-                    source,
-                };
-            })?;
-
-            return Ok(CompactString::new(grapheme));
-        }
-    }
-
-    if first != sys::GhosttyResult_GHOSTTY_OUT_OF_SPACE {
-        return Err(Error::GhosttyVt {
-            operation: "size cell grapheme",
-            result: first,
-        });
-    }
-
-    let mut bytes = vec![0_u8; buffer.len];
-    buffer.ptr = bytes.as_mut_ptr();
-    buffer.cap = bytes.len();
     check("get cell grapheme", unsafe {
         sys::ghostty_render_state_row_cells_get(
             cells,
@@ -940,14 +1099,7 @@ fn read_grapheme(cells: sys::GhosttyRenderStateRowCells) -> Result<CompactString
         )
     })?;
     bytes.truncate(buffer.len);
-    let text = str::from_utf8(&bytes).map_err(|source| {
-        return Error::InvalidUtf8 {
-            operation: "decode cell grapheme",
-            source,
-        };
-    })?;
-
-    return Ok(CompactString::new(text));
+    return decode_grapheme(&bytes);
 }
 
 fn optional_cell_color(
@@ -1069,7 +1221,7 @@ pub(super) fn terminal_mode(
     ansi: bool,
 ) -> Result<bool> {
     let mut mode = sys::GhosttyTerminalModeConfig {
-        mode: (value & 0x7fff) | (u16::from(ansi) << 15),
+        mode: mode_key(value, ansi),
         value: false,
     };
     check("get terminal mode", unsafe {
@@ -1206,6 +1358,17 @@ mod tests {
         fresh.write("a\u{1f468}\u{200d}".as_bytes());
         let expected = fresh.snapshot().expect("fresh snapshot");
         assert_eq!(joined.grid[0].cells, expected.grid[0].cells);
+    }
+
+    #[test]
+    fn snapshots_follow_a_combining_mark_with_grapheme_clustering_on() {
+        let mut terminal = GhosttyVt::new(8, 2, 0).expect("create terminal");
+        terminal.write(b"\x1b[?2027hae");
+        terminal.snapshot().expect("snapshot before the mark");
+        terminal.write("\u{301}".as_bytes());
+        let combined = terminal.snapshot().expect("snapshot after the mark");
+
+        assert_eq!(combined.grid[0].cells[1].grapheme, "e\u{301}");
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use super::{
     input, snapshot,
     state::{
-        supported_geometry_cell_count, EncodedKey, Format, KeyModifiers, MouseAction, MouseButton,
-        NamedKey, SemanticState,
+        supported_geometry_cell_count, DirtyState, EncodedKey, Format, KeyModifiers, ModeState,
+        MouseAction, MouseButton, NamedKey, SemanticState,
     },
     sys,
 };
@@ -32,6 +32,7 @@ const OSC_END: u32 = sys::GhosttyTerminalBoundary_GHOSTTY_TERMINAL_BOUNDARY_OSC_
 mod checkpoint;
 mod effects;
 mod hold_probe;
+mod zero_width;
 
 use hold_probe::HoldProbe;
 
@@ -75,12 +76,45 @@ pub enum RenderHold {
 // Shared with Ghostty callbacks, which run synchronously inside VT writes.
 struct Effects {
     render: sys::GhosttyRenderState,
+    iterators: snapshot::RenderIterators,
     last_snapshot: Option<SemanticState>,
     unmarked_rows: bool,
+    // Mode 2026 as Ghostty last reported it, kept only while render holds are captured.
+    held: bool,
+    hold_edge: HoldEdge,
     responses: Vec<Vec<u8>>,
     holds: Vec<RenderHold>,
     hold_error: Option<Error>,
     reported: Vec<TerminalEffect>,
+}
+
+impl Effects {
+    fn snapshot(&mut self, terminal: sys::GhosttyTerminal) -> snapshot::Snapshot<'_> {
+        return snapshot::Snapshot::new(
+            terminal,
+            &mut self.render,
+            &mut self.iterators,
+            &mut self.last_snapshot,
+            &mut self.unmarked_rows,
+        );
+    }
+
+    fn note_snapshot(&mut self) {
+        if self.hold_edge == HoldEdge::Stopped {
+            self.hold_edge = HoldEdge::Captured;
+        }
+    }
+}
+
+// How far the frame at a step's hold edge has come; a hold that begins right after a captured
+// edge keeps that frame instead of taking another snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum HoldEdge {
+    #[default]
+    None,
+    Stopped,
+    Captured,
+    Writing,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -165,13 +199,29 @@ impl GhosttyVt {
             return Err(error);
         }
 
-        // Dropping the engine frees both handles from here on.
+        let iterators = match snapshot::RenderIterators::new() {
+            Ok(iterators) => iterators,
+            Err(error) => {
+                unsafe {
+                    sys::ghostty_render_state_free(render);
+
+                    sys::ghostty_terminal_free(terminal);
+                }
+
+                return Err(error);
+            }
+        };
+
+        // Dropping the engine frees every handle from here on.
         let mut engine = Self {
             terminal,
             effects: Box::new(Effects {
                 render,
+                iterators,
                 last_snapshot: None,
                 unmarked_rows: false,
+                held: false,
+                hold_edge: HoldEdge::None,
                 responses: Vec::new(),
                 holds: Vec::new(),
                 hold_error: None,
@@ -222,6 +272,8 @@ impl GhosttyVt {
     ///
     /// Unlike [`Self::write_step`], this does not stop before synchronized-output holds.
     pub fn write(&mut self, mut bytes: &[u8]) {
+        self.effects.hold_edge = HoldEdge::None;
+
         if !bytes.is_empty() {
             self.hold_probe.unknown();
         }
@@ -259,6 +311,17 @@ impl GhosttyVt {
     /// that changes mode 2026, and reports [`OutputStep::hold_edge`] or
     /// [`OutputStep::release_edge`].
     pub fn write_step(&mut self, bytes: &[u8]) -> OutputStep {
+        self.effects.hold_edge = if self.effects.hold_edge == HoldEdge::Captured {
+            HoldEdge::Writing
+        } else {
+            HoldEdge::None
+        };
+        let step = self.write_one_step(bytes);
+        self.effects.hold_edge = if step.hold_edge { HoldEdge::Stopped } else { HoldEdge::None };
+        return step;
+    }
+
+    fn write_one_step(&mut self, bytes: &[u8]) -> OutputStep {
         let mut plain = 0;
         let mut consumed = 0;
         while let Some(rest) = bytes.get(consumed..)
@@ -304,10 +367,7 @@ impl GhosttyVt {
                 }
                 Sequence::Open => {
                     // Only a change of mode 2026 is an edge; Ghostty ignores repeats.
-                    let held = self
-                        .render_holds
-                        .then(|| return self.synchronized_output().ok())
-                        .flatten();
+                    let held = self.render_holds.then_some(self.effects.held);
 
                     let hold_final = held
                         .and_then(|held| return self.hold_probe.hold_final(rest, held))
@@ -399,6 +459,7 @@ impl GhosttyVt {
             )
         })?;
 
+        self.effects.held = self.synchronized_output()?;
         self.render_holds = true;
         return Ok(());
     }
@@ -510,19 +571,34 @@ impl GhosttyVt {
     }
 
     fn vt_write(&mut self, bytes: &[u8]) {
-        self.note_unmarked_rows(bytes);
         unsafe { sys::ghostty_terminal_vt_write(self.terminal, bytes.as_ptr(), bytes.len()) };
+
+        self.note_unmarked_rows(bytes);
     }
 
-    // Ghostty can attach a zero-width codepoint to a cell without marking its row dirty, and
-    // only non-ASCII input can complete such a codepoint.
-    fn note_unmarked_rows(&mut self, bytes: &[u8]) {
-        self.effects.unmarked_rows |= !bytes.is_ascii();
+    // Ghostty can attach a zero-width codepoint to a cell without marking its row dirty.
+    fn note_unmarked_rows(&mut self, written: &[u8]) {
+        if self.effects.unmarked_rows || written.is_ascii() || !zero_width::may_attach(written) {
+            return;
+        }
+
+        // With grapheme clustering (mode 2027) on, Ghostty marks the row it attaches to. Only a
+        // sequence changes the mode, and without an ESC before the last byte the write
+        // completes at most the sequence already open, so the mode now held for all its text.
+        let completes_new_sequence = written
+            .split_last()
+            .is_some_and(|(_, text)| return memchr::memchr(ESC, text).is_some());
+
+        if !completes_new_sequence
+            && snapshot::terminal_mode(self.terminal, 2027, false).unwrap_or(false)
+        {
+            return;
+        }
+
+        self.effects.unmarked_rows = true;
     }
 
     fn write_until(&mut self, bytes: &[u8], boundaries: u32) -> WriteStop {
-        self.note_unmarked_rows(bytes);
-
         let mut stop = sys::GhosttyTerminalWriteStop {
             size: size_of::<sys::GhosttyTerminalWriteStop>(),
             ..sys::GhosttyTerminalWriteStop::default()
@@ -538,18 +614,21 @@ impl GhosttyVt {
         };
 
         // Ghostty rejects only null or malformed arguments, which are never passed here.
-        if result != sys::GhosttyResult_GHOSTTY_SUCCESS {
-            return WriteStop {
+        let stop = if result == sys::GhosttyResult_GHOSTTY_SUCCESS {
+            WriteStop {
+                consumed: stop.consumed,
+                reached: stop.reached,
+                introducer: stop.introducer,
+            }
+        } else {
+            WriteStop {
                 consumed: bytes.len(),
                 reached: 0,
                 introducer: 0,
-            };
-        }
-        return WriteStop {
-            consumed: stop.consumed,
-            reached: stop.reached,
-            introducer: stop.introducer,
+            }
         };
+        self.note_unmarked_rows(bytes.get(..stop.consumed).unwrap_or(bytes));
+        return stop;
     }
 
     /// Encode a typed key using the terminal's current keyboard protocol modes.
@@ -610,6 +689,8 @@ impl GhosttyVt {
     /// Returns an error when the palette length is invalid or libghostty
     /// rejects a color option.
     pub fn apply_terminal_colors(&mut self, colors: &TerminalColors) -> Result<()> {
+        self.effects.hold_edge = HoldEdge::None;
+
         set_color_option(
             self.terminal,
             sys::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
@@ -695,9 +776,20 @@ impl GhosttyVt {
                 result: sys::GhosttyResult_GHOSTTY_INVALID_VALUE,
             });
         }
-        return check("resize terminal", unsafe {
+
+        self.effects.hold_edge = HoldEdge::None;
+        let resized = check("resize terminal", unsafe {
             sys::ghostty_terminal_resize(self.terminal, cols, rows, cell_width_px, cell_height_px)
         });
+
+        // Ghostty reports the hold a resize ends, but a failed resize restores the mode silently.
+        if self.render_holds
+            && let Ok(held) = self.synchronized_output()
+        {
+            self.effects.held = held;
+        }
+
+        return resized;
     }
 
     /// Copy the complete current render state into stable Rust structures.
@@ -706,15 +798,19 @@ impl GhosttyVt {
     ///
     /// Returns an error when any libghostty-vt snapshot query fails.
     pub fn snapshot(&mut self) -> Result<SemanticState> {
-        let effects = &mut *self.effects;
+        let state = self.effects.snapshot(self.terminal).snapshot()?;
+        self.effects.note_snapshot();
 
-        return snapshot::Snapshot::new(
-            self.terminal,
-            &mut effects.render,
-            &mut effects.last_snapshot,
-            &mut effects.unmarked_rows,
-        )
-        .snapshot();
+        return Ok(state);
+    }
+
+    /// Read the terminal modes a snapshot records, without updating the render state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when libghostty-vt cannot report a mode.
+    pub fn mode_state(&self) -> Result<ModeState> {
+        return snapshot::mode_state(self.terminal);
     }
 
     /// Whether synchronized output (DEC private mode 2026) is enabled, without a snapshot.
@@ -735,15 +831,10 @@ impl GhosttyVt {
     ///
     /// Returns an error when any libghostty-vt snapshot query fails.
     pub fn snapshot_if_changed(&mut self) -> Result<Option<SemanticState>> {
-        let effects = &mut *self.effects;
+        let state = self.effects.snapshot(self.terminal).snapshot_if_changed()?;
+        self.effects.note_snapshot();
 
-        return snapshot::Snapshot::new(
-            self.terminal,
-            &mut effects.render,
-            &mut effects.last_snapshot,
-            &mut effects.unmarked_rows,
-        )
-        .snapshot_if_changed();
+        return Ok(state);
     }
 
     /// Format the active screen using Ghostty's own formatter.
@@ -861,6 +952,7 @@ unsafe extern "C" fn render_hold_callback(
     }
 
     let effects = unsafe { &mut *userdata.cast::<Effects>() };
+    effects.held = held;
 
     if !held {
         effects.holds.push(RenderHold::Ended);
@@ -868,14 +960,25 @@ unsafe extern "C" fn render_hold_callback(
         return;
     }
 
-    match snapshot::Snapshot::new(
-        terminal,
-        &mut effects.render,
-        &mut effects.last_snapshot,
-        &mut effects.unmarked_rows,
-    )
-    .snapshot()
+    // A step stopped before this byte and the caller captured that frame, which is the one the
+    // hold keeps.
+    let frame = if effects.hold_edge == HoldEdge::Writing
+        && let Some(edge) = effects.last_snapshot.as_ref()
     {
+        effects.hold_edge = HoldEdge::None;
+        let mut frame = edge.clone();
+        frame.dirty = DirtyState::Clean;
+        frame.dirty_rows.clear();
+
+        for row in &mut frame.grid {
+            row.dirty = false;
+        }
+
+        Ok(frame)
+    } else {
+        effects.snapshot(terminal).snapshot()
+    };
+    match frame {
         Ok(mut frame) => {
             // Ghostty sets mode 2026 before reporting the hold; the kept frame predates it.
             frame.modes.synchronized_output = false;
@@ -1273,7 +1376,15 @@ mod tests {
         let last = terminal.write_step(b"hc");
         assert_eq!((last.consumed, last.hold_edge), (1, false));
         assert!(terminal.synchronized_output().expect("mode"));
-        assert_eq!(terminal.take_render_holds().expect("hold").len(), 1);
+
+        let holds = terminal.take_render_holds().expect("hold");
+        let [RenderHold::Began(kept)] = holds.as_slice() else {
+            panic!("expected one hold start, got {holds:?}");
+        };
+
+        // The hold keeps the edge frame, not the alternate screen its final byte switched to.
+        assert_eq!(kept.modes, edge.modes);
+        assert_eq!(kept.grid[0].cells, edge.grid[0].cells);
     }
 
     #[test]

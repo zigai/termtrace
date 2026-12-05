@@ -28,6 +28,7 @@ use termtrace_model::{
 use uuid::Uuid;
 
 const MAX_EVENT_COUNT: u64 = 1_000_000;
+const CURSOR_READ_BYTES: usize = 64 * 1024;
 const MAX_EVENT_LOG_ENCODED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EVENT_LOG_DECODED_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -187,9 +188,97 @@ struct LogValidation {
     seen_operations: IdentifierSet,
     pending_operations: HashMap<Uuid, PendingOperation>,
     validate_operations: bool,
+    hash_scratch: Vec<u8>,
 }
 
 impl LogValidation {
+    fn new(previous_hash: Hash) -> Self {
+        return Self {
+            previous_hash,
+            previous_time: 0,
+            expected_seq: 0,
+            seen_operations: IdentifierSet::default(),
+            pending_operations: HashMap::new(),
+            validate_operations: true,
+            hash_scratch: Vec::new(),
+        };
+    }
+
+    // An output line that is byte-for-byte its canonical encoding is hashed in place. The
+    // prefix is rebuilt from the parsed numbers, and standard padded Base64 without escapes
+    // has exactly one spelling for the decoded bytes, so the hashed bytes are the canonical body.
+    fn canonical_output_hash(&mut self, bytes: &[u8], record: &EventRecord) -> Option<Hash> {
+        if !matches!(record.event, Event::Output { .. }) {
+            return None;
+        }
+
+        self.hash_scratch.clear();
+        self.hash_scratch.extend_from_slice(b"{\"seq\":");
+        self.hash_scratch
+            .extend_from_slice(itoa::Buffer::new().format(record.seq).as_bytes());
+        self.hash_scratch.extend_from_slice(b",\"monotonic_ns\":");
+        self.hash_scratch
+            .extend_from_slice(itoa::Buffer::new().format(record.monotonic_ns).as_bytes());
+
+        if let Some(observed) = record.observed_monotonic_ns {
+            self.hash_scratch
+                .extend_from_slice(b",\"observed_monotonic_ns\":");
+            self.hash_scratch
+                .extend_from_slice(itoa::Buffer::new().format(observed).as_bytes());
+        }
+
+        let rest = bytes
+            .strip_prefix(self.hash_scratch.as_slice())?
+            .strip_prefix(b",\"prev_hash\":\"")?;
+        let (previous_hex, rest) = rest.split_at_checked(64)?;
+        let (hash_hex, event) = rest.strip_prefix(b"\",\"hash\":\"")?.split_at_checked(64)?;
+        let event = event.strip_prefix(b"\",\"event\":")?;
+        let data = event
+            .strip_prefix(b"{\"type\":\"output\",\"data\":\"")?
+            .strip_suffix(b"\"}}")?;
+
+        if previous_hex != record.prev_hash.as_bytes()
+            || hash_hex != record.hash.as_bytes()
+            || data.iter().any(|byte| return matches!(byte, b'"' | b'\\'))
+        {
+            return None;
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.previous_hash.as_bytes());
+        hasher.update(&self.hash_scratch);
+        hasher.update(b",\"event\":");
+        hasher.update(event);
+        return Some(hasher.finalize());
+    }
+
+    fn record_hash(&mut self, path: &Path, bytes: &[u8], record: &EventRecord) -> Result<Hash> {
+        if let Some(hash) = self.canonical_output_hash(bytes, record) {
+            return Ok(hash);
+        }
+
+        let body = EventBody {
+            seq: record.seq,
+            monotonic_ns: record.monotonic_ns,
+            observed_monotonic_ns: record.observed_monotonic_ns,
+            event: &record.event,
+        };
+
+        self.hash_scratch.clear();
+        serde_json::to_writer(&mut self.hash_scratch, &body).map_err(|source| {
+            return Error::InvalidJson {
+                path: path.to_path_buf(),
+                json_path: "$".to_owned(),
+                source,
+            };
+        })?;
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.previous_hash.as_bytes());
+        hasher.update(&self.hash_scratch);
+        return Ok(hasher.finalize());
+    }
+
     fn validate_record(&mut self, path: &Path, line: u64, bytes: &[u8]) -> Result<EventRecord> {
         let record: EventRecord = parse_json_line(path, line, bytes)?;
         if record
@@ -224,23 +313,7 @@ impl LogValidation {
             return Err(invalid_log(path, line, "previous hash does not match"));
         }
 
-        let body = EventBody {
-            seq: record.seq,
-            monotonic_ns: record.monotonic_ns,
-            observed_monotonic_ns: record.observed_monotonic_ns,
-            event: &record.event,
-        };
-
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(self.previous_hash.as_bytes());
-        serde_json::to_writer(&mut hasher, &body).map_err(|source| {
-            return Error::InvalidJson {
-                path: path.to_path_buf(),
-                json_path: "$".to_owned(),
-                source,
-            };
-        })?;
-        let expected_hash = hasher.finalize();
+        let expected_hash = self.record_hash(path, bytes, &record)?;
 
         if record.hash != expected_hash.to_hex().as_str() {
             return Err(invalid_log(path, line, "event hash does not match"));
@@ -332,14 +405,7 @@ impl EventLogCursor {
             file,
             opened_metadata,
             opened_fingerprint,
-            validation: LogValidation {
-                previous_hash: header_hash,
-                previous_time: 0,
-                expected_seq: 0,
-                seen_operations: IdentifierSet::default(),
-                pending_operations: HashMap::new(),
-                validate_operations: true,
-            },
+            validation: LogValidation::new(header_hash),
             line_number: 2,
             encoded_bytes,
             decoded_payload_bytes: 0,
@@ -563,12 +629,20 @@ impl EventLogCursor {
     ///
     /// Returns an error when the next record violates resource, format, or hash-chain limits.
     pub fn next_record(&mut self) -> Result<Option<EventRecord>> {
+        // Bytes after `buffer_start` already searched for a newline during this call.
+        let mut searched = 0_usize;
         loop {
             let buffered = self.buffer.get(self.buffer_start..).ok_or_else(|| {
                 return invalid_log(&self.path, self.line_number, "invalid cursor");
             })?;
 
-            if let Some(relative_end) = buffered.iter().position(|byte| return *byte == b'\n') {
+            let unsearched = buffered.get(searched..).unwrap_or_default();
+
+            if let Some(relative_end) = unsearched
+                .iter()
+                .position(|byte| return *byte == b'\n')
+                .map(|position| return position.saturating_add(searched))
+            {
                 let line_end = self.buffer_start.saturating_add(relative_end);
 
                 if u64::try_from(relative_end).unwrap_or(u64::MAX) > MAX_LINE_BYTES {
@@ -619,6 +693,8 @@ impl EventLogCursor {
                 return Ok(Some(record));
             }
 
+            searched = buffered.len();
+
             if u64::try_from(buffered.len()).unwrap_or(u64::MAX) > MAX_LINE_BYTES {
                 return Err(invalid_log(
                     &self.path,
@@ -632,30 +708,32 @@ impl EventLogCursor {
                 self.buffer_start = 0;
             }
 
-            let mut chunk = [0_u8; 8192];
-            let capacity = self.snapshot_end.map_or(chunk.len(), |end| {
+            let capacity = self.snapshot_end.map_or(CURSOR_READ_BYTES, |end| {
                 return usize::try_from(end.saturating_sub(self.encoded_bytes))
                     .unwrap_or(usize::MAX)
-                    .min(chunk.len());
+                    .min(CURSOR_READ_BYTES);
             });
-            let target = chunk.get_mut(..capacity).ok_or_else(|| {
-                return invalid_log(
-                    &self.path,
-                    self.line_number,
-                    "invalid snapshot read capacity",
-                );
-            })?;
-            let count = match self.file.read(target) {
+
+            let filled = self.buffer.len();
+            self.buffer.resize(filled.saturating_add(capacity), 0);
+            let target = self.buffer.get_mut(filled..).unwrap_or_default();
+            let read = self.file.read(target);
+            let count = match read {
                 Ok(count) => count,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    self.buffer.truncate(filled);
+                    continue;
+                }
                 Err(source) => {
+                    self.buffer.truncate(filled);
+
                     return Err(Error::Filesystem {
                         path: self.path.clone(),
                         source,
                     });
                 }
             };
-
+            self.buffer.truncate(filled.saturating_add(count));
             if count == 0 {
                 return Ok(None);
             }
@@ -663,11 +741,6 @@ impl EventLogCursor {
             self.encoded_bytes = self
                 .encoded_bytes
                 .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-
-            self.buffer
-                .extend_from_slice(chunk.get(..count).ok_or_else(|| {
-                    return invalid_log(&self.path, self.line_number, "invalid read length");
-                })?);
         }
     }
 
@@ -791,7 +864,21 @@ impl EventLogSummary {
         path: impl AsRef<Path>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
-        return Self::read_cursor(EventLogCursor::open(path)?, &mut check, false);
+        return Self::read_cursor(EventLogCursor::open(path)?, &mut check, |_| {}, false);
+    }
+
+    // Lets a caller derive its own index from the same validated pass; `observe` sees each
+    // record after it is validated.
+    pub(crate) fn read_observing(
+        path: impl AsRef<Path>,
+        observe: impl FnMut(&EventRecord),
+    ) -> Result<Self> {
+        return Self::read_cursor(
+            EventLogCursor::open(path)?,
+            || return Ok(()),
+            observe,
+            false,
+        );
     }
 
     /// Validate a finite prefix of an appendable log without retaining its history.
@@ -802,12 +889,18 @@ impl EventLogSummary {
     /// # Errors
     /// Rejects invalid complete records and replacement or truncation of the source.
     pub fn snapshot(path: impl AsRef<Path>) -> Result<Self> {
-        return Self::read_cursor(EventLogCursor::open_snapshot(path)?, || return Ok(()), true);
+        return Self::read_cursor(
+            EventLogCursor::open_snapshot(path)?,
+            || return Ok(()),
+            |_| {},
+            true,
+        );
     }
 
     fn read_cursor(
         mut cursor: EventLogCursor,
         mut check: impl FnMut() -> Result<()>,
+        mut observe: impl FnMut(&EventRecord),
         snapshot: bool,
     ) -> Result<Self> {
         let mut summary = Self {
@@ -824,7 +917,7 @@ impl EventLogSummary {
             let Some(record) = cursor.next_record()? else {
                 break;
             };
-
+            observe(&record);
             summary.event_count += 1;
 
             match &record.event {
@@ -899,15 +992,7 @@ pub(super) fn parse_event_log_with_limits(
     let header: EventLogHeader = parse_json_line(path, 1, &header_bytes)?;
     validate_header(path, &header)?;
 
-    let mut validation = LogValidation {
-        previous_hash: blake3::hash(&header_bytes),
-        previous_time: 0,
-        expected_seq: 0,
-        seen_operations: IdentifierSet::default(),
-        pending_operations: HashMap::new(),
-        validate_operations: true,
-    };
-
+    let mut validation = LogValidation::new(blake3::hash(&header_bytes));
     let mut events: Vec<EventRecord> = Vec::new();
     let mut decoded_payload_bytes = 0_u64;
     let mut line_number = 2_u64;
@@ -1026,14 +1111,7 @@ fn recover_stream(source: &Path, recovered: &Path) -> Result<Option<RecoveryIssu
     let header: EventLogHeader = parse_json_line(source, 1, &header_bytes)?;
     validate_header(source, &header)?;
 
-    let mut validation = LogValidation {
-        previous_hash: blake3::hash(&header_bytes),
-        previous_time: 0,
-        expected_seq: 0,
-        seen_operations: IdentifierSet::default(),
-        pending_operations: HashMap::new(),
-        validate_operations: true,
-    };
+    let mut validation = LogValidation::new(blake3::hash(&header_bytes));
 
     let output = OpenOptions::new()
         .write(true)

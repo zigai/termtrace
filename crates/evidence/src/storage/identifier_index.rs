@@ -2,7 +2,11 @@
 
 use super::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension as _};
-use std::{collections::HashSet, io, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+};
 use uuid::Uuid;
 
 pub(crate) fn index_error(source: rusqlite::Error) -> Error {
@@ -64,11 +68,16 @@ impl IdentifierSet {
     }
 }
 
-#[derive(Debug)]
+// The canonical journal is authoritative, so the index is never reopened and needs no
+// durability of its own.
+#[derive(Debug, Default)]
 pub(crate) struct RequestIndex {
-    connection: Connection,
+    operations: HashSet<Uuid>,
+    requests: HashMap<Uuid, RequestPosition>,
+    disk: Option<Connection>,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct RequestPosition {
     pub(crate) offset: u64,
     pub(crate) length: u64,
@@ -78,18 +87,60 @@ pub(crate) struct RequestPosition {
 }
 
 impl RequestIndex {
-    pub(crate) fn create(path: &Path) -> Result<Self> {
-        super::artifact::secure_file(path)?;
-        let connection = Connection::open(path).map_err(index_error)?;
-        connection.execute_batch("PRAGMA cache_size=-1024; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-            CREATE TABLE operations (id BLOB PRIMARY KEY) WITHOUT ROWID;
-            CREATE TABLE requests (id BLOB PRIMARY KEY, offset INTEGER NOT NULL, length INTEGER NOT NULL, sequence INTEGER NOT NULL, previous_hash TEXT NOT NULL, hash TEXT NOT NULL) WITHOUT ROWID;").map_err(index_error)?;
+    fn spill(&mut self) -> Result<&mut Connection> {
+        if self.disk.is_none() {
+            // SQLite's empty filename creates a private temporary on-disk database,
+            // removed when this connection closes.
+            let mut disk = Connection::open("").map_err(index_error)?;
+            disk.execute_batch("PRAGMA cache_size=-1024; PRAGMA temp_store=FILE; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+                CREATE TABLE operations (id BLOB PRIMARY KEY) WITHOUT ROWID;
+                CREATE TABLE requests (id BLOB PRIMARY KEY, offset INTEGER NOT NULL, length INTEGER NOT NULL, sequence INTEGER NOT NULL, previous_hash TEXT NOT NULL, hash TEXT NOT NULL) WITHOUT ROWID;").map_err(index_error)?;
 
-        return Ok(Self { connection });
+            {
+                let transaction = disk.transaction().map_err(index_error)?;
+                for id in &self.operations {
+                    transaction
+                        .execute(
+                            "INSERT INTO operations VALUES (?1)",
+                            [id.as_bytes().as_slice()],
+                        )
+                        .map_err(index_error)?;
+                }
+
+                for (id, position) in &self.requests {
+                    insert_request(&transaction, *id, position)?;
+                }
+
+                transaction.commit().map_err(index_error)?;
+            }
+
+            self.operations = HashSet::new();
+            self.requests = HashMap::new();
+            self.disk = Some(disk);
+        }
+
+        return self
+            .disk
+            .as_mut()
+            .ok_or_else(|| return Error::invalid("request index spill did not create its index"));
     }
 
     pub(crate) fn reserve(&mut self, ids: &[Uuid]) -> Result<bool> {
-        let transaction = self.connection.transaction().map_err(index_error)?;
+        if self.disk.is_none() && self.operations.len().saturating_add(ids.len()) <= MEMORY_LIMIT {
+            for (reserved, id) in ids.iter().enumerate() {
+                if !self.operations.insert(*id) {
+                    for earlier in ids.iter().take(reserved) {
+                        self.operations.remove(earlier);
+                    }
+
+                    return Ok(false);
+                }
+            }
+
+            return Ok(true);
+        }
+
+        let transaction = self.spill()?.transaction().map_err(index_error)?;
 
         for id in ids {
             let count = transaction
@@ -110,27 +161,27 @@ impl RequestIndex {
         return Ok(true);
     }
 
-    pub(crate) fn insert(&self, id: Uuid, position: &RequestPosition) -> Result<()> {
-        self.connection
-            .execute(
-                "INSERT INTO requests VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    id.as_bytes().as_slice(),
-                    position.offset,
-                    position.length,
-                    position.sequence,
-                    position.previous_hash,
-                    position.hash
-                ],
-            )
-            .map_err(index_error)?;
+    pub(crate) fn insert(&mut self, id: Uuid, position: &RequestPosition) -> Result<()> {
+        if self.disk.is_none() && self.requests.len() < MEMORY_LIMIT {
+            if self.requests.contains_key(&id) {
+                return Err(Error::invalid(
+                    "mutation index already contains the request",
+                ));
+            }
 
-        return Ok(());
+            self.requests.insert(id, position.clone());
+            return Ok(());
+        }
+
+        return insert_request(self.spill()?, id, position);
     }
 
     pub(crate) fn lookup(&self, id: Uuid) -> Result<Option<RequestPosition>> {
-        return self
-            .connection
+        let Some(disk) = self.disk.as_ref() else {
+            return Ok(self.requests.get(&id).cloned());
+        };
+
+        return disk
             .query_row(
                 "SELECT offset, length, sequence, previous_hash, hash FROM requests WHERE id=?1",
                 [id.as_bytes().as_slice()],
@@ -147,6 +198,24 @@ impl RequestIndex {
             .optional()
             .map_err(index_error);
     }
+}
+
+fn insert_request(connection: &Connection, id: Uuid, position: &RequestPosition) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO requests VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id.as_bytes().as_slice(),
+                position.offset,
+                position.length,
+                position.sequence,
+                position.previous_hash,
+                position.hash
+            ],
+        )
+        .map_err(index_error)?;
+
+    return Ok(());
 }
 
 #[cfg(test)]

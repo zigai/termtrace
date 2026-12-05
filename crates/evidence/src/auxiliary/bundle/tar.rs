@@ -19,7 +19,7 @@ use std::{
     cell::RefCell,
     collections::BTreeSet,
     fs::File,
-    io::{self, Read as _},
+    io::{self, BufWriter, Read as _},
     ops::Range,
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -384,7 +384,8 @@ pub(super) fn extract_archive(archive: &Path, destination: &Path) -> Result<()> 
             }
 
             let target = destination.join(&path);
-            let mut writer = secure_file(&target)?;
+            // Extraction feeds only verification of a temporary copy, so members are not synced.
+            let mut writer = BufWriter::new(secure_file(&target)?);
             let copied = io::copy(&mut entry, &mut writer)
                 .map_err(|source| return Error::filesystem(&target, source))?;
 
@@ -392,8 +393,7 @@ pub(super) fn extract_archive(archive: &Path, destination: &Path) -> Result<()> 
                 return Err(Error::invalid("bundle archive member is truncated"));
             }
 
-            writer
-                .sync_all()
+            io::Write::flush(&mut writer)
                 .map_err(|source| return Error::filesystem(&target, source))?;
         }
     }

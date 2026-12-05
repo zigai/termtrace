@@ -12,10 +12,13 @@ use std::{
     collections::VecDeque,
     fs::OpenOptions,
     io::{self, Write},
-    mem::take,
+    mem::replace,
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -29,6 +32,7 @@ const RECENT_CURSOR_LIMIT: usize = 4096;
 const EVENT_LOG_BUFFER_BYTES: usize = 128 * 1024;
 // Bounds encoded events queued for storage to about 4 MiB before appends wait for it.
 const STORAGE_QUEUE_LIMIT: usize = 32;
+const RECYCLED_BUFFER_LIMIT: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 struct WriterCursor {
@@ -84,15 +88,60 @@ struct SyncState {
     failure: Option<io::Error>,
 }
 
+// The atomics mirror fields of `state` and change only while it is locked, so the owner
+// can read them on every append without contending with the storage thread.
 #[derive(Debug)]
 struct SyncShared {
     state: Mutex<SyncState>,
     completed: Condvar,
+    failed: AtomicBool,
+    durable_seq: AtomicU64,
+    durable_output_bytes: AtomicU64,
+    buffers: Mutex<Vec<Vec<u8>>>,
 }
 
 impl SyncShared {
+    fn new(durable: WriterCursor) -> Self {
+        return Self {
+            state: Mutex::new(SyncState {
+                durable,
+                sync_count: 0,
+                maximum_observed_uncommitted_ns: 0,
+                failed: false,
+                failure: None,
+            }),
+            completed: Condvar::new(),
+            failed: AtomicBool::new(false),
+            durable_seq: AtomicU64::new(durable.next_event_seq),
+            durable_output_bytes: AtomicU64::new(durable.output_bytes),
+            buffers: Mutex::new(Vec::new()),
+        };
+    }
+
     fn lock(&self) -> MutexGuard<'_, SyncState> {
         return self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+
+    fn take_buffer(&self) -> Vec<u8> {
+        return self
+            .buffers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| return Vec::with_capacity(EVENT_LOG_BUFFER_BYTES));
+    }
+
+    // A buffer that grew for one oversized event is released rather than kept.
+    fn recycle_buffer(&self, mut buffer: Vec<u8>) {
+        if buffer.capacity() > 2 * EVENT_LOG_BUFFER_BYTES {
+            return;
+        }
+
+        let mut buffers = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if buffers.len() < RECYCLED_BUFFER_LIMIT {
+            buffer.clear();
+            buffers.push(buffer);
+        }
     }
 
     fn complete(&self, target: WriterCursor, pending_since: Option<Instant>) {
@@ -100,6 +149,11 @@ impl SyncShared {
 
         if target.next_event_seq >= state.durable.next_event_seq {
             state.durable = target;
+            self.durable_output_bytes
+                .store(target.output_bytes, Ordering::Release);
+
+            self.durable_seq
+                .store(target.next_event_seq, Ordering::Release);
         }
 
         if let Some(started) = pending_since {
@@ -118,6 +172,9 @@ impl SyncShared {
         let mut state = self.lock();
         state.failed = true;
         state.failure = Some(source);
+
+        self.failed.store(true, Ordering::Release);
+
         drop(state);
 
         self.completed.notify_all();
@@ -138,6 +195,7 @@ fn run_storage(
                     return shared.fail(source);
                 }
 
+                shared.recycle_buffer(bytes);
                 continue;
             }
             StorageWork::Sync {
@@ -157,6 +215,8 @@ fn run_storage(
                     if let Err(source) = storage.write_all(&bytes) {
                         return shared.fail(source);
                     }
+
+                    shared.recycle_buffer(bytes);
                 }
                 StorageWork::Sync {
                     target: newer,
@@ -398,17 +458,7 @@ impl EventLogWriter {
         let mut recent_cursors = VecDeque::with_capacity(RECENT_CURSOR_LIMIT);
         recent_cursors.push_back(initial_cursor);
 
-        let sync = Arc::new(SyncShared {
-            state: Mutex::new(SyncState {
-                durable: initial_cursor,
-                sync_count: 0,
-                maximum_observed_uncommitted_ns: 0,
-                failed: false,
-                failure: None,
-            }),
-            completed: Condvar::new(),
-        });
-
+        let sync = Arc::new(SyncShared::new(initial_cursor));
         let (storage_work, work) = mpsc::sync_channel(STORAGE_QUEUE_LIMIT);
         let shared = Arc::clone(&sync);
 
@@ -549,7 +599,9 @@ impl EventLogWriter {
     /// The durable boundary, follow cursors, and durability record change only here and when
     /// an append waits for durability, so values read between calls are mutually consistent.
     pub fn observe_durable(&mut self) {
-        self.durable_cursor = self.sync.lock().durable;
+        if self.sync.durable_seq.load(Ordering::Acquire) > self.durable_cursor.next_event_seq {
+            self.durable_cursor = self.sync.lock().durable;
+        }
 
         if self.sync_in_flight.is_some_and(|(_, target)| {
             return self.durable_cursor.next_event_seq >= target;
@@ -633,7 +685,7 @@ impl EventLogWriter {
     fn uncommitted_output_bytes(&self) -> u64 {
         return self
             .observed_output_bytes
-            .saturating_sub(self.sync.lock().durable.output_bytes);
+            .saturating_sub(self.sync.durable_output_bytes.load(Ordering::Acquire));
     }
 
     fn ensure_writable(&mut self) -> Result<()> {
@@ -641,6 +693,10 @@ impl EventLogWriter {
             return Err(Error::EventLogPoisoned {
                 path: self.path.clone(),
             });
+        }
+
+        if !self.sync.failed.load(Ordering::Acquire) {
+            return Ok(());
         }
 
         let mut state = self.sync.lock();
@@ -691,9 +747,7 @@ impl EventLogWriter {
             return Ok(());
         }
 
-        let bytes = take(&mut self.pending);
-        self.pending.reserve(EVENT_LOG_BUFFER_BYTES);
-
+        let bytes = replace(&mut self.pending, self.sync.take_buffer());
         return self.send(StorageWork::Write(bytes));
     }
 
@@ -850,8 +904,8 @@ impl EventLogWriter {
         };
 
         if output_bytes > 0 {
-            let uncommitted =
-                next_output_bytes.saturating_sub(self.sync.lock().durable.output_bytes);
+            let uncommitted = next_output_bytes
+                .saturating_sub(self.sync.durable_output_bytes.load(Ordering::Acquire));
             self.maximum_observed_uncommitted_bytes =
                 self.maximum_observed_uncommitted_bytes.max(uncommitted);
         }

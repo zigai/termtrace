@@ -274,9 +274,37 @@ pub struct CanonicalLogFile {
     path: PathBuf,
     root: File,
     active: File,
+    // The active chunk was opened from its verified seal, so crossing into its successor
+    // needs no second verification.
+    active_sealed: bool,
     layout: Option<Layout>,
     index: u64,
     position: u64,
+}
+
+struct Chunk {
+    file: File,
+    sealed: bool,
+}
+
+struct TeeHash<W> {
+    inner: W,
+    hasher: Hasher,
+}
+
+impl<W: Write> Write for TeeHash<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(
+            buf.get(..written)
+                .ok_or_else(|| return invalid("invalid inflated write count"))?,
+        );
+        return Ok(written);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        return self.inner.flush();
+    }
 }
 
 impl CanonicalLogFile {
@@ -296,13 +324,14 @@ impl CanonicalLogFile {
             path,
             root,
             active,
+            active_sealed: false,
             layout,
             index: 0,
             position: 0,
         };
 
         if result.layout.is_some() {
-            result.active = result.open_chunk(0)?;
+            result.adopt(result.open_chunk(0)?);
         }
 
         return Ok(result);
@@ -357,11 +386,21 @@ impl CanonicalLogFile {
         return Ok(self.len()? == 0);
     }
 
-    fn open_chunk(&self, index: u64) -> io::Result<File> {
+    fn adopt(&mut self, chunk: Chunk) {
+        self.active = chunk.file;
+        self.active_sealed = chunk.sealed;
+    }
+
+    fn open_chunk(&self, index: u64) -> io::Result<Chunk> {
         let raw = chunk_path(&self.path, index, "jsonl");
         let seal: Seal = match read_json(&chunk_path(&self.path, index, "seal")) {
             Ok(seal) => seal,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return open_regular(&raw),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Chunk {
+                    file: open_regular(&raw)?,
+                    sealed: false,
+                });
+            }
             Err(error) => return Err(error),
         };
 
@@ -375,32 +414,34 @@ impl CanonicalLogFile {
             ));
         }
 
-        let mut file = if index == 0 {
-            open_regular(&raw)?
+        let (mut file, count, digest) = if index == 0 {
+            let mut file = open_regular(&raw)?;
+            let mut digest = Hasher::new();
+            let count = io::copy(&mut file, &mut digest)?;
+
+            (file, count, digest)
         } else {
             let compressed = open_regular(&chunk_path(&self.path, index, "zst"))?;
             let mut decoder = Decoder::new(compressed)?.take(seal.bytes + 1);
-            let mut inflated = tempfile::tempfile()?;
+            let mut inflated = TeeHash {
+                inner: tempfile::tempfile()?,
+                hasher: Hasher::new(),
+            };
             let count = io::copy(&mut decoder, &mut inflated)?;
 
             if count != seal.bytes {
                 return Err(invalid("inflated canonical chunk length differs from seal"));
             }
 
-            inflated.seek(SeekFrom::Start(0))?;
-
-            inflated
+            (inflated.inner, count, inflated.hasher)
         };
-
-        let mut digest = Hasher::new();
-        let count = io::copy(&mut file, &mut digest)?;
 
         if count != seal.bytes || digest.finalize().to_hex().as_str() != seal.blake3 {
             return Err(invalid("canonical chunk digest differs from seal"));
         }
 
         file.seek(SeekFrom::Start(0))?;
-        return Ok(file);
+        return Ok(Chunk { file, sealed: true });
     }
 }
 
@@ -440,9 +481,12 @@ impl Read for CanonicalLogFile {
 
             // A previously active file may have been sealed since it was opened.
             // Verify that publication before crossing into its successor.
-            drop(self.open_chunk(self.index)?);
+            if !self.active_sealed {
+                drop(self.open_chunk(self.index)?);
+            }
+
             let active = match self.open_chunk(next) {
-                Ok(file) => file,
+                Ok(chunk) => chunk,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     if last_index(&self.path)? >= next {
                         return Err(invalid(
@@ -453,7 +497,7 @@ impl Read for CanonicalLogFile {
                 }
                 Err(error) => return Err(error),
             };
-            self.active = active;
+            self.adopt(active);
             self.index = next;
         }
     }
@@ -480,7 +524,7 @@ impl Seek for CanonicalLogFile {
 
         if index != self.index {
             match self.open_chunk(index) {
-                Ok(file) => self.active = file,
+                Ok(chunk) => self.adopt(chunk),
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && offset == 0 && index > 0 =>
                 {
@@ -491,7 +535,8 @@ impl Seek for CanonicalLogFile {
                         .ok_or_else(|| return invalid("missing segment layout"))?
                         .segment_bytes;
 
-                    self.active = self.open_chunk(index)?;
+                    let chunk = self.open_chunk(index)?;
+                    self.adopt(chunk);
                 }
                 Err(error) => return Err(error),
             }
@@ -568,7 +613,11 @@ pub fn canonical_source_fingerprint(path: impl AsRef<Path>) -> io::Result<String
 }
 
 fn fingerprint_file(digest: &mut Hasher, path: &Path) -> io::Result<()> {
-    let metadata = open_regular(path)?.metadata()?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(invalid("canonical segment must be a regular file"));
+    }
+
     for value in [metadata.dev(), metadata.ino(), metadata.len()] {
         digest.update(&value.to_le_bytes());
     }

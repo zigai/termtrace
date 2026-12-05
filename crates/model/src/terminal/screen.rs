@@ -57,16 +57,23 @@ pub fn row_text(cells: &[CellState]) -> String {
 /// Project viewport rows as text, replacing empty cells with spaces and
 /// trimming only trailing ASCII spaces from each newline-separated row.
 pub fn viewport_text(state: &SemanticState) -> String {
-    let mut output = String::new();
+    let cells = state
+        .grid
+        .iter()
+        .map(|row| return row.cells.len())
+        .fold(0_usize, usize::saturating_add);
+    let mut output = String::with_capacity(cells.saturating_add(state.grid.len()));
     for (index, row) in state.grid.iter().enumerate() {
-        output.push_str(&row_text(&row.cells));
+        if index > 0 {
+            output.push('\n');
+        }
+
+        for grapheme in row_graphemes(&row.cells) {
+            output.push_str(grapheme.text);
+        }
 
         while output.ends_with(' ') {
             output.pop();
-        }
-
-        if index + 1 < state.grid.len() {
-            output.push('\n');
         }
     }
 
