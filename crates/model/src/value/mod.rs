@@ -7,7 +7,7 @@ pub mod json;
 pub mod pagination;
 pub mod path_bytes;
 
-pub use byte_string::ByteString;
+pub use byte_string::{BorrowedByteString, ByteString};
 pub use exact_path::ExactPath;
 
 /// Serde newtype name native host converters read as raw bytes carried in Base64 text.

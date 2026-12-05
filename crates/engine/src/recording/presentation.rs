@@ -1,6 +1,9 @@
 //! Terminal presentation parsing and semantic-state tracking.
 
-use super::{input::apply_query_response, model::TerminalGeometry};
+use super::{
+    input::{apply_query_response, mode_hash},
+    model::TerminalGeometry,
+};
 use crate::{Error, Result};
 use std::{cell::RefCell, io::Write, mem::take, sync::Arc};
 use termtrace_evidence::event_log::EventLogWriter;
@@ -8,7 +11,7 @@ use termtrace_model::{
     execution::event::Event,
     terminal::{
         screen::row_graphemes,
-        state::{RowState, SemanticState},
+        state::{ModeState, RowState, SemanticState},
     },
     value::ByteString,
 };
@@ -38,6 +41,7 @@ pub(super) struct LiveTerminal {
     pub(super) pending_query_responses: Vec<Vec<u8>>,
     pub(super) row_hashes: RefCell<Vec<Option<blake3::Hash>>>,
     pub(super) cached_state_hash: RefCell<Option<String>>,
+    pub(super) cached_modes: Option<(ModeState, String)>,
 }
 
 impl LiveTerminal {
@@ -47,6 +51,8 @@ impl LiveTerminal {
         }
 
         let mut row_hashes = self.row_hashes.borrow_mut();
+        let mut scratch = Vec::new();
+
         row_hashes.resize(self.presented.grid.len(), None);
         let hashes = self
             .presented
@@ -56,7 +62,7 @@ impl LiveTerminal {
             .map(|(row, cached)| {
                 let hash = match *cached {
                     Some(hash) => hash,
-                    None => termtrace_terminal::hash_semantic_row(row)
+                    None => termtrace_terminal::hash_semantic_row_into(row, &mut scratch)
                         .map_err(crate::Error::ScreenFrame)?,
                 };
                 *cached = Some(hash);
@@ -69,6 +75,23 @@ impl LiveTerminal {
                 .map_err(crate::Error::ScreenFrame)?;
         *self.cached_state_hash.borrow_mut() = Some(hash.clone());
         return Ok(hash);
+    }
+
+    pub(super) fn terminal_modes(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<(ModeState, String)> {
+        let modes = self.semantic.mode_state()?;
+
+        if let Some((cached, hash)) = &self.cached_modes
+            && *cached == modes
+        {
+            return Ok((modes, hash.clone()));
+        }
+
+        let hash = mode_hash(&modes, operation)?;
+        self.cached_modes = Some((modes.clone(), hash.clone()));
+        return Ok((modes, hash));
     }
 
     /// Refresh `presented` from the VT unless a synchronized update is still in progress.
@@ -366,6 +389,7 @@ mod tests {
                 open_sequence_mirrored: false,
                 row_hashes: RefCell::new(Vec::new()),
                 cached_state_hash: RefCell::new(None),
+                cached_modes: None,
                 geometry: TerminalGeometry {
                     cols,
                     rows,
@@ -664,6 +688,7 @@ mod tests {
             open_sequence_mirrored: false,
             row_hashes: RefCell::new(Vec::new()),
             cached_state_hash: RefCell::new(None),
+            cached_modes: None,
             geometry: TerminalGeometry {
                 cols: 80,
                 rows: 24,

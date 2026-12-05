@@ -13,7 +13,7 @@ use std::{
     sync::{
         atomic::AtomicBool,
         mpsc::{self, Receiver, Sender},
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
     },
     thread,
 };
@@ -38,8 +38,8 @@ use termtrace_model::{
     terminal::state::SemanticState,
 };
 use termtrace_render::{
-    render_video_rgba, semantic_font_set, Error as RenderError, SEMANTIC_CELL_HEIGHT,
-    SEMANTIC_CELL_WIDTH, SEMANTIC_PNG_RENDERER,
+    render_video_rgba, semantic_font_set, DirectRasterSurface, Error as RenderError,
+    SEMANTIC_CELL_HEIGHT, SEMANTIC_CELL_WIDTH, SEMANTIC_PNG_RENDERER,
 };
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -472,44 +472,8 @@ fn write_scheduled_frames<W: Write + Send>(
                 let result_sender = result_sender.clone();
                 let job_receiver = &job_receiver;
 
-                return scope.spawn(move || loop {
-                    let job = job_receiver
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .recv();
-                    let Ok(job) = job else {
-                        return;
-                    };
-                    let pixels = job.state.map(|state| {
-                        return render_video_rgba(
-                            &state,
-                            source.canvas.cols,
-                            source.canvas.rows,
-                            source.raster_profile,
-                        )
-                        .map_err(render_error);
-                    });
-
-                    let pixels = pixels.transpose().and_then(|pixels| {
-                        if pixels
-                            .as_ref()
-                            .is_some_and(|pixels| return pixels.len() != expected_bytes)
-                        {
-                            return Err(video_error(
-                                "semantic renderer returned an invalid RGBA frame",
-                            ));
-                        }
-                        return Ok(pixels);
-                    });
-
-                    let result = FrameResult {
-                        span: job.span,
-                        pixels,
-                    };
-
-                    if result_sender.send((job.sequence, result)).is_err() {
-                        return;
-                    }
+                return scope.spawn(move || {
+                    render_jobs(job_receiver, &result_sender, source, expected_bytes);
                 });
             })
             .collect::<Vec<_>>();
@@ -572,6 +536,121 @@ fn write_scheduled_frames<W: Write + Send>(
             pixel_stream_hash,
         });
     });
+}
+
+fn render_jobs(
+    jobs: &Mutex<Receiver<FrameJob>>,
+    results: &Sender<(u64, FrameResult)>,
+    source: &SemanticVideoSourcePlan,
+    expected_bytes: usize,
+) {
+    let mut raster = WorkerRaster::default();
+
+    loop {
+        let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        let Ok(job) = job else {
+            return;
+        };
+        let pixels = job.state.map(|state| return raster.render(state, source));
+
+        let pixels = pixels.transpose().and_then(|pixels| {
+            if pixels
+                .as_ref()
+                .is_some_and(|pixels| return pixels.len() != expected_bytes)
+            {
+                return Err(video_error(
+                    "semantic renderer returned an invalid RGBA frame",
+                ));
+            }
+            return Ok(pixels);
+        });
+
+        let result = FrameResult {
+            span: job.span,
+            pixels,
+        };
+
+        if results.send((job.sequence, result)).is_err() {
+            return;
+        }
+    }
+}
+
+// Each worker keeps the surface of its last Direct render and redraws only the rows that differ,
+// so its pixels match a full render of the same state.
+#[derive(Default)]
+struct WorkerRaster {
+    surface: Option<(DirectRasterSurface, SemanticState)>,
+}
+
+impl WorkerRaster {
+    fn render(
+        &mut self,
+        state: SemanticState,
+        source: &SemanticVideoSourcePlan,
+    ) -> Result<Vec<u8>> {
+        let canvas = &source.canvas;
+
+        if source.raster_profile != SemanticRasterProfile::Direct {
+            return render_video_rgba(&state, canvas.cols, canvas.rows, source.raster_profile)
+                .map_err(render_error);
+        }
+
+        if let Some((surface, previous)) = &mut self.surface
+            && let Some(rows) = changed_rows(previous, &state)
+        {
+            surface.redraw_rows(&state, &rows).map_err(render_error)?;
+            *previous = state;
+
+            return Ok(surface.rgba().to_vec());
+        }
+
+        let surface = DirectRasterSurface::new(
+            &state,
+            canvas.cols,
+            canvas.rows,
+            1.0,
+            Some(state.colors.background),
+        )
+        .map_err(render_error)?;
+        let pixels = surface.rgba().to_vec();
+        self.surface = Some((surface, state));
+
+        return Ok(pixels);
+    }
+}
+
+fn changed_rows(previous: &SemanticState, state: &SemanticState) -> Option<Vec<u16>> {
+    if previous.cols != state.cols
+        || previous.rows != state.rows
+        || previous.colors != state.colors
+        || previous.grid.len() != state.grid.len()
+    {
+        return None;
+    }
+
+    let mut rows = Vec::new();
+
+    for (old, new) in previous.grid.iter().zip(&state.grid) {
+        if old.row != new.row {
+            return None;
+        }
+
+        if !Arc::ptr_eq(&old.cells, &new.cells) && old.cells != new.cells {
+            rows.push(new.row);
+        }
+    }
+
+    if previous.cursor != state.cursor {
+        rows.extend(
+            [previous.cursor.row, state.cursor.row]
+                .into_iter()
+                .flatten()
+                .filter(|row| return *row < state.rows),
+        );
+    }
+
+    return Some(rows);
 }
 
 fn write_ordered_frames(
@@ -1105,6 +1184,76 @@ mod tests {
                 (5, 9, 12)
             ]
         );
+    }
+
+    // Failure cases: a worker reuses its surface across a cursor move, scroll, palette change or
+    // resize and leaves stale pixels, or a Supersampled2x worker stops using its full renderer.
+    #[test]
+    fn worker_raster_matches_a_full_render_after_every_kind_of_change() {
+        let font_set = semantic_font_set().expect("semantic font set");
+        let mut engine = GhosttyVt::new(8, 3, 0).expect("semantic engine");
+        let mut states = Vec::new();
+        let steps: [&[u8]; 6] = [
+            b"one\r\ntwo",
+            b"\x1b[1;31mred\x1b[0m",
+            b"\x1b[3;1H\r\nscrolled",
+            b"\x1b]4;1;rgb:00/00/ff\x07\x1b[34mx",
+            b"\x1b[?25l",
+            b"\x1b[1;1H\x1b[2J",
+        ];
+
+        for step in steps {
+            engine.write(step);
+            states.push(engine.snapshot().expect("semantic state"));
+        }
+
+        engine.resize(10, 4, 8, 16).expect("resize");
+        engine.write(b"wide");
+        states.push(engine.snapshot().expect("resized state"));
+
+        for raster_profile in [
+            SemanticRasterProfile::Direct,
+            SemanticRasterProfile::Supersampled2x,
+        ] {
+            let source = SemanticVideoSourcePlan {
+                version: SEMANTIC_VIDEO_VERSION,
+                session: PathBuf::from("session"),
+                session_id: uuid::Uuid::nil(),
+                source_event_hash: "a".repeat(64),
+                start_monotonic_ns: 0,
+                end_monotonic_ns: 1,
+                fps: 1,
+                frame_count: 1,
+                canvas: SemanticVideoCanvas {
+                    cols: 10,
+                    rows: 4,
+                    cell_width: SEMANTIC_CELL_WIDTH,
+                    cell_height: SEMANTIC_CELL_HEIGHT,
+                    width: 120,
+                    height: 64,
+                    policy: "max_grid_top_left_v1".to_owned(),
+                },
+                renderer: SEMANTIC_PNG_RENDERER.to_owned(),
+                raster_profile,
+                fonts: font_set.resources().cloned().collect(),
+                font_set_blake3: font_set.font_set_blake3().to_owned(),
+                scheduling_policy: "latest_presented_at_frame_start_v1".to_owned(),
+            };
+
+            let mut raster = WorkerRaster::default();
+
+            for (index, state) in states.iter().enumerate() {
+                let expected =
+                    render_video_rgba(state, 10, 4, raster_profile).expect("full render");
+                let pixels = raster
+                    .render(state.clone(), &source)
+                    .expect("worker render");
+                assert!(
+                    pixels == expected,
+                    "{raster_profile:?} state {index} differs from a full render"
+                );
+            }
+        }
     }
 
     #[test]

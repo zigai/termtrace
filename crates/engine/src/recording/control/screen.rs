@@ -23,7 +23,7 @@ use termtrace_model::{
     terminal::screen::{ScreenFrameSource, ScreenProjectionRequest},
     value::ByteString,
 };
-use termtrace_terminal::project_screen_frame;
+use termtrace_terminal::project_screen_frame_with_state_hash;
 use uuid::Uuid;
 use zstd::stream::encode_all;
 
@@ -232,8 +232,9 @@ impl SessionActor<'_> {
                 observed_monotonic_ns,
                 state_id: self.live.presented_position,
             };
-            let frame = match project_screen_frame(
+            let frame = match project_screen_frame_with_state_hash(
                 &self.live.presented,
+                state_hash.clone(),
                 &waiter.projection,
                 source,
                 true,

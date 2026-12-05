@@ -28,7 +28,6 @@ use termtrace_model::{
     execution::event::{Event, InputDescriptor, InputKind, InputSource, LifecycleKind},
     execution::session::{ResourceLimitKind, ResourceLimitOutcome},
     protocol::control::{ControlCommand, ControlRequest, ProcessSignal},
-    value::ByteString,
 };
 use uuid::Uuid;
 
@@ -428,12 +427,10 @@ impl SessionActor<'_> {
                 self.progress.applied_pty_reads = self.progress.applied_pty_reads.saturating_add(1);
 
                 // Establish canonical causality before any fallible mirror, parser, or reply.
-                let source_event_seq = match self.event_log.append_observed_output(
-                    Event::Output {
-                        data: ByteString::from(data.as_slice()),
-                    },
-                    Some(observed),
-                ) {
+                let source_event_seq = match self
+                    .event_log
+                    .append_observed_output_bytes(&data, Some(observed))
+                {
                     Ok(sequence) => sequence,
                     Err(error) => {
                         self.progress.unrecorded_output = data;

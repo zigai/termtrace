@@ -41,7 +41,9 @@ use termtrace_model::{
     terminal::state::{supported_geometry_cell_count, FocusEvent, MouseAction, MouseButton},
     value::ByteString,
 };
-use termtrace_terminal::{encode_focus, project_screen_frame, validate_screen_region};
+use termtrace_terminal::{
+    encode_focus, project_screen_frame_with_state_hash, validate_screen_region,
+};
 use uuid::Uuid;
 use zstd::stream::encode_all;
 

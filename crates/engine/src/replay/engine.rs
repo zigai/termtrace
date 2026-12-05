@@ -30,7 +30,7 @@ use termtrace_model::{
     terminal::state::{supported_geometry_cell_count, DirtyState, SemanticState},
 };
 use termtrace_terminal::{
-    hash_semantic_row, semantic_state_hash_from_row_hashes, Format, GhosttyVt, RenderHold,
+    hash_semantic_row_into, semantic_state_hash_from_row_hashes, Format, GhosttyVt, RenderHold,
 };
 use uuid::Uuid;
 
@@ -169,6 +169,7 @@ struct ReplayBuilder {
     previous: Option<SemanticState>,
     previous_hash: Option<String>,
     row_hashes: Vec<blake3::Hash>,
+    row_scratch: Vec<u8>,
     budget: ReplayBudget,
 }
 
@@ -1634,6 +1635,7 @@ impl ReplayBuilder {
             previous: None,
             previous_hash: None,
             row_hashes: Vec::new(),
+            row_scratch: Vec::new(),
             budget: ReplayBudget::new(header.cols, header.rows, limits)?,
         });
     }
@@ -1702,6 +1704,7 @@ impl ReplayBuilder {
             previous: None,
             previous_hash: None,
             row_hashes: Vec::new(),
+            row_scratch: Vec::new(),
             budget: ReplayBudget::new(restored.cols, restored.rows, limits)?,
         };
         let restored_hash = builder.hash_state(&restored)?;
@@ -1975,7 +1978,8 @@ impl ReplayBuilder {
                     .row_hashes
                     .get_mut(usize::from(row.row))
                     .ok_or_else(|| return invalid_replay("semantic row is outside the viewport"))?;
-                *slot = hash_semantic_row(row).map_err(Error::ScreenFrame)?;
+                *slot = hash_semantic_row_into(row, &mut self.row_scratch)
+                    .map_err(Error::ScreenFrame)?;
             }
         }
 

@@ -118,7 +118,7 @@ impl SessionActor<'_> {
                     match execution.advance(
                         self.spawned.writer.as_mut(),
                         &mut self.event_log,
-                        &mut self.live.semantic,
+                        &mut self.live,
                     ) {
                         Ok(None) => {
                             pending.phase = InputSequencePhase::Applying { execution, action };

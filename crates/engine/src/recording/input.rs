@@ -2,6 +2,7 @@
 
 use super::{
     model::TerminalGeometry,
+    presentation::LiveTerminal,
     support::{control_rejected, finish_with_cleanup, terminal_error, validate_control_input},
 };
 use crate::{Error, Result};
@@ -26,7 +27,6 @@ use termtrace_model::{
     terminal::state::{KeyModifiers, ModeState, MouseButton, NamedKey},
     value::ByteString,
 };
-use termtrace_terminal::GhosttyVt;
 use uuid::Uuid;
 
 pub(super) struct InputApplication {
@@ -292,7 +292,7 @@ impl InputSequenceExecution {
         &mut self,
         writer: &mut dyn Write,
         event_log: &mut EventLogWriter,
-        semantic: &mut GhosttyVt,
+        live: &mut LiveTerminal,
     ) -> Result<Option<ActionInputResult>> {
         let source_atom = self.atoms.get(self.next_atom_index).ok_or_else(|| {
             return terminal_error(
@@ -312,7 +312,7 @@ impl InputSequenceExecution {
 
         self.sleeping = false;
 
-        let atom = match prepare_input_sequence_atom(source_atom, semantic) {
+        let atom = match prepare_input_sequence_atom(source_atom, live) {
             Ok(atom) => atom,
             Err(error) if self.next_atom_index > 0 => {
                 return Err(Error::InputSequenceIncomplete {
@@ -505,7 +505,7 @@ fn validate_input_sequence(atoms: &[InputSequenceAtom], pace_ns: u64) -> Result<
 
 fn prepare_input_sequence_atom<'data>(
     atom: &'data InputSequenceAtom,
-    semantic: &mut GhosttyVt,
+    live: &mut LiveTerminal,
 ) -> Result<PreparedInput<'data>> {
     return match atom {
         InputSequenceAtom::Sleep { duration_ns, .. } => Ok(PreparedInput {
@@ -514,27 +514,27 @@ fn prepare_input_sequence_atom<'data>(
                 duration_ns: *duration_ns,
             },
             semantic_input: Some(format!("sleep:{duration_ns}ns")),
-            terminal_modes_hash: mode_hash(&semantic.snapshot()?.modes, "serialize delay modes")?,
+            terminal_modes_hash: live.terminal_modes("serialize delay modes")?.1,
             data: Cow::Borrowed(&[]),
         }),
         InputSequenceAtom::Bytes {
             data, input_kind, ..
-        } => prepare_bytes(data.as_bytes(), *input_kind, semantic),
+        } => prepare_bytes(data.as_bytes(), *input_kind, live),
         InputSequenceAtom::Key { key, modifiers, .. } => {
-            prepare_key(*key, *modifiers, semantic, |error| {
+            prepare_key(*key, *modifiers, live, |error| {
                 return control_rejected("key_encoding_failed", &error.to_string());
             })
         }
-        InputSequenceAtom::Paste { data, .. } => prepare_paste(data.as_bytes(), semantic),
+        InputSequenceAtom::Paste { data, .. } => prepare_paste(data.as_bytes(), live),
     };
 }
 
 pub(super) fn prepare_bytes<'data>(
     data: &'data [u8],
     input_kind: InputKind,
-    semantic: &mut GhosttyVt,
+    live: &mut LiveTerminal,
 ) -> Result<PreparedInput<'data>> {
-    let modes = semantic.snapshot()?.modes;
+    let (_, terminal_modes_hash) = live.terminal_modes("serialize input modes")?;
 
     return Ok(PreparedInput {
         input_kind,
@@ -547,7 +547,7 @@ pub(super) fn prepare_bytes<'data>(
             | InputKind::Pointer => InputDescriptor::Raw,
             InputKind::Sleep => InputDescriptor::Raw,
         },
-        terminal_modes_hash: mode_hash(&modes, "serialize input modes")?,
+        terminal_modes_hash,
         semantic_input: Some(
             match input_kind {
                 InputKind::Text => "text",
@@ -567,12 +567,12 @@ pub(super) fn prepare_bytes<'data>(
 pub(super) fn prepare_key(
     key: NamedKey,
     modifiers: KeyModifiers,
-    semantic: &mut GhosttyVt,
+    live: &mut LiveTerminal,
     encoding_error: fn(termtrace_terminal::Error) -> Error,
 ) -> Result<PreparedInput<'static>> {
-    let modes = semantic.snapshot()?.modes;
-    let terminal_modes_hash = mode_hash(&modes, "serialize keyboard modes")?;
-    let encoded = semantic
+    let (_, terminal_modes_hash) = live.terminal_modes("serialize keyboard modes")?;
+    let encoded = live
+        .semantic
         .encode_key(key, modifiers)
         .map_err(encoding_error)?;
 
@@ -601,10 +601,9 @@ pub(super) fn prepare_key(
 
 pub(super) fn prepare_paste(
     data: &[u8],
-    semantic: &mut GhosttyVt,
+    live: &mut LiveTerminal,
 ) -> Result<PreparedInput<'static>> {
-    let modes = semantic.snapshot()?.modes;
-    let terminal_modes_hash = mode_hash(&modes, "serialize paste modes")?;
+    let (modes, terminal_modes_hash) = live.terminal_modes("serialize paste modes")?;
 
     return Ok(PreparedInput {
         input_kind: InputKind::Paste,

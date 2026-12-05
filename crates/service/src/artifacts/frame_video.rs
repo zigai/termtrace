@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     io::{self, Read as _, Write as _},
+    mem::replace,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{atomic::AtomicBool, Arc},
@@ -25,7 +26,9 @@ use termtrace_model::{
     },
     value::ExactPath,
 };
-use termtrace_render::{compose_single_video_frame, plan_video_frame, VideoFrame, VideoPaneSpec};
+use termtrace_render::{
+    compose_single_video_frame_into, plan_video_frame, VideoCanvas, VideoFrame, VideoPaneSpec,
+};
 use uuid::Uuid;
 
 const FRAME_VIDEO_RENDERER: &str = "termtrace-frame-video-v1";
@@ -452,17 +455,21 @@ pub(super) fn frame_pane(
     let previews = Previews::new(encoding, output, frames)?;
 
     let mut encoder = Encoder::start(result, plan.width(), plan.height(), encoding)?;
-    let mut composed: Option<(u64, VideoFrame)> = None;
+    let mut canvas = VideoCanvas::new();
+    let mut composed: Option<u64> = None;
 
     for index in 0..frames {
         let version = decoder.advance(encoding.source_index(index))?;
-        let frame = match composed.take() {
-            Some((cached, frame)) if cached == version => frame,
-            _ => compose_single_video_frame(&plan, decoder.current()?).map_err(render_error)?,
-        };
-        encoder.write(frame.rgba())?;
-        previews.write(index, &frame)?;
-        composed = Some((version, frame));
+
+        if composed != Some(version) {
+            compose_single_video_frame_into(&mut canvas, &plan, decoder.current()?)
+                .map_err(render_error)?;
+
+            composed = Some(version);
+        }
+
+        encoder.write(canvas.rgba())?;
+        previews.write(index, &canvas)?;
     }
 
     encoder.finish()?;
@@ -503,7 +510,7 @@ impl Previews {
         });
     }
 
-    pub(super) fn write(&self, index: u64, frame: &VideoFrame) -> Result<()> {
+    pub(super) fn write(&self, index: u64, canvas: &VideoCanvas) -> Result<()> {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
@@ -513,7 +520,7 @@ impl Previews {
         }
 
         let path = directory.join(format!("{}-frame-{index:03}.png", self.stem));
-        return write_output(&path, &frame.png().map_err(render_error)?);
+        return write_output(&path, &canvas.png().map_err(render_error)?);
     }
 }
 
@@ -664,9 +671,10 @@ impl Decoder {
                 .as_ref()
                 .is_none_or(|last| return last.rgba() != self.buffer.as_slice())
         {
+            let frame_bytes = self.buffer.len();
+            let rgba = replace(&mut self.buffer, vec![0; frame_bytes]);
             self.last = Some(
-                VideoFrame::from_rgba(self.width, self.height, &self.buffer)
-                    .map_err(render_error)?,
+                VideoFrame::from_rgba_owned(self.width, self.height, rgba).map_err(render_error)?,
             );
 
             self.version += 1;

@@ -267,6 +267,27 @@ pub fn send_request_response(
     );
 }
 
+/// Send a caller-owned request to the abstract control socket `control_socket`, as published in
+/// the session manifest, without reading the manifest again.
+///
+/// # Errors
+///
+/// Returns an error for connection, timeout, framing, schema, correlation, or remote operation
+/// failures.
+pub fn send_request_socket(
+    session_directory: &Path,
+    control_socket: &str,
+    request: &ControlRequest,
+) -> Result<ControlPayload> {
+    return exchange_socket(
+        session_directory,
+        control_socket,
+        request,
+        ExchangeTiming::Timeout(request.command.client_response_timeout()),
+    )
+    .and_then(accepted);
+}
+
 /// Socket deadline or operation timeout configuration.
 pub enum ExchangeTiming {
     /// Command-derived socket timeout, including any operation-specific slack.

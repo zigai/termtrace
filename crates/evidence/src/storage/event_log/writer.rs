@@ -8,6 +8,7 @@ use super::{
 };
 use crate::storage::{artifact::sync_parent_directory, Error, Result};
 use blake3::Hash;
+use serde::Serialize;
 use std::{
     collections::VecDeque,
     fs::OpenOptions,
@@ -26,7 +27,14 @@ use termtrace_model::{
     execution::event::{Event, EventLogHeader},
     execution::event_log::{CanonicalBoundary, DurabilityMode, DurabilityPolicy, DurabilityRecord},
     protocol::control::LiveEventCursor,
+    value::BorrowedByteString,
 };
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BorrowedEvent<'bytes> {
+    Output { data: BorrowedByteString<'bytes> },
+}
 
 const RECENT_CURSOR_LIMIT: usize = 4096;
 const EVENT_LOG_BUFFER_BYTES: usize = 128 * 1024;
@@ -561,7 +569,22 @@ impl EventLogWriter {
                 "append_output requires an Output event",
             ));
         };
-        let output_bytes = u64::try_from(data.as_bytes().len()).unwrap_or(u64::MAX);
+
+        return self.append_observed_output_bytes(data.as_bytes(), observed);
+    }
+
+    /// Append output bytes like [`Self::append_observed_output`] without copying them into an
+    /// owned event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the output cannot be persisted.
+    pub fn append_observed_output_bytes(
+        &mut self,
+        data: &[u8],
+        observed: Option<Instant>,
+    ) -> Result<u64> {
+        let output_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let commit = match self.durability_policy.mode {
             DurabilityMode::Strict => Commit::Await,
             DurabilityMode::Throughput => Commit::Defer,
@@ -591,7 +614,16 @@ impl EventLogWriter {
 
         let observation = observed.map(|instant| return self.clock.observed_ns(instant));
 
-        return self.append_at_observation(self.clock.elapsed_ns(), observation, event, commit);
+        return self.append_record(
+            self.clock.elapsed_ns(),
+            observation,
+            &BorrowedEvent::Output {
+                data: BorrowedByteString(data),
+            },
+            |_, _| return Ok(()),
+            output_bytes,
+            commit,
+        );
     }
 
     /// Adopt synchronizations the storage thread completed since the last call.
@@ -791,6 +823,30 @@ impl EventLogWriter {
         event: Event,
         commit: Commit,
     ) -> Result<u64> {
+        let output_bytes = match &event {
+            Event::Output { data } => u64::try_from(data.as_bytes().len()).unwrap_or(u64::MAX),
+            _ => 0,
+        };
+
+        return self.append_record(
+            monotonic_ns,
+            observed_monotonic_ns,
+            &event,
+            |path, line| return validate_event_geometry(path, line, &event),
+            output_bytes,
+            commit,
+        );
+    }
+
+    fn append_record<E: Serialize>(
+        &mut self,
+        monotonic_ns: u64,
+        observed_monotonic_ns: Option<u64>,
+        event: &E,
+        validate: impl FnOnce(&Path, u64) -> Result<()>,
+        output_bytes: u64,
+        commit: Commit,
+    ) -> Result<u64> {
         if observed_monotonic_ns.is_some_and(|observed| return observed > monotonic_ns) {
             return Err(invalid_log(
                 &self.path,
@@ -801,13 +857,13 @@ impl EventLogWriter {
 
         self.ensure_writable()?;
         let seq = self.next_seq;
-        validate_event_geometry(&self.path, seq.saturating_add(2), &event)?;
+        validate(&self.path, seq.saturating_add(2))?;
         let next_seq = seq.checked_add(1).ok_or_else(|| {
             return invalid_log(&self.path, seq.saturating_add(2), "event sequence overflow");
         })?;
 
         self.event_scratch.clear();
-        serde_json::to_writer(&mut self.event_scratch, &event).map_err(|source| {
+        serde_json::to_writer(&mut self.event_scratch, event).map_err(|source| {
             return Error::InvalidJson {
                 path: self.path.clone(),
                 json_path: "$".to_owned(),
@@ -837,11 +893,6 @@ impl EventLogWriter {
         hasher.update(&self.event_scratch);
         hasher.update(b"}");
         let hash = hasher.finalize();
-
-        let output_bytes = match &event {
-            Event::Output { data } => u64::try_from(data.as_bytes().len()).unwrap_or(u64::MAX),
-            _ => 0,
-        };
 
         let next_output_bytes = self
             .observed_output_bytes

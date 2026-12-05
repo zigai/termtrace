@@ -1,7 +1,7 @@
 //! The one observation of a session's phase from its evidence and recorder.
 
 use crate::{
-    transport::{accepted, connect_socket, exchange, ExchangeTiming},
+    transport::{accepted, connect_socket, exchange_socket, ExchangeTiming},
     Error, Result,
 };
 use serde::de::DeserializeOwned;
@@ -117,14 +117,16 @@ pub fn recorder_identity(session: &Path) -> Option<ProcessIdentity> {
     return observe_phase(session).recorder;
 }
 
-/// Send a request within `timing` unless the session has completed; a connection failure
+/// Send a request to the recorder's abstract socket `control_socket`, as published in the
+/// session manifest, within `timing` unless the session has completed; a connection failure
 /// that coincides with completion published within `grace` also reports completion.
 ///
 /// # Errors
 ///
 /// Returns the request error when the session did not complete, or an evidence error.
-pub fn send_or_completed(
+pub fn send_or_completed_socket(
     session: &Path,
+    control_socket: &str,
     request: &ControlRequest,
     timing: ExchangeTiming,
     grace: Duration,
@@ -132,7 +134,7 @@ pub fn send_or_completed(
     if let Some(completion) = read_completed(session)? {
         return Ok(Reached::Completed(Box::new(completion)));
     }
-    return match exchange(session, request, timing).and_then(accepted) {
+    return match exchange_socket(session, control_socket, request, timing).and_then(accepted) {
         Ok(data) => Ok(Reached::Live(Box::new(data))),
         Err(error) if error.is_connection_failure() => {
             wait_completed(session, grace)?.map_or(Err(error), |completion| {
@@ -143,19 +145,26 @@ pub fn send_or_completed(
     };
 }
 
-/// Send one command through [`send_or_completed`].
+/// Send one command through [`send_or_completed_socket`].
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`send_or_completed`].
-pub fn request_or_completed(
+/// Returns the same errors as [`send_or_completed_socket`].
+pub fn request_or_completed_socket(
     session: &Path,
+    control_socket: &str,
     command: ControlCommand,
     grace: Duration,
 ) -> Result<Reached> {
     let timing = ExchangeTiming::Timeout(command.client_response_timeout());
 
-    return send_or_completed(session, &ControlRequest::new(command), timing, grace);
+    return send_or_completed_socket(
+        session,
+        control_socket,
+        &ControlRequest::new(command),
+        timing,
+        grace,
+    );
 }
 
 /// Phase decided by evidence alone; a published session without completion is `Incomplete`.

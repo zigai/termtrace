@@ -137,6 +137,21 @@ impl VideoCanvas {
         return self.pixmap.as_ref().map_or(&[], Pixmap::data);
     }
 
+    /// Encode the last composed frame as a PNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the canvas was never composed or PNG encoding fails.
+    pub fn png(&self) -> Result<Vec<u8>> {
+        let pixmap = self
+            .pixmap
+            .as_ref()
+            .ok_or_else(|| return frame_error("video canvas was never composed"))?;
+
+        return encode_pixmap_png(pixmap)
+            .map_err(|error| return frame_error(format!("encode video frame PNG: {error}")));
+    }
+
     pub(crate) fn into_frame(self) -> Result<VideoFrame> {
         return self
             .pixmap

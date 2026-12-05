@@ -25,7 +25,7 @@ use termtrace_model::{
     },
     value::ExactPath,
 };
-use termtrace_render::{compose_video_frame, plan_video_compare, VideoFrame, VideoPaneSpec};
+use termtrace_render::{compose_video_frame_into, plan_video_compare, VideoCanvas, VideoPaneSpec};
 
 const COMPARE_VIDEO_RENDERER: &str = "termtrace-compare-video-v1";
 
@@ -214,7 +214,8 @@ impl ArtifactService {
             .join(format!("result.{}", encoding.format.extension()));
 
         let mut encoder = Encoder::start(&result, plan.width(), plan.height(), &encoding)?;
-        let mut composed: Option<((u64, u64), VideoFrame)> = None;
+        let mut canvas = VideoCanvas::new();
+        let mut composed: Option<(u64, u64)> = None;
 
         for index in 0..frames {
             let source = encoding.source_index(index);
@@ -222,16 +223,21 @@ impl ArtifactService {
                 before_decoder.advance(source)?,
                 after_decoder.advance(source)?,
             );
-            let frame = match composed.take() {
-                Some((cached, frame)) if cached == versions => frame,
-                _ => {
-                    compose_video_frame(&plan, before_decoder.current()?, after_decoder.current()?)
-                        .map_err(render_error)?
-                }
-            };
-            encoder.write(frame.rgba())?;
-            previews.write(index, &frame)?;
-            composed = Some((versions, frame));
+
+            if composed != Some(versions) {
+                compose_video_frame_into(
+                    &mut canvas,
+                    &plan,
+                    before_decoder.current()?,
+                    after_decoder.current()?,
+                )
+                .map_err(render_error)?;
+
+                composed = Some(versions);
+            }
+
+            encoder.write(canvas.rgba())?;
+            previews.write(index, &canvas)?;
         }
 
         encoder.finish()?;

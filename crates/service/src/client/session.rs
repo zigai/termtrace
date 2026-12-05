@@ -22,8 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 use termtrace_control::{
-    observe_phase, read_completed, request_or_completed, send_or_completed, send_request,
-    ExchangeTiming, PhaseObservation, Reached,
+    observe_phase, read_completed, request_or_completed_socket, send_or_completed_socket,
+    send_request_socket, ExchangeTiming, PhaseObservation, Reached,
 };
 use termtrace_engine::{
     inspection::wait_for_completion,
@@ -71,6 +71,7 @@ pub struct Session {
     path: PathBuf,
     helper: PathBuf,
     session_id: Uuid,
+    control_socket: String,
     ownership: Ownership,
 }
 
@@ -236,8 +237,9 @@ impl Session {
             None => Ownership::Attached,
             Some(process) => {
                 // A completed session has no live recorded group left to own.
-                let pid = match request_or_completed(
+                let pid = match request_or_completed_socket(
                     &path,
+                    &manifest.control_socket,
                     ControlCommand::Status,
                     defaults::COMPLETION_GRACE,
                 ) {
@@ -266,6 +268,7 @@ impl Session {
             path,
             helper,
             session_id: manifest.session_id,
+            control_socket: manifest.control_socket,
             ownership,
         });
     }
@@ -329,6 +332,7 @@ impl Session {
             path: self.path.clone(),
             helper: self.helper.clone(),
             session_id: self.session_id,
+            control_socket: self.control_socket.clone(),
             ownership,
         };
     }
@@ -501,7 +505,11 @@ impl Session {
     pub fn control(&self, request: &ControlRequest) -> Result<ControlPayload> {
         request.command.validate()?;
 
-        return Ok(send_request(&self.path, request)?);
+        return Ok(send_request_socket(
+            &self.path,
+            &self.control_socket,
+            request,
+        )?);
     }
 
     /// Read the live actor's status, or the completion of a session that has ended.
@@ -551,7 +559,13 @@ impl Session {
 
         let timing = ExchangeTiming::Timeout(request.command.client_response_timeout());
 
-        return Ok(send_or_completed(&self.path, &request, timing, grace)?);
+        return Ok(send_or_completed_socket(
+            &self.path,
+            &self.control_socket,
+            &request,
+            timing,
+            grace,
+        )?);
     }
 
     fn reach(&self, request: &ControlRequest) -> Result<Reached> {
@@ -570,7 +584,13 @@ impl Session {
                 .min(defaults::COMPLETION_GRACE),
         };
 
-        return Ok(send_or_completed(&self.path, request, timing, grace)?);
+        return Ok(send_or_completed_socket(
+            &self.path,
+            &self.control_socket,
+            request,
+            timing,
+            grace,
+        )?);
     }
 
     /// Apply input and evaluate its postcondition under one actor ordering point.
@@ -1437,6 +1457,7 @@ mod tests {
             path: PathBuf::from("/unused"),
             helper: PathBuf::from("/unused-termtrace"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Launched(Arc::new(RecorderOwner::new(process, None, None))),
         };
         let _path = session.detach();
@@ -1464,6 +1485,7 @@ mod tests {
             path: PathBuf::from("/unused"),
             helper: PathBuf::from("/unused"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Launched(Arc::new(RecorderOwner::new(process, None, None))),
         };
         let mut observer = session.lifecycle_observer();
@@ -1537,6 +1559,7 @@ mod tests {
             path: PathBuf::from("/unused"),
             helper: PathBuf::from("/unused"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Launched(Arc::new(RecorderOwner::new(
                 process,
                 Some(group),
@@ -1587,6 +1610,7 @@ mod tests {
             path: PathBuf::from("/unused"),
             helper: PathBuf::from("/unused"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Launched(Arc::new(RecorderOwner::new(
                 process,
                 ProcessGroup::from_leader(child.id()),
@@ -1659,6 +1683,7 @@ mod tests {
             path: PathBuf::from("/unused"),
             helper: PathBuf::from("/unused"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Launched(Arc::new(RecorderOwner::new(
                 process,
                 ProcessGroup::from_leader(identity.pid),
@@ -1705,6 +1730,7 @@ mod tests {
             path: PathBuf::from("/unused"),
             helper: PathBuf::from("/unused"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Launched(Arc::new(RecorderOwner::new(process, None, None))),
         };
 
@@ -1749,6 +1775,7 @@ mod tests {
             path: PathBuf::from("/nonexistent/termtrace/test/path"),
             helper: PathBuf::from("/unused-termtrace"),
             session_id: Uuid::now_v7(),
+            control_socket: String::new(),
             ownership: Ownership::Attached,
         };
         assert!(session

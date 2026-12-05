@@ -16,11 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 use termtrace_evidence::{artifact::write_secure, event_log::CanonicalBoundary};
+use termtrace_model::execution::event::Event;
 use termtrace_model::protocol::{
     control::{ControlResponse, ControlResult, ProcessSignal, CONTROL_PROTOCOL_VERSION},
     mutation::MutationEffect,
 };
-use termtrace_model::{execution::event::Event, value::ByteString};
 
 const DISCONNECTED_CHILD_POLL: Duration = Duration::from_millis(20);
 
@@ -111,12 +111,7 @@ pub(super) fn preserve_terminal(
             Ok(RuntimeMessage::Output { data, observed }) => {
                 if actor
                     .event_log
-                    .append_observed_output(
-                        Event::Output {
-                            data: ByteString::from(data.as_slice()),
-                        },
-                        Some(observed),
-                    )
+                    .append_observed_output_bytes(&data, Some(observed))
                     .is_err()
                 {
                     unrecorded_output_bytes = unrecorded_output_bytes

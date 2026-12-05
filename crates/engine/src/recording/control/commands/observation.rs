@@ -1,7 +1,7 @@
 use super::{
     action, actor_boundaries, control_rejected, encode_all, presented_state_hash,
-    project_screen_frame, reaction_window, terminal_error, viewport_text, ActionPostcondition,
-    ActionPostconditionResult, ActorBoundaries, ByteString, CaptureQuality,
+    project_screen_frame_with_state_hash, reaction_window, terminal_error, viewport_text,
+    ActionPostcondition, ActionPostconditionResult, ActorBoundaries, ByteString, CaptureQuality,
     CompiledScreenPredicate, ControlCommand, ControlPayload, Duration, Error, EventLogWriter,
     Instant, LiveTerminal, Result, ScreenFrame, ScreenFrameSource, ScreenPostconditionQuality,
     ScreenProjectionRequest, SessionActor, StableCaptureQuality, Uuid,
@@ -334,8 +334,15 @@ pub(super) fn actor_screen_frame(
         state_id: live.presented_position,
     };
 
-    return project_screen_frame(&live.presented, projection, source, true, capture_quality)
-        .map_err(Error::ScreenFrame);
+    return project_screen_frame_with_state_hash(
+        &live.presented,
+        live.presented_state_hash()?,
+        projection,
+        source,
+        true,
+        capture_quality,
+    )
+    .map_err(Error::ScreenFrame);
 }
 
 impl SessionActor<'_> {

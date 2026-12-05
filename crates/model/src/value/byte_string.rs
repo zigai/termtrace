@@ -63,7 +63,20 @@ impl Serialize for ByteString {
     where
         S: Serializer,
     {
-        return serializer.serialize_newtype_struct(BYTES_MARKER, &Base64(&self.0));
+        return BorrowedByteString(&self.0).serialize(serializer);
+    }
+}
+
+/// Borrowed bytes that serialize exactly like [`ByteString`].
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedByteString<'bytes>(pub &'bytes [u8]);
+
+impl Serialize for BorrowedByteString<'_> {
+    fn serialize<S>(&self, serializer: S) -> StdResult<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        return serializer.serialize_newtype_struct(BYTES_MARKER, &Base64(self.0));
     }
 }
 

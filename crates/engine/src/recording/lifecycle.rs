@@ -687,6 +687,7 @@ fn initialize_live_terminal(
         presented_position: 0,
         row_hashes: RefCell::new(Vec::new()),
         cached_state_hash: RefCell::new(None),
+        cached_modes: None,
         pending_query_responses: Vec::new(),
         source_event_seq: None,
         suppress_mirrored_queries: false,

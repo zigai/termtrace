@@ -9,10 +9,10 @@ mod transport;
 
 pub use error::{Error, Result};
 pub use phase::{
-    is_completed, observe_phase, read_completed, recorder_identity, request_or_completed,
-    send_or_completed, PhaseObservation, Reached,
+    is_completed, observe_phase, read_completed, recorder_identity, request_or_completed_socket,
+    send_or_completed_socket, PhaseObservation, Reached,
 };
 pub use transport::{
     control_endpoint_is_reachable, exchange, exchange_socket, request, send_request,
-    send_request_response, wait_for_screen, ExchangeTiming,
+    send_request_response, send_request_socket, wait_for_screen, ExchangeTiming,
 };

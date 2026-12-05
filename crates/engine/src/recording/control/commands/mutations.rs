@@ -48,7 +48,7 @@ impl SessionActor<'_> {
                 caller_intent,
             } => {
                 validate_control_input(data.as_bytes(), caller_intent.as_deref())?;
-                let input = prepare_bytes(data.as_bytes(), *input_kind, &mut self.live.semantic)?;
+                let input = prepare_bytes(data.as_bytes(), *input_kind, &mut self.live)?;
                 let applied = apply(
                     self.spawned.writer.as_mut(),
                     &mut self.event_log,
@@ -79,7 +79,7 @@ impl SessionActor<'_> {
                 ));
             }
             ControlCommand::Key { key, modifiers } => {
-                let input = prepare_key(*key, *modifiers, &mut self.live.semantic, Error::from)?;
+                let input = prepare_key(*key, *modifiers, &mut self.live, Error::from)?;
                 let applied = apply(
                     self.spawned.writer.as_mut(),
                     &mut self.event_log,
@@ -105,7 +105,7 @@ impl SessionActor<'_> {
             }
             ControlCommand::Paste { data } => {
                 validate_control_input(data.as_bytes(), Some("paste"))?;
-                let input = prepare_paste(data.as_bytes(), &mut self.live.semantic)?;
+                let input = prepare_paste(data.as_bytes(), &mut self.live)?;
                 let applied = apply(
                     self.spawned.writer.as_mut(),
                     &mut self.event_log,
@@ -130,8 +130,8 @@ impl SessionActor<'_> {
                 });
             }
             ControlCommand::Focus { focused, strict } => {
-                let modes = self.live.semantic.snapshot()?.modes;
-                let terminal_modes_hash = mode_hash(&modes, "serialize focus modes")?;
+                let (modes, terminal_modes_hash) =
+                    self.live.terminal_modes("serialize focus modes")?;
                 let reporting_enabled = modes
                     .values
                     .iter()
@@ -197,8 +197,8 @@ impl SessionActor<'_> {
                     ));
                 }
 
-                let modes = self.live.semantic.snapshot()?.modes;
-                let terminal_modes_hash = mode_hash(&modes, "serialize pointer modes")?;
+                let (modes, terminal_modes_hash) =
+                    self.live.terminal_modes("serialize pointer modes")?;
                 let reporting_enabled = modes.values.iter().any(|mode| {
                     return !mode.ansi
                         && matches!(mode.number, 9 | 1000 | 1002 | 1003)
