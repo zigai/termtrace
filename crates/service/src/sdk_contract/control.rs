@@ -228,6 +228,7 @@ pub struct ReactionSpec {
     pub changed_from: Option<String>,
     /// How long to wait for a reaction.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub timeout_ms: Option<u64>,
 }
 
@@ -241,9 +242,11 @@ pub enum ConditionSpec {
     Idle {
         /// Required unchanged interval.
         #[serde(default)]
+        #[schemars(extend("x-termtrace-safe-number" = true))]
         stable_for_ms: Option<u64>,
         /// Maximum wait.
         #[serde(default)]
+        #[schemars(extend("x-termtrace-safe-number" = true))]
         timeout_ms: Option<u64>,
         /// Reaction preceding the interval.
         #[serde(default)]
@@ -255,6 +258,7 @@ pub enum ConditionSpec {
         predicate: ScreenPredicate,
         /// Maximum wait.
         #[serde(default)]
+        #[schemars(extend("x-termtrace-safe-number" = true))]
         timeout_ms: Option<u64>,
     },
 }
@@ -455,6 +459,7 @@ pub struct SendSpec {
     pub intent: Option<String>,
     /// Delay between input atoms.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub pace_ms: Option<u64>,
     /// Report per-atom outcomes of input steps.
     #[serde(default)]
@@ -516,15 +521,18 @@ pub struct LaunchOptions {
     pub environment: Option<EnvironmentSpec>,
     /// Recorder readiness deadline.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub startup_timeout_ms: Option<u64>,
     /// Terminate after this many output bytes, retaining all of them.
     #[serde(default)]
     pub output_byte_budget: Option<u64>,
     /// Terminate after this wall-clock duration.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub max_duration_ms: Option<u64>,
     /// Terminate after this long without input, output, or control activity.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub idle_timeout_ms: Option<u64>,
     /// Visual profile committed into the session; legacy ambient defaults when absent.
     #[serde(default)]
@@ -582,9 +590,11 @@ pub struct OriginalLaunchOptions {
     pub output_byte_budget: Option<u64>,
     /// Terminate after this wall-clock duration.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub max_duration_ms: Option<u64>,
     /// Terminate after this long without input, output, or control activity.
     #[serde(default)]
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub idle_timeout_ms: Option<u64>,
     /// Exact initial grid.
     #[serde(default)]

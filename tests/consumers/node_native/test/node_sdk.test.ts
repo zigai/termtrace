@@ -2295,7 +2295,6 @@ async function consumer(tt: Termtrace): Promise<void> {
     const cachedEntries: bigint = (await target.analysis().cacheStatus()).entries;
     reporter.detach();
     await reporter.discardCompleted();
-    // @ts-expect-error Readiness deadlines are u64 milliseconds and therefore bigint.
     const numericDeadline: LaunchOptions = { startup_timeout_ms: 500 };
     // @ts-expect-error Wheel ticks are a signed count, never text.
     await reporter.pointer().scroll(0, 0, { lines: "2" });

@@ -194,7 +194,8 @@
       "type": [
         "integer",
         "null"
-      ]
+      ],
+      "x-termtrace-safe-number": true
     },
     "durability_max_uncommitted_bytes": {
       "default": null,
@@ -214,7 +215,8 @@
       "type": [
         "integer",
         "null"
-      ]
+      ],
+      "x-termtrace-safe-number": true
     },
     "max_duration_ms": {
       "default": null,
@@ -224,7 +226,8 @@
       "type": [
         "integer",
         "null"
-      ]
+      ],
+      "x-termtrace-safe-number": true
     },
     "output_byte_budget": {
       "default": null,

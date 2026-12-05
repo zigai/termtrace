@@ -718,9 +718,9 @@ export interface ConditionSpecIdle {
   /** Reaction preceding the interval. */
   reaction?: ReactionSpec | null
   /** Required unchanged interval. */
-  stable_for_ms?: bigint | null
+  stable_for_ms?: bigint | number | null
   /** Maximum wait. */
-  timeout_ms?: bigint | null
+  timeout_ms?: bigint | number | null
 }
 
 /** Return once input is applied. */
@@ -734,7 +734,7 @@ export interface ConditionSpecScreen {
   /** Presented-screen predicate. */
   predicate: ScreenPredicate
   /** Maximum wait. */
-  timeout_ms?: bigint | null
+  timeout_ms?: bigint | number | null
 }
 
 /** The actor applied a control mutation that produces no further data. */
@@ -2046,15 +2046,15 @@ export interface LaunchOptions {
   /** Complete child-environment policy; inherit everything when absent. */
   environment?: EnvironmentSpec | null
   /** Terminate after this long without input, output, or control activity. */
-  idle_timeout_ms?: bigint | null
+  idle_timeout_ms?: bigint | number | null
   /** Terminate after this wall-clock duration. */
-  max_duration_ms?: bigint | null
+  max_duration_ms?: bigint | number | null
   /** Terminate after this many output bytes, retaining all of them. */
   output_byte_budget?: bigint | null
   /** Initial terminal rows. */
   rows?: number | null
   /** Recorder readiness deadline. */
-  startup_timeout_ms?: bigint | null
+  startup_timeout_ms?: bigint | number | null
   /** Visual profile committed into the session; legacy ambient defaults when absent. */
   visual_profile?: VisualProfile | null
 }
@@ -2573,9 +2573,9 @@ export interface OriginalLaunchOptions {
   /** Exact initial grid. */
   grid?: CellGrid | null
   /** Terminate after this long without input, output, or control activity. */
-  idle_timeout_ms?: bigint | null
+  idle_timeout_ms?: bigint | number | null
   /** Terminate after this wall-clock duration. */
-  max_duration_ms?: bigint | null
+  max_duration_ms?: bigint | number | null
   /** Terminate after this many output bytes, retaining all of them. */
   output_byte_budget?: bigint | null
   /** Acquisition and recorder startup deadline. */
@@ -3116,7 +3116,7 @@ export interface ReactionSpec {
   /** Presented-state hash the screen must leave; absent means the state at admission. */
   changed_from?: string | null
   /** How long to wait for a reaction. */
-  timeout_ms?: bigint | null
+  timeout_ms?: bigint | number | null
 }
 
 /** First invalid tail encountered during prefix recovery. */
@@ -3273,13 +3273,13 @@ export interface RestartConfiguration {
   /** New durability mode, absent to keep. */
   durability?: RestartDurability | null
   /** Bounded durability interval override. */
-  durability_max_interval_ms?: bigint | null
+  durability_max_interval_ms?: bigint | number | null
   /** Bounded durability byte override. */
   durability_max_uncommitted_bytes?: bigint | null
   /** New inactivity limit. */
-  idle_timeout_ms?: bigint | null
+  idle_timeout_ms?: bigint | number | null
   /** New wall-clock duration limit. */
-  max_duration_ms?: bigint | null
+  max_duration_ms?: bigint | number | null
   /** New output budget. */
   output_byte_budget?: bigint | null
   /** New provenance collection mode. */
@@ -4219,7 +4219,7 @@ export interface SendSpec {
   /** Human-readable intent retained with input operations. */
   intent?: string | null
   /** Delay between input atoms. */
-  pace_ms?: bigint | null
+  pace_ms?: bigint | number | null
   /** Terminating-frame projection. */
   projection?: ProjectionSpec | null
   /** Report presented-screen changes across the whole send. */

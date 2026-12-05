@@ -288,6 +288,7 @@ pub struct RestartConfiguration {
     /// New durability mode, absent to keep.
     pub durability: Option<RestartDurability>,
     /// Bounded durability interval override.
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub durability_max_interval_ms: Option<u64>,
     /// Bounded durability byte override.
     pub durability_max_uncommitted_bytes: Option<u64>,
@@ -300,10 +301,12 @@ pub struct RestartConfiguration {
     /// Clear the output budget rather than keeping it.
     pub clear_output_byte_budget: bool,
     /// New wall-clock duration limit.
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub max_duration_ms: Option<u64>,
     /// Clear the wall-clock limit.
     pub clear_max_duration: bool,
     /// New inactivity limit.
+    #[schemars(extend("x-termtrace-safe-number" = true))]
     pub idle_timeout_ms: Option<u64>,
     /// Clear the inactivity limit.
     pub clear_idle_timeout: bool,
