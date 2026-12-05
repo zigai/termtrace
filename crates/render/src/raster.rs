@@ -228,9 +228,23 @@ fn scaled_pixels(base: u16, scale: f32) -> Result<u16> {
 }
 
 fn pixel_span(origin: i32, extent: u32, limit: u32) -> Option<(usize, usize, usize)> {
+    return pixel_span_clipped(origin, extent, limit, None);
+}
+
+fn pixel_span_clipped(
+    origin: i32,
+    extent: u32,
+    limit: u32,
+    bounds: Option<(i32, i32)>,
+) -> Option<(usize, usize, usize)> {
     let end = origin.saturating_add(i32::try_from(extent).ok()?);
-    let start = origin.max(0);
-    let end = end.min(i32::try_from(limit).ok()?);
+    let limit = i32::try_from(limit).ok()?;
+    let (min_bound, max_bound) = match bounds {
+        Some((band_top, band_bottom)) => (band_top.max(0), band_bottom.min(limit)),
+        None => (0, limit),
+    };
+    let start = origin.max(min_bound);
+    let end = end.min(max_bound);
 
     if end <= start {
         return None;
@@ -262,14 +276,24 @@ fn blend_pixel(pixel: &mut [u8], color: Rgb, alpha: u32) {
     *coverage = narrow(alpha + div255(u32::from(*coverage) * inverse));
 }
 
-fn blend_mask(pixmap: &mut Pixmap, mask: &GlyphMask, left: i32, top: i32, color: Rgb, opacity: u8) {
+fn blend_mask(
+    pixmap: &mut Pixmap,
+    mask: &GlyphMask,
+    left: i32,
+    top: i32,
+    color: Rgb,
+    opacity: u8,
+    y_bounds: Option<(i32, i32)>,
+) {
     let width = pixmap.width();
     let height = pixmap.height();
     let Some((skip_x, destination_x, length_x)) = pixel_span(left, mask.width, width) else {
         return;
     };
 
-    let Some((skip_y, destination_y, length_y)) = pixel_span(top, mask.height, height) else {
+    let Some((skip_y, destination_y, length_y)) =
+        pixel_span_clipped(top, mask.height, height, y_bounds)
+    else {
         return;
     };
 
@@ -336,16 +360,48 @@ fn fill_opaque_rect(pixmap: &mut Pixmap, left: i32, top: i32, right: i32, bottom
     }
 }
 
+fn fill_decoration_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    band: Option<(i32, i32)>,
+    paint: &Paint<'_>,
+) {
+    let (top, clamped_height) = if let Some((band_top, band_bottom)) = band {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "band coordinates come from validated pixmap dimensions"
+        )]
+        let (band_top, band_bottom) = (band_top as f32, band_bottom as f32);
+        let top = y.max(band_top);
+        let bottom = (y + height).min(band_bottom);
+        (top, bottom - top)
+    } else {
+        (y, height)
+    };
+
+    if clamped_height <= 0.0 {
+        return;
+    }
+
+    if let Some(rect) = Rect::from_xywh(x, top, width, clamped_height) {
+        pixmap.fill_rect(rect, paint, Transform::identity(), None);
+    }
+}
+
 struct GridRenderer<'state> {
     state: &'state SemanticState,
     faces: &'static ParsedFaces,
     font_set: &'static SemanticFontSet,
     scale: f32,
     cell_height: i32,
+    clip_rows: bool,
 }
 
 impl<'state> GridRenderer<'state> {
-    fn new(state: &'state SemanticState, scale: f32) -> Result<Self> {
+    fn new(state: &'state SemanticState, scale: f32, clip_rows: bool) -> Result<Self> {
         static FACES: LazyLock<ParsedFaces> = LazyLock::new(ParsedFaces::new);
 
         return Ok(Self {
@@ -354,7 +410,43 @@ impl<'state> GridRenderer<'state> {
             font_set: semantic_font_set()?,
             scale,
             cell_height: i32::from(scaled_pixels(SEMANTIC_CELL_HEIGHT, scale)?),
+            clip_rows,
         });
+    }
+
+    fn row_band(&self, row: u16, pixmap_height: u32) -> Option<(i32, i32)> {
+        if row >= self.state.rows {
+            return None;
+        }
+
+        let top = whole_i32(self.row_y(row))?;
+        let max_height = i32::try_from(pixmap_height).unwrap_or(i32::MAX);
+        let mut bottom = top.saturating_add(self.cell_height).min(max_height);
+
+        if row.saturating_add(1) < self.state.rows
+            && let Some(next_top) = whole_i32(self.row_y(row.saturating_add(1)))
+        {
+            bottom = bottom.min(next_top);
+        }
+
+        if bottom <= top {
+            return None;
+        }
+        return Some((top, bottom));
+    }
+
+    fn clip_band(&self, row: u16, pixmap_height: u32) -> Option<(i32, i32)> {
+        if !self.clip_rows {
+            return None;
+        }
+        return self.row_band(row, pixmap_height);
+    }
+
+    fn decoration_y(&self, row_y: f32, base_offset: f32, thickness: f32) -> f32 {
+        if self.scale <= 1.0 {
+            return row_y + (base_offset * self.scale).round();
+        }
+        return row_y + base_offset * self.scale - thickness / 2.0;
     }
 
     fn colors(&self, cell: &CellState) -> (Rgb, Rgb) {
@@ -405,12 +497,11 @@ impl<'state> GridRenderer<'state> {
     }
 
     fn fill_backgrounds(&self, pixmap: &mut Pixmap, row: &RowState) {
-        let Some(top) = whole_i32(self.row_y(row.row)) else {
+        let Some((top, bottom)) = self.row_band(row.row, pixmap.height()) else {
             return;
         };
-        let bottom = top.saturating_add(self.cell_height);
-        let mut run: Option<(i32, i32, Rgb)> = None;
 
+        let mut run: Option<(i32, i32, Rgb)> = None;
         for cell in row.cells.iter() {
             let Some(span) = self.span(cell.wide_kind) else {
                 continue;
@@ -453,6 +544,7 @@ impl<'state> GridRenderer<'state> {
 
     fn draw_text(&self, pixmap: &mut Pixmap, row: &RowState) -> Result<()> {
         let row_y = self.row_y(row.row);
+        let y_bounds = self.clip_band(row.row, pixmap.height());
 
         for cell in row.cells.iter() {
             if cell.style.invisible || cell.grapheme.is_empty() || cell.grapheme == " " {
@@ -472,6 +564,7 @@ impl<'state> GridRenderer<'state> {
                 (self.cell_x(cell.column), row_y),
                 (foreground, opacity),
                 anti_alias,
+                y_bounds,
             )?;
         }
 
@@ -485,6 +578,7 @@ impl<'state> GridRenderer<'state> {
         (cell_x, row_y): (f32, f32),
         (color, opacity): (Rgb, u8),
         anti_alias: bool,
+        y_bounds: Option<(i32, i32)>,
     ) -> Result<()> {
         let role = select_font_role(self.font_set, &cell.style, &cell.grapheme);
         let (base_size, base_line) = font_geometry(role);
@@ -507,6 +601,7 @@ impl<'state> GridRenderer<'state> {
                     origin_y.saturating_add(mask.y_off),
                     color,
                     opacity,
+                    y_bounds,
                 );
             }
         }
@@ -517,6 +612,8 @@ impl<'state> GridRenderer<'state> {
     fn draw_decorations(&self, pixmap: &mut Pixmap, row: &RowState) {
         let scale = self.scale;
         let row_y = self.row_y(row.row);
+        let band = self.clip_band(row.row, pixmap.height());
+        let thickness = (1.0 * scale).round().max(1.0);
 
         for cell in row.cells.iter() {
             if cell.style.underline == 0 && !cell.style.strikethrough && !cell.style.overline {
@@ -547,31 +644,48 @@ impl<'state> GridRenderer<'state> {
 
             match cell.style.underline {
                 1 => {
-                    let y = row_y + (23.0 * scale).round();
-
-                    if let Some(rect) =
-                        Rect::from_xywh(cell_x, y, span, (1.0 * scale).round().max(1.0))
-                    {
-                        pixmap.fill_rect(rect, &u_paint, Transform::identity(), None);
-                    }
+                    let y = self.decoration_y(row_y, 23.0, thickness);
+                    fill_decoration_rect(pixmap, cell_x, y, span, thickness, band, &u_paint);
                 }
                 2 => {
-                    let y1 = row_y + (21.0 * scale).round();
-                    let y2 = row_y + (23.0 * scale).round();
-                    let h = (1.0 * scale).round().max(1.0);
-
-                    if let Some(rect) = Rect::from_xywh(cell_x, y1, span, h) {
-                        pixmap.fill_rect(rect, &u_paint, Transform::identity(), None);
-                    }
-
-                    if let Some(rect) = Rect::from_xywh(cell_x, y2, span, h) {
-                        pixmap.fill_rect(rect, &u_paint, Transform::identity(), None);
-                    }
+                    let y1 = self.decoration_y(row_y, 21.0, thickness);
+                    let y2 = self.decoration_y(row_y, 23.0, thickness);
+                    fill_decoration_rect(pixmap, cell_x, y1, span, thickness, band, &u_paint);
+                    fill_decoration_rect(pixmap, cell_x, y2, span, thickness, band, &u_paint);
                 }
                 3 => {
-                    let y = row_y + (22.0 * scale).round();
-                    let upper_y = y - 1.0 * scale;
-                    let lower_y = y + 1.0 * scale;
+                    let mut y = row_y + (22.0 * scale).round();
+                    let mut upper_y = y - 1.0 * scale;
+                    let mut lower_y = y + 1.0 * scale;
+
+                    if let Some((band_top, band_bottom)) = band {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "band coordinates come from validated pixmap dimensions"
+                        )]
+                        let (band_top, band_bottom) = (band_top as f32, band_bottom as f32);
+                        let half = thickness / 2.0;
+                        let min_y = band_top + half;
+                        let max_y = band_bottom - half;
+
+                        if min_y > max_y {
+                            fill_decoration_rect(
+                                pixmap,
+                                cell_x,
+                                band_top,
+                                span,
+                                band_bottom - band_top,
+                                band,
+                                &u_paint,
+                            );
+                            continue;
+                        }
+
+                        y = y.clamp(min_y, max_y);
+                        upper_y = upper_y.clamp(min_y, max_y);
+                        lower_y = lower_y.clamp(min_y, max_y);
+                    }
+
                     let mut pb = PathBuilder::new();
                     pb.move_to(cell_x, y);
 
@@ -586,35 +700,35 @@ impl<'state> GridRenderer<'state> {
 
                     if let Some(path) = pb.finish() {
                         let stroke = Stroke {
-                            width: (1.0 * scale).round().max(1.0),
+                            width: thickness,
                             ..Stroke::default()
                         };
                         pixmap.stroke_path(&path, &u_paint, &stroke, Transform::identity(), None);
                     }
                 }
                 4 => {
-                    let y = row_y + (23.0 * scale).round();
-                    let h = (1.0 * scale).round().max(1.0);
+                    let y = self.decoration_y(row_y, 23.0, thickness);
                     let mut start = cell_x;
                     while start < cell_x + span {
-                        if let Some(rect) = Rect::from_xywh(start, y, 1.0 * scale, h) {
-                            pixmap.fill_rect(rect, &u_paint, Transform::identity(), None);
-                        }
+                        fill_decoration_rect(
+                            pixmap,
+                            start,
+                            y,
+                            1.0 * scale,
+                            thickness,
+                            band,
+                            &u_paint,
+                        );
 
                         start += 3.0 * scale;
                     }
                 }
                 5 => {
-                    let y = row_y + (23.0 * scale).round();
-                    let h = (1.0 * scale).round().max(1.0);
+                    let y = self.decoration_y(row_y, 23.0, thickness);
                     let mut start = cell_x;
                     while start < cell_x + span {
                         let dash_w = (4.0 * scale).min(cell_x + span - start);
-
-                        if let Some(rect) = Rect::from_xywh(start, y, dash_w, h) {
-                            pixmap.fill_rect(rect, &u_paint, Transform::identity(), None);
-                        }
-
+                        fill_decoration_rect(pixmap, start, y, dash_w, thickness, band, &u_paint);
                         start += 6.0 * scale;
                     }
                 }
@@ -625,24 +739,16 @@ impl<'state> GridRenderer<'state> {
                 let mut s_paint = Paint::default();
                 s_paint.set_color_rgba8(fg_color.r, fg_color.g, fg_color.b, opacity);
 
-                let y = row_y + (14.0 * scale).round();
-
-                if let Some(rect) = Rect::from_xywh(cell_x, y, span, (1.0 * scale).round().max(1.0))
-                {
-                    pixmap.fill_rect(rect, &s_paint, Transform::identity(), None);
-                }
+                let y = self.decoration_y(row_y, 14.0, thickness);
+                fill_decoration_rect(pixmap, cell_x, y, span, thickness, band, &s_paint);
             }
 
             if cell.style.overline {
                 let mut o_paint = Paint::default();
                 o_paint.set_color_rgba8(fg_color.r, fg_color.g, fg_color.b, opacity);
 
-                let y = row_y + (1.0 * scale).round();
-
-                if let Some(rect) = Rect::from_xywh(cell_x, y, span, (1.0 * scale).round().max(1.0))
-                {
-                    pixmap.fill_rect(rect, &o_paint, Transform::identity(), None);
-                }
+                let y = self.decoration_y(row_y, 1.0, thickness);
+                fill_decoration_rect(pixmap, cell_x, y, span, thickness, band, &o_paint);
             }
         }
     }
@@ -665,6 +771,16 @@ impl<'state> GridRenderer<'state> {
 
         let is_wide_tail = state.cursor.wide_tail == Some(true);
         let col = if is_wide_tail { col.saturating_sub(1) } else { col };
+        let Some(cell) = state
+            .grid
+            .iter()
+            .find(|r| return r.row == row)
+            .and_then(|r| return r.cells.iter().find(|c| return c.column == col))
+        else {
+            return Ok(());
+        };
+
+        let band = self.clip_band(row, pixmap.height());
         let x = self.cell_x(col);
         let y = self.row_y(row);
         let cursor_color = state.colors.cursor.unwrap_or(state.colors.foreground);
@@ -675,59 +791,69 @@ impl<'state> GridRenderer<'state> {
             CursorStyle::Bar => {
                 let w = (2.0 * scale).round().max(1.0);
                 let h = f32::from(SEMANTIC_CELL_HEIGHT) * scale;
-
-                if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-                    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-                }
+                fill_decoration_rect(pixmap, x, y, w, h, band, &paint);
             }
             CursorStyle::Underline => {
                 let w = f32::from(SEMANTIC_CELL_WIDTH) * scale;
                 let h = (2.0 * scale).round().max(1.0);
                 let cur_y = y + (22.0 * scale).round();
-
-                if let Some(rect) = Rect::from_xywh(x, cur_y, w, h) {
-                    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-                }
+                fill_decoration_rect(pixmap, x, cur_y, w, h, band, &paint);
             }
             CursorStyle::Block => {
-                let w = if is_wide_tail {
+                let w = if is_wide_tail || cell.wide_kind == WideKind::Wide {
                     f32::from(SEMANTIC_CELL_WIDTH) * 2.0 * scale
                 } else {
                     f32::from(SEMANTIC_CELL_WIDTH) * scale
                 };
 
                 let h = f32::from(SEMANTIC_CELL_HEIGHT) * scale;
+                fill_decoration_rect(pixmap, x, y, w, h, band, &paint);
 
-                if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-                    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-                }
-
-                if let Some(row_state) = state.grid.iter().find(|r| return r.row == row)
-                    && let Some(cell) = row_state.cells.iter().find(|c| return c.column == col)
-                    && !cell.grapheme.is_empty()
-                    && !cell.style.invisible
-                {
+                if !cell.grapheme.is_empty() && !cell.style.invisible {
+                    let (_, cell_background) = self.colors(cell);
+                    let opacity = if cell.style.faint { 153 } else { u8::MAX };
+                    let anti_alias = !is_terminal_graphic(&cell.grapheme);
                     self.draw_glyphs(
                         pixmap,
                         cell,
                         (x, y),
-                        (state.colors.background, u8::MAX),
-                        true,
+                        (cell_background, opacity),
+                        anti_alias,
+                        band,
                     )?;
                 }
             }
             CursorStyle::HollowBlock => {
-                let w = (f32::from(SEMANTIC_CELL_WIDTH) * scale) - 1.0;
-                let h = (f32::from(SEMANTIC_CELL_HEIGHT) * scale) - 1.0;
+                let stroke_width = (1.0 * scale).round().max(1.0);
+                let inset = stroke_width / 2.0;
+                let cell_w = f32::from(SEMANTIC_CELL_WIDTH) * scale;
+                let cell_h = band.map_or_else(
+                    || return f32::from(SEMANTIC_CELL_HEIGHT) * scale,
+                    |(top, bottom)| {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "band coordinates come from validated pixmap dimensions"
+                        )]
+                        return (bottom - top) as f32;
+                    },
+                );
 
-                if let Some(rect) = Rect::from_xywh(x + 0.5, y + 0.5, w, h) {
+                let w = cell_w - stroke_width;
+                let h = cell_h - stroke_width;
+
+                if w > 0.0
+                    && h > 0.0
+                    && let Some(rect) = Rect::from_xywh(x + inset, y + inset, w, h)
+                {
                     let stroke = Stroke {
-                        width: 1.0,
+                        width: stroke_width,
                         ..Stroke::default()
                     };
 
                     let path = PathBuilder::from_rect(rect);
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                } else {
+                    fill_decoration_rect(pixmap, x, y, cell_w, cell_h, band, &paint);
                 }
             }
         }
@@ -751,8 +877,9 @@ fn render_grid_into(
     state: &SemanticState,
     scale: f32,
     background: Rgb,
+    clip_rows: bool,
 ) -> Result<()> {
-    let renderer = GridRenderer::new(state, scale)?;
+    let renderer = GridRenderer::new(state, scale, clip_rows)?;
 
     pixmap.fill(Color::from_rgba8(
         background.r,
@@ -783,6 +910,7 @@ fn render_grid_direct(
         state,
         scale,
         opaque_background.unwrap_or(state.colors.background),
+        true,
     )?;
     return Ok(pixmap);
 }
@@ -793,6 +921,8 @@ pub struct DirectRasterSurface {
     scale: f32,
     background: Rgb,
     state_background: Rgb,
+    state_cols: u16,
+    state_rows: u16,
 }
 
 impl DirectRasterSurface {
@@ -823,6 +953,8 @@ impl DirectRasterSurface {
             scale,
             background: opaque_background.unwrap_or(state.colors.background),
             state_background: state.colors.background,
+            state_cols: state.cols,
+            state_rows: state.rows,
         });
     }
 
@@ -835,10 +967,8 @@ impl DirectRasterSurface {
     /// Returns an error when the state's geometry or default background differs from the
     /// state the surface was created with.
     pub fn redraw_rows(&mut self, state: &SemanticState, rows: &[u16]) -> Result<()> {
-        let (width, height) = surface_size(state.cols, state.rows, self.scale)?;
-
-        if width > self.pixmap.width()
-            || height > self.pixmap.height()
+        if state.cols != self.state_cols
+            || state.rows != self.state_rows
             || state.colors.background != self.state_background
         {
             return Err(render_error(
@@ -846,21 +976,14 @@ impl DirectRasterSurface {
             ));
         }
 
-        let renderer = GridRenderer::new(state, self.scale)?;
+        let renderer = GridRenderer::new(state, self.scale, true)?;
         let right = i32::try_from(self.pixmap.width()).unwrap_or(i32::MAX);
 
         for row in rows {
-            let Some(top) = whole_i32(renderer.row_y(*row)) else {
+            let Some((top, bottom)) = renderer.row_band(*row, self.pixmap.height()) else {
                 continue;
             };
-            fill_opaque_rect(
-                &mut self.pixmap,
-                0,
-                top,
-                right,
-                top.saturating_add(renderer.cell_height),
-                self.background,
-            );
+            fill_opaque_rect(&mut self.pixmap, 0, top, right, bottom, self.background);
 
             if let Some(row_state) = state
                 .grid
@@ -896,10 +1019,14 @@ impl DirectRasterSurface {
 }
 
 fn needs_svg_shaping(state: &SemanticState) -> Result<bool> {
-    let renderer = GridRenderer::new(state, 1.0)?;
+    let renderer = GridRenderer::new(state, 1.0, false)?;
 
     for row in &state.grid {
         for cell in row.cells.iter() {
+            if cell.style.underline > 2 {
+                return Ok(true);
+            }
+
             if cell.style.invisible || cell.grapheme.is_empty() || cell.grapheme == " " {
                 continue;
             }
@@ -1196,7 +1323,7 @@ fn render_supersampled_direct(
 ) -> Result<Pixmap> {
     let (width, height) = surface_size(canvas_cols, canvas_rows, 2.0)?;
     let mut intermediate = take_intermediate_surface(width, height)?;
-    render_grid_into(&mut intermediate, state, 2.0, background)?;
+    render_grid_into(&mut intermediate, state, 2.0, background, false)?;
     return downscale_intermediate(intermediate, true);
 }
 
@@ -1465,5 +1592,127 @@ mod tests {
             .expect("redraw rows");
         let expected = render_grid_direct(&after, 6, 4, 1.0, None).expect("render after");
         assert_eq!(surface.rgba(), expected.data());
+    }
+
+    #[test]
+    fn redraw_rows_rejects_smaller_or_changed_state_geometry() {
+        let mut before_vt = GhosttyVt::new(6, 4, 0).expect("create terminal");
+        before_vt.write(b"row0\r\nrow1\r\nrow2\r\nrow3");
+        let before = before_vt.snapshot().expect("snapshot before");
+        let mut smaller_vt = GhosttyVt::new(4, 2, 0).expect("create smaller terminal");
+        smaller_vt.write(b"row0\r\nrow1");
+        let smaller = smaller_vt.snapshot().expect("snapshot smaller");
+
+        let mut surface =
+            DirectRasterSurface::new(&before, 6, 4, 1.0, None).expect("create surface");
+        let error = surface
+            .redraw_rows(&smaller, &[0, 1])
+            .expect_err("smaller state geometry must be rejected");
+        assert!(
+            error.to_string().contains("geometry"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn fractional_scale_redraw_rows_matches_full_render() {
+        let mut vt = GhosttyVt::new(10, 6, 0).expect("create terminal");
+        vt.write(
+            concat!(
+                "\x1b[4:1msingle\x1b[0m \x1b[4:2mdbl\x1b[0m\r\n",
+                "\x1b[4:3mcurly\x1b[0m \x1b[9mstrike\x1b[0m\r\n",
+                "\x1b[53mover\x1b[0m \x1b[4:4mdot\x1b[0m\r\n",
+                "\x1b[4:5mdash\x1b[0m\r\n",
+                "plain"
+            )
+            .as_bytes(),
+        );
+        let mut before = vt.snapshot().expect("snapshot before");
+        with_cursor(&mut before, 1, 0);
+
+        vt.write(b"\x1b[2;1H\x1b[4:1mUPDATED\x1b[0m\x1b[4;1H\x1b[48;2;20;80;140mBG\x1b[0m");
+        let mut after = vt.snapshot().expect("snapshot after");
+        after.cursor.visible = true;
+        after.cursor.in_viewport = true;
+        after.cursor.column = Some(2);
+        after.cursor.row = Some(4);
+        after.cursor.wide_tail = Some(false);
+        after.cursor.style = CursorStyle::Underline;
+
+        for scale in [0.1_f32, 0.35, 0.7] {
+            let mut surface =
+                DirectRasterSurface::new(&before, 10, 6, scale, None).expect("create surface");
+            surface
+                .redraw_rows(&after, &[0, 1, 3, 4])
+                .expect("redraw fractional scale rows");
+            let expected =
+                render_grid_direct(&after, 10, 6, scale, None).expect("full fractional render");
+            assert_eq!(
+                surface.rgba(),
+                expected.data(),
+                "fractional scale {scale} redraw differs from full render"
+            );
+        }
+    }
+
+    #[test]
+    fn supersampled_direct_matches_svg_on_decorations_styles_colors_and_cursors() {
+        let mut vt = GhosttyVt::new(24, 5, 0).expect("create terminal");
+        vt.write(
+            concat!(
+                "\x1b[1mB\x1b[0m \x1b[3mI\x1b[0m \x1b[1;3mBI\x1b[0m ",
+                "\x1b[38;2;220;80;40;48;2;20;40;60mC\x1b[0m\r\n",
+                "\x1b[58;2;255;0;255;4:1mu1\x1b[0m ",
+                "\x1b[4:2mu2\x1b[0m ",
+                "\x1b[9mst\x1b[0m ",
+                "\x1b[53mov\x1b[0m\r\n",
+                "\x1b[2;38;2;180;200;220mfaint\x1b[0m \x1b[7minv\x1b[0m\r\n",
+                "cursor target"
+            )
+            .as_bytes(),
+        );
+
+        for style in [
+            CursorStyle::Bar,
+            CursorStyle::Underline,
+            CursorStyle::Block,
+            CursorStyle::HollowBlock,
+        ] {
+            let mut state = vt.snapshot().expect("snapshot");
+            state.cursor.visible = true;
+            state.cursor.in_viewport = true;
+            state.cursor.column = Some(2);
+            state.cursor.row = Some(3);
+            state.cursor.wide_tail = Some(false);
+            state.cursor.style = style;
+            assert!(
+                !needs_svg_shaping(&state).expect("eligibility"),
+                "eligible cells should use direct Supersampled2x"
+            );
+            let direct =
+                render_supersampled_direct(&state, state.cols, state.rows, state.colors.background)
+                    .expect("direct supersampled");
+
+            let svg = render_svg_scene(&state, state.cols, state.rows, false).expect("svg scene");
+            let svg_pixmap = rasterize_svg_pixmap(
+                &svg,
+                SemanticRasterProfile::Supersampled2x,
+                Some(state.colors.background),
+            )
+            .expect("svg supersampled");
+            assert_eq!(direct.width(), svg_pixmap.width());
+            assert_eq!(direct.height(), svg_pixmap.height());
+            let max_channel_diff = direct
+                .data()
+                .iter()
+                .zip(svg_pixmap.data())
+                .map(|(a, b)| return a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_channel_diff <= 4,
+                "cursor {style:?}: direct vs SVG max channel diff = {max_channel_diff}"
+            );
+        }
     }
 }
