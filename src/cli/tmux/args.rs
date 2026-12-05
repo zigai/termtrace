@@ -48,9 +48,6 @@ pub(in crate::cli) enum TmuxSubcommand {
     Scope(TmuxScopeArgs),
     /// Run one pane command through a full Termtrace-owned PTY recording.
     Run(TmuxRunArgs),
-    /// Restore the exact tmux launch semantics inside the recorded PTY.
-    #[command(hide = true)]
-    ExecPane(TmuxExecPaneArgs),
     /// Enforce the configured coverage policy for one newly created pane.
     #[command(hide = true)]
     Guard(TmuxGuardArgs),
@@ -131,7 +128,6 @@ impl TmuxConnectionArgs {
 impl TmuxSetupArgs {
     pub(super) fn request(self) -> SetupRequest {
         return SetupRequest {
-            launch_hook: self.launch_hook,
             profile_mode: self.ghostty_profile.into(),
             ghostty_config: self.ghostty_config,
             coverage: self.coverage.into(),
@@ -156,7 +152,6 @@ impl TmuxSetupArgs {
 impl From<TmuxRunArgs> for PaneRunRequest {
     fn from(arguments: TmuxRunArgs) -> Self {
         return Self {
-            pane_launch: arguments.pane_launch,
             force: arguments.force,
             shell_command: arguments.shell_command,
             command: arguments.command,
@@ -166,9 +161,6 @@ impl From<TmuxRunArgs> for PaneRunRequest {
 
 #[derive(Clone, Debug, Args)]
 pub(in crate::cli) struct TmuxSetupArgs {
-    /// Intercept every launch and respawn; requires the supplied tmux launch-hook patch.
-    #[arg(long)]
-    pub(in crate::cli) launch_hook: bool,
     /// Managed Termtrace state root; defaults to the normal per-user state root.
     #[arg(long)]
     pub(in crate::cli) output_root: Option<PathBuf>,
@@ -399,9 +391,6 @@ pub(in crate::cli) struct TmuxScopeArgs {
 
 #[derive(Debug, Args)]
 pub(in crate::cli) struct TmuxRunArgs {
-    /// Arguments were supplied by the optional tmux pre-exec hook.
-    #[arg(long, hide = true, conflicts_with_all = ["force", "shell_command"])]
-    pub(in crate::cli) pane_launch: bool,
     /// Record the saved default command even when the pane is outside the managed scope.
     #[arg(long, conflicts_with_all = ["shell_command", "command"])]
     pub(in crate::cli) force: bool,
@@ -412,12 +401,6 @@ pub(in crate::cli) struct TmuxRunArgs {
 
     /// Exact executable and arguments; omission restores tmux's saved default.
     #[arg(last = true, allow_hyphen_values = true)]
-    pub(in crate::cli) command: Vec<OsString>,
-}
-
-#[derive(Debug, Args)]
-pub(in crate::cli) struct TmuxExecPaneArgs {
-    #[arg(last = true, required = true, num_args = 2.., allow_hyphen_values = true)]
     pub(in crate::cli) command: Vec<OsString>,
 }
 

@@ -823,7 +823,6 @@ mod tests {
             new_server: true,
             client: TmuxClient::new(PathBuf::from("tmux"), TmuxSocket::Default),
             setup: SetupRequest {
-                launch_hook: false,
                 profile_mode: GhosttyProfileMode::Off,
                 ghostty_config: None,
                 coverage: TmuxRecordingCoverage::Warn,

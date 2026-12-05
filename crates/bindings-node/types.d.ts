@@ -5263,8 +5263,6 @@ export interface TmuxRecordConfiguration {
   ghostty_config?: Base64Bytes | null
   /** Existing integration's Ghostty capture policy. */
   ghostty_profile?: TmuxGhosttyProfile
-  /** Use the existing patched pane-launch hook. */
-  launch_hook?: boolean
   /** Unique aggregate name, validated by the existing tmux store. */
   name?: string
   /** Start a new isolated server; false enables an existing selected server. */

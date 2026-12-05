@@ -24,10 +24,6 @@ pub const OUTPUT_ROOT: &str = "@termtrace-output-root";
 pub const ORIGINAL_COMMAND: &str = "@termtrace-original-default-command";
 /// Global: saved `default-shell`.
 pub const ORIGINAL_SHELL: &str = "@termtrace-original-default-shell";
-/// Global: whether the patched launch hook is used.
-pub const LAUNCH_HOOK: &str = "@termtrace-launch-hook";
-/// Global: saved `pane-launch-command`.
-pub const ORIGINAL_LAUNCH_HOOK: &str = "@termtrace-original-pane-launch-command";
 /// Global: Ghostty profile policy.
 pub const PROFILE_MODE: &str = "@termtrace-ghostty-profile";
 /// Global: Ghostty configuration path.
@@ -89,8 +85,6 @@ pub const RESERVED: &[&str] = &[
     OUTPUT_ROOT,
     ORIGINAL_COMMAND,
     ORIGINAL_SHELL,
-    LAUNCH_HOOK,
-    ORIGINAL_LAUNCH_HOOK,
     PROFILE_MODE,
     GHOSTTY_CONFIG,
     COVERAGE,

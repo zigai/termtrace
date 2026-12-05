@@ -4785,7 +4785,6 @@ class TmuxRecordConfiguration(TypedDict):
     explicit_only: bool
     ghostty_config: Base64Bytes | None
     ghostty_profile: TmuxGhosttyProfile
-    launch_hook: bool
     name: str
     new_server: bool
     panes: list[Base64Bytes]
@@ -4806,7 +4805,6 @@ class TmuxRecordConfigurationInput(TypedDict):
     explicit_only: NotRequired[bool]
     ghostty_config: NotRequired[Base64Bytes | None]
     ghostty_profile: NotRequired[TmuxGhosttyProfile]
-    launch_hook: NotRequired[bool]
     name: NotRequired[str]
     new_server: NotRequired[bool]
     panes: NotRequired[list[Base64Bytes]]

@@ -4,7 +4,6 @@ use tempfile::TempDir;
 
 fn request() -> SetupRequest {
     return SetupRequest {
-        launch_hook: false,
         profile_mode: GhosttyProfileMode::Off,
         ghostty_config: None,
         coverage: TmuxRecordingCoverage::Warn,

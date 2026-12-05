@@ -16,57 +16,8 @@ use std::{
     fmt::{self, Write as _},
     os::unix::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     str::FromStr,
 };
-
-/// Option the supplied tmux launch-hook patch adds.
-pub const LAUNCH_HOOK_OPTION: &str = "pane-launch-command";
-
-/// Whether the tmux at `executable` has the launch-hook patch.
-///
-/// Starts a server with no configuration on `socket`; tmux stops it as soon as the probe
-/// disconnects because it holds no sessions. The caller owns and removes the socket's
-/// directory.
-///
-/// # Errors
-/// Returns [`Error::Tmux`] when tmux cannot run or fails for another reason.
-pub fn launch_hook_supported(executable: &Path, socket: &Path) -> Result<bool> {
-    let output = Command::new(executable)
-        .arg("-S")
-        .arg(socket)
-        .args([
-            "-f",
-            "/dev/null",
-            "start-server",
-            ";",
-            "show-options",
-            "-gv",
-        ])
-        .arg(LAUNCH_HOOK_OPTION)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            return Error::Tmux(format!(
-                "could not run tmux executable {}: {error}",
-                executable.display()
-            ));
-        })?;
-
-    if output.status.success() {
-        return Ok(true);
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("invalid option") {
-        return Ok(false);
-    }
-    return Err(Error::Tmux(format!(
-        "tmux command failed with {}: {}",
-        output.status,
-        stderr.trim()
-    )));
-}
 
 /// Ghostty profile capture policy for new panes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,8 +97,6 @@ impl PaneRetention {
 /// Requested integration settings before validation.
 #[derive(Clone, Debug)]
 pub struct SetupRequest {
-    /// Use the patched `pane-launch-command` hook instead of `default-command`.
-    pub launch_hook: bool,
     /// Ghostty profile policy.
     pub profile_mode: GhosttyProfileMode,
     /// Ghostty configuration override.
@@ -173,8 +122,6 @@ pub struct SetupRequest {
 /// Validated integration settings with canonical paths.
 #[derive(Clone, Debug)]
 pub struct PreparedTmuxSetup {
-    /// Use the patched launch hook.
-    pub launch_hook: bool,
     /// Canonical Termtrace executable.
     pub termtrace: PathBuf,
     /// tmux executable used by wrappers and hooks.
@@ -275,7 +222,6 @@ impl PreparedTmuxSetup {
         )?;
 
         return Ok(Self {
-            launch_hook: request.launch_hook,
             termtrace: canonical(&executable)?,
             tmux,
             output_root: canonical(state_root)?,
@@ -305,7 +251,6 @@ impl PreparedTmuxSetup {
 
     /// Options [`Self::from_values`] reads.
     pub const OPTIONS: &'static [&'static str] = &[
-        options::LAUNCH_HOOK,
         options::TERMTRACE,
         options::TMUX,
         options::OUTPUT_ROOT,
@@ -327,7 +272,6 @@ impl PreparedTmuxSetup {
     /// Returns unread, missing, or malformed options.
     pub fn from_values(values: &OptionValues) -> Result<Self> {
         return Ok(Self {
-            launch_hook: values.option_text(options::LAUNCH_HOOK)? == "1",
             termtrace: PathBuf::from(OsStr::from_bytes(values.option(options::TERMTRACE)?)),
             tmux: PathBuf::from(OsStr::from_bytes(values.option(options::TMUX)?)),
             output_root: values
@@ -348,20 +292,10 @@ impl PreparedTmuxSetup {
         });
     }
 
-    /// Option naming the command tmux runs for new panes.
-    pub fn launch_option(&self) -> &'static str {
-        return if self.launch_hook { LAUNCH_HOOK_OPTION } else { "default-command" };
-    }
-
-    /// Pane wrapper installed in [`Self::launch_option`].
+    /// Pane wrapper installed as tmux's `default-command`.
     pub fn wrapper_command(&self) -> OsString {
         let mut command = self.env_prefix();
         command.extend_from_slice(b" tmux run -q");
-
-        if self.launch_hook {
-            command.extend_from_slice(b" --pane-launch -- \"$@\"");
-        }
-
         return OsString::from_vec(command);
     }
 
@@ -404,11 +338,6 @@ set-option -gF @termtrace-original-default-command \"#{default-command}\"\n\
 set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
 %endif\n",
         );
-
-        if self.launch_hook {
-            output.push_str("%if \"#{==:#{@termtrace-launch-hook},}\"\nset-option -gF @termtrace-original-pane-launch-command \"#{pane-launch-command}\"\n%endif\n");
-        }
-
         for (name, value) in self.option_values()? {
             writeln!(output, "set-option -gq {name} {}", config_quote(&value))
                 .map_err(config_format_error)?;
@@ -442,10 +371,6 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
         };
 
         return Ok(vec![
-            (
-                options::LAUNCH_HOOK,
-                if self.launch_hook { b"1".to_vec() } else { b"0".to_vec() },
-            ),
             (
                 options::TERMTRACE,
                 self.termtrace.as_os_str().as_bytes().to_vec(),
@@ -491,7 +416,7 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
             ),
             (options::SCOPE, self.scope.to_bytes()?),
             (options::VERSION, INTEGRATION_VERSION.as_bytes().to_vec()),
-            (self.launch_option(), self.wrapper_command().into_vec()),
+            ("default-command", self.wrapper_command().into_vec()),
         ]);
     }
 
@@ -508,12 +433,6 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
                 return Err(Error::invalid(format!(
                     "tmux recording is already configured with unsupported integration version {existing_version}"
                 )));
-            }
-
-            if (client.option_text(options::LAUNCH_HOOK)? == "1") != self.launch_hook {
-                return Err(Error::invalid(
-                    "disable the existing tmux integration before changing launch-hook mode",
-                ));
             }
 
             let previous = (
@@ -538,13 +457,6 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
         }
 
         let original_command = client.option("default-command")?;
-
-        let original_launch = if self.launch_hook {
-            Some(client.output(["show-options", "-gv", LAUNCH_HOOK_OPTION])?)
-        } else {
-            None
-        };
-
         let original_shell = client.option("default-shell")?;
         if original_shell.is_empty() {
             return Err(Error::invalid("tmux default-shell is empty"));
@@ -561,12 +473,7 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
         }
 
         let installed = self
-            .install(
-                client,
-                original_launch.as_deref(),
-                &original_command,
-                &original_shell,
-            )
+            .install(client, &original_command, &original_shell)
             .and_then(|()| return grandfather_current_panes(client))
             .and_then(|()| return client.run_shell_background(&self.watchdog_command()));
         if let Err(error) = installed {
@@ -585,16 +492,10 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
     fn install(
         &self,
         client: &TmuxClient,
-        original_launch: Option<&[u8]>,
         original_command: &[u8],
         original_shell: &[u8],
     ) -> Result<()> {
         let mut batch = CommandBatch::new();
-
-        if let Some(original) = original_launch {
-            batch.set_option(options::ORIGINAL_LAUNCH_HOOK, OsStr::from_bytes(original));
-        }
-
         batch.set_option(
             options::ORIGINAL_COMMAND,
             OsStr::from_bytes(original_command),
@@ -657,7 +558,7 @@ pub fn disable(client: &TmuxClient) -> Result<Disabled> {
 
     let expected = PreparedTmuxSetup::from_options(client)?;
 
-    if client.option(expected.launch_option())? != expected.wrapper_command().as_bytes() {
+    if client.option("default-command")? != expected.wrapper_command().as_bytes() {
         return Err(Error::invalid(
             "tmux launch command changed after Termtrace was enabled; refusing to overwrite it",
         ));
@@ -682,18 +583,8 @@ pub fn disable(client: &TmuxClient) -> Result<Disabled> {
 }
 
 fn remove(client: &TmuxClient, original_command: &[u8]) -> Result<()> {
-    let values = client.options(&[options::LAUNCH_HOOK, options::ORIGINAL_LAUNCH_HOOK])?;
-    let (launch_option, original) = if values.option_text(options::LAUNCH_HOOK)? == "1" {
-        (
-            LAUNCH_HOOK_OPTION,
-            values.option(options::ORIGINAL_LAUNCH_HOOK)?,
-        )
-    } else {
-        ("default-command", original_command)
-    };
-
     let mut batch = CommandBatch::new();
-    batch.set_option(launch_option, OsStr::from_bytes(original));
+    batch.set_option("default-command", OsStr::from_bytes(original_command));
 
     for (name, _) in reserved_hooks() {
         batch.unset_hook(name);
@@ -708,7 +599,7 @@ fn remove(client: &TmuxClient, original_command: &[u8]) -> Result<()> {
     }
 
     // A failure abandons the rest of its command list, so repeat each idempotent step alone.
-    client.set_option(launch_option, OsStr::from_bytes(original))?;
+    client.set_option("default-command", OsStr::from_bytes(original_command))?;
 
     // Removal continues past individual failures so every remaining hook and option is cleared.
     for (name, _) in reserved_hooks() {

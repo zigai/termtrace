@@ -23,7 +23,6 @@ fn watchdog_keeps_tmux_format_expressions_in_executable_paths() {
         .expect("executable permissions");
 
     let setup = PreparedTmuxSetup {
-        launch_hook: false,
         termtrace: executable.clone(),
         tmux: executable,
         output_root: root.clone(),

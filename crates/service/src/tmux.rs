@@ -204,7 +204,6 @@ impl TmuxService {
             client,
             command: options.command.into_iter().map(os).collect(),
             setup: SetupRequest {
-                launch_hook: options.launch_hook,
                 profile_mode: match options.ghostty_profile {
                     TmuxGhosttyProfile::Auto => GhosttyProfileMode::Auto,
                     TmuxGhosttyProfile::Required => GhosttyProfileMode::Required,

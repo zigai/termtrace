@@ -97,11 +97,6 @@
       "default": "auto",
       "description": "Existing integration's Ghostty capture policy."
     },
-    "launch_hook": {
-      "default": false,
-      "description": "Use the existing patched pane-launch hook.",
-      "type": "boolean"
-    },
     "name": {
       "default": "",
       "description": "Unique aggregate name, validated by the existing tmux store.",

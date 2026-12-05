@@ -20,8 +20,6 @@ pub struct TmuxRecordConfiguration {
     pub ghostty_config: Option<ByteString>,
     /// Existing integration's uncovered-pane policy.
     pub coverage: TmuxCoverage,
-    /// Use the existing patched pane-launch hook.
-    pub launch_hook: bool,
     /// Record only explicitly launched panes.
     pub explicit_only: bool,
     /// Initial session scope targets, resolved by the existing tmux service.
@@ -51,7 +49,6 @@ impl Default for TmuxRecordConfiguration {
             ghostty_profile: TmuxGhosttyProfile::Auto,
             ghostty_config: None,
             coverage: TmuxCoverage::Warn,
-            launch_hook: false,
             explicit_only: false,
             sessions: Vec::new(),
             windows: Vec::new(),

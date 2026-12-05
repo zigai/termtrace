@@ -60,7 +60,6 @@ use termtrace_tmux::{
     artifact::TmuxSocket,
     client::TmuxClient,
     options::{self as tmux_options, INTEGRATION_VERSION, WRAPPER_BINARY_ENV},
-    setup::launch_hook_supported,
 };
 
 const INSTALL: &str = "Install";
@@ -127,7 +126,6 @@ pub(in crate::cli) fn run_doctor(
 
     let mut checks = vec![install_check(home.as_deref())];
     checks.extend(dependency_checks(&tools, &required, home.as_deref()));
-    checks.push(launch_hook_check(&tools));
     checks.push(state.check);
     checks.push(aliases);
     checks.extend(tmux_integration_check(&tools, home.as_deref()));
@@ -426,53 +424,6 @@ fn install_hint(program: &str) -> String {
         "import" => "Install ImageMagick".to_owned(),
         "ssh-keygen" => "Install an OpenSSH client".to_owned(),
         _ => format!("Install {program}"),
-    };
-}
-
-fn launch_hook_check(tools: &[Tool]) -> DoctorCheck {
-    const NAME: &str = "tmux-launch-hook";
-
-    let Some(tmux) = tools
-        .iter()
-        .find(|tool| return tool.program == "tmux")
-        .and_then(|tool| return tool.found.as_deref())
-    else {
-        return skipped(DEPENDENCIES, NAME, vec![dependency_id("tmux")]);
-    };
-
-    let supported = TempBuilder::new()
-        .prefix("termtrace-doctor-")
-        .tempdir()
-        .map_err(|error| return error.to_string())
-        .and_then(|directory| {
-            return launch_hook_supported(tmux, &directory.path().join("tmux"))
-                .map_err(|error| return error.to_string());
-        });
-
-    return match supported {
-        Ok(true) => check(
-            DEPENDENCIES,
-            NAME,
-            DoctorStatus::Ok,
-            "pane-launch-command is available",
-        ),
-        Ok(false) => check(
-            DEPENDENCIES,
-            NAME,
-            DoctorStatus::Info,
-            "Stock tmux; only tmux record --launch-hook needs the pane-launch-command patch",
-        ),
-        Err(error) => DoctorCheck {
-            fix: Some(manual(
-                "Check that tmux starts with `tmux -f /dev/null start-server`",
-            )),
-            ..check(
-                DEPENDENCIES,
-                NAME,
-                DoctorStatus::Warn,
-                format!("Could not probe the launch hook: {error}"),
-            )
-        },
     };
 }
 

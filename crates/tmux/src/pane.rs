@@ -30,8 +30,6 @@ use termtrace_model::{
 /// Arguments of one pane wrapper invocation.
 #[derive(Clone, Debug, Default)]
 pub struct PaneRunRequest {
-    /// Arguments came from the patched tmux launch hook.
-    pub pane_launch: bool,
     /// Record the saved default command even outside the scope.
     pub force: bool,
     /// One command string for `/bin/sh -c`.
@@ -125,9 +123,9 @@ pub fn prepare(request: PaneRunRequest) -> Result<PaneLaunch> {
         )));
     }
 
-    let explicitly_selected = !request.pane_launch
-        && (request.force || request.shell_command.is_some() || !request.command.is_empty());
-    let (command, launch_kind) = child_command(&client, request, &current)?;
+    let explicitly_selected =
+        request.force || request.shell_command.is_some() || !request.command.is_empty();
+    let (command, launch_kind) = child_command(&client, request)?;
     client.unset_pane_option(&pane, options::PANE_SESSION)?;
     let row = client.pane_row(&pane)?;
     let pid = row
@@ -177,22 +175,7 @@ pub fn prepare(request: PaneRunRequest) -> Result<PaneLaunch> {
 fn child_command(
     client: &TmuxClient,
     request: PaneRunRequest,
-    current_exe: &Path,
 ) -> Result<(Vec<OsString>, TmuxPaneLaunchKind)> {
-    if request.pane_launch {
-        let launch_kind = validate_pane_launch(&request.command)?;
-
-        let mut command = vec![
-            current_exe.as_os_str().to_owned(),
-            OsString::from("tmux"),
-            OsString::from("exec-pane"),
-            OsString::from("--"),
-        ];
-        command.extend(request.command);
-
-        return Ok((command, launch_kind));
-    }
-
     if let Some(shell_command) = request.shell_command {
         return Ok((
             vec![
@@ -230,25 +213,6 @@ fn child_command(
     ));
 }
 
-/// Classify arguments from the patched launch hook: `MODE SHELL [ARGS...]`.
-///
-/// # Errors
-/// Returns an unknown mode or a wrong argument count.
-pub fn validate_pane_launch(arguments: &[OsString]) -> Result<TmuxPaneLaunchKind> {
-    let [mode, shell, rest @ ..] = arguments else {
-        return Err(Error::invalid("pane launch requires a mode and shell"));
-    };
-    if shell.is_empty() {
-        return Err(Error::invalid("pane launch shell is empty"));
-    }
-    return match (mode.to_str(), rest.len()) {
-        (Some("login"), 0) => Ok(TmuxPaneLaunchKind::DefaultShell),
-        (Some("shell"), 1) => Ok(TmuxPaneLaunchKind::ShellCommand),
-        (Some("exec"), 2..) => Ok(TmuxPaneLaunchKind::ExplicitArgv),
-        _ => Err(Error::invalid("invalid pane launch mode or argument count")),
-    };
-}
-
 /// Replace this process with an unrecorded pane command; returns only on failure.
 pub fn exec_unrecorded(command: Vec<OsString>) -> Error {
     let mut arguments = command.into_iter();
@@ -263,47 +227,6 @@ pub fn exec_unrecorded(command: Vec<OsString>) -> Error {
     return Error::invalid(format!(
         "could not execute unrecorded tmux pane command {}: {error}",
         Path::new(&program).display()
-    ));
-}
-
-/// Restore exact tmux launch semantics inside the recorded PTY; returns only on failure.
-pub fn exec_pane_launch(arguments: &[OsString]) -> Error {
-    let kind = match validate_pane_launch(arguments) {
-        Ok(kind) => kind,
-        Err(error) => return error,
-    };
-
-    let [_, shell, rest @ ..] = arguments else {
-        return Error::invalid("pane launch requires a mode and shell");
-    };
-    let mut command = match (kind, rest) {
-        (TmuxPaneLaunchKind::ExplicitArgv, [program, arguments @ ..]) => {
-            let mut command = Command::new(program);
-            command.args(arguments);
-            command
-        }
-        (TmuxPaneLaunchKind::DefaultShell, []) => {
-            let mut argv0 = OsString::from("-");
-            argv0.push(Path::new(shell).file_name().unwrap_or(shell));
-
-            let mut command = Command::new(shell);
-            command.arg0(argv0);
-            command
-        }
-        (TmuxPaneLaunchKind::ShellCommand, [source]) => {
-            let mut command = Command::new(shell);
-            command
-                .arg0(Path::new(shell).file_name().unwrap_or(shell))
-                .arg("-c")
-                .arg(source);
-            command
-        }
-        _ => return Error::invalid("unsupported pane launch kind"),
-    };
-
-    return Error::invalid(format!(
-        "could not execute tmux pane launch: {}",
-        command.exec()
     ));
 }
 

@@ -432,10 +432,6 @@ fi
 if [ "$1" = "-u" ]; then
     shift
 fi
-if [ "$1" = "-S" ]; then
-    printf 'invalid option: pane-launch-command\n' >&2
-    exit 1
-fi
 if [ "$1 $2" != 'show-options -gqv' ]; then
     printf 'unexpected fake tmux arguments\n' >&2
     exit 2

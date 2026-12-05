@@ -239,13 +239,7 @@ pub fn observe(client: &TmuxClient) -> Result<TmuxStatusReport> {
     let default_command_matches = match &integration {
         Some(_) => {
             let setup = PreparedTmuxSetup::from_values(&values)?;
-            let launch_command = if setup.launch_hook {
-                client.option(setup.launch_option()).ok()
-            } else {
-                Some(default_command)
-            };
-
-            launch_command.as_deref() == Some(setup.wrapper_command().as_bytes())
+            default_command == setup.wrapper_command().as_bytes()
         }
         None => false,
     };

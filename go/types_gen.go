@@ -9079,8 +9079,6 @@ type TmuxRecordConfiguration struct {
 	GhosttyConfig Base64Bytes `json:"ghostty_config,omitzero"` //exhaustruct:optional
 	// Existing integration's Ghostty capture policy.
 	GhosttyProfile TmuxGhosttyProfile `json:"ghostty_profile,omitzero"` //exhaustruct:optional
-	// Use the existing patched pane-launch hook.
-	LaunchHook bool `json:"launch_hook,omitzero"` //exhaustruct:optional
 	// Unique aggregate name, validated by the existing tmux store.
 	Name string `json:"name,omitzero"` //exhaustruct:optional
 	// Start a new isolated server; false enables an existing selected server.

@@ -19,7 +19,6 @@ use termtrace_tmux::{
     artifact::{TmuxRecordingCoverage, TmuxRecordingManifest},
     client::TmuxClient,
     observer,
-    pane::exec_pane_launch,
     recording::{self, CatalogPage, RecordRequest, StopRequest},
     scope::{ScopeTargets, TmuxScopePolicy},
     setup::{self, Disabled, PreparedTmuxSetup},
@@ -227,9 +226,6 @@ pub(super) fn dispatch(response: &mut ResponseWriter, command: TmuxSubcommand) -
             )
         }
         TmuxSubcommand::Run(arguments) => pane_recorder::run(arguments.into()),
-        TmuxSubcommand::ExecPane(arguments) => {
-            Err(exec_pane_launch(&arguments.command)).into_diagnostic()
-        }
         TmuxSubcommand::Guard(arguments) => {
             observer::guard(&TmuxClient::inherited(), &arguments.pane).into_diagnostic()?;
 
