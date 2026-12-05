@@ -179,6 +179,13 @@ pub fn verify_profile(
     directory: &Path,
     policy: &BundleVerificationPolicy,
 ) -> Result<BundleManifest> {
+    return verify_profile_identity(directory, policy).map(|(manifest, _)| return manifest);
+}
+
+pub(super) fn verify_profile_identity(
+    directory: &Path,
+    policy: &BundleVerificationPolicy,
+) -> Result<(BundleManifest, BundleIdentity)> {
     let trusted = TrustedSource::resolve(&policy.source_session)?;
     let identity = trusted.identity(policy.profile);
     let manifest = verify_bundle(directory, Some(&identity)).map_err(|error| {
@@ -211,7 +218,7 @@ pub fn verify_profile(
         verify_canonical_payload(directory, &manifest.members, trusted.canonical())?;
     }
 
-    return Ok(manifest);
+    return Ok((manifest, identity));
 }
 
 pub(super) fn identity_for_policy(policy: &BundleVerificationPolicy) -> Result<BundleIdentity> {

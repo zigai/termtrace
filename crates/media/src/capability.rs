@@ -1,6 +1,6 @@
 //! Bounded capability probes owned by the media layer.
 
-use crate::native_capture::process::probe_output;
+use crate::{native_capture::process::probe_output, tool_probe::cached_probe, Result};
 use std::{process::Command, result::Result as StdResult, time::Duration};
 use termtrace_model::artifact::derivative::DerivativeFormat;
 use termtrace_model::protocol::capability::{
@@ -128,11 +128,13 @@ fn ffmpeg_has_entry(argument: &str, entry: &str) -> bool {
         return false;
     };
 
-    return probe_output(
-        "ffmpeg",
-        Command::new(ffmpeg).args(["-hide_banner", argument]),
-        DEPENDENCY_PROBE_TIMEOUT,
-    )
+    return cached_probe(&["ffmpeg"], "ffmpeg-list", argument, || {
+        return probe_output(
+            "ffmpeg",
+            Command::new(ffmpeg).args(["-hide_banner", argument]),
+            DEPENDENCY_PROBE_TIMEOUT,
+        );
+    })
     .is_ok_and(|output| {
         return String::from_utf8_lossy(&output)
             .split_whitespace()
@@ -144,42 +146,49 @@ pub(crate) fn probe_semantic_video_encode() -> StdResult<(), String> {
     let ffmpeg =
         find_executable("ffmpeg").ok_or_else(|| return "FFmpeg is unavailable".to_owned())?;
 
-    probe_output(
-        "ffprobe",
-        Command::new("ffprobe").arg("-version"),
-        DEPENDENCY_PROBE_TIMEOUT,
-    )
-    .map_err(|error| return error.to_string())?;
+    ffprobe_version().map_err(|error| return error.to_string())?;
 
-    return probe_output(
-        "ffmpeg",
-        Command::new(ffmpeg).args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=16x16:d=0.04",
-            "-frames:v",
-            "1",
-            "-vf",
-            "format=rgb24",
-            "-c:v",
-            "libx264rgb",
-            "-crf",
-            "0",
-            "-preset",
-            "medium",
-            "-f",
-            "null",
-            "-",
-        ]),
-        DEPENDENCY_PROBE_TIMEOUT,
-    )
+    return cached_probe(&["ffmpeg"], "semantic-encode", "", || {
+        return probe_output(
+            "ffmpeg",
+            Command::new(ffmpeg).args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=16x16:d=0.04",
+                "-frames:v",
+                "1",
+                "-vf",
+                "format=rgb24",
+                "-c:v",
+                "libx264rgb",
+                "-crf",
+                "0",
+                "-preset",
+                "medium",
+                "-f",
+                "null",
+                "-",
+            ]),
+            DEPENDENCY_PROBE_TIMEOUT,
+        );
+    })
     .map(|_| return)
     .map_err(|error| return error.to_string());
+}
+
+fn ffprobe_version() -> Result<Vec<u8>> {
+    return cached_probe(&["ffprobe"], "version", "", || {
+        return probe_output(
+            "ffprobe",
+            Command::new("ffprobe").arg("-version"),
+            DEPENDENCY_PROBE_TIMEOUT,
+        );
+    });
 }
 
 /// Bounded per-request real encode/mux probes. Does not require H.264 or ASS unless used.
@@ -207,42 +216,39 @@ pub fn derivative_capability(
             return Err("drawtext filter unavailable".into());
         }
 
-        probe_output(
-            "ffprobe",
-            Command::new("ffprobe").arg("-version"),
-            DEPENDENCY_PROBE_TIMEOUT,
-        )
-        .map_err(|e| return e.to_string())?;
+        ffprobe_version().map_err(|e| return e.to_string())?;
 
         // Composition availability is independent of the legacy H.264 delivery encoder.
-        probe_output(
-            "ffmpeg",
-            Command::new("ffmpeg").args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-filter_threads",
-                "1",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=black:s=16x16:r=30:d=0.04",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "ffv1",
-                "-level",
-                "3",
-                "-pix_fmt",
-                "bgr0",
-                "-threads",
-                "1",
-                "-f",
-                "matroska",
-                "-",
-            ]),
-            DEPENDENCY_PROBE_TIMEOUT,
-        )
+        cached_probe(&["ffmpeg"], "ffv1-composition", "", || {
+            return probe_output(
+                "ffmpeg",
+                Command::new("ffmpeg").args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-filter_threads",
+                    "1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=black:s=16x16:r=30:d=0.04",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "ffv1",
+                    "-level",
+                    "3",
+                    "-pix_fmt",
+                    "bgr0",
+                    "-threads",
+                    "1",
+                    "-f",
+                    "matroska",
+                    "-",
+                ]),
+                DEPENDENCY_PROBE_TIMEOUT,
+            );
+        })
         .map_err(|e| format!("FFV1 RGB composition unavailable: {e}"))?;
 
         let mut command = Command::new("ffmpeg");
@@ -288,8 +294,10 @@ pub fn derivative_capability(
             }
         }
 
-        probe_output("ffmpeg", &mut command, DEPENDENCY_PROBE_TIMEOUT)
-            .map_err(|e| return e.to_string())?;
+        cached_probe(&["ffmpeg"], "derivative-encode", format.name(), || {
+            return probe_output("ffmpeg", &mut command, DEPENDENCY_PROBE_TIMEOUT);
+        })
+        .map_err(|e| return e.to_string())?;
 
         return Ok(());
     };

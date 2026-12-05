@@ -1,12 +1,21 @@
 //! Deterministic semantic-state video scheduling and source materialization.
 
-use crate::{capability::probe_semantic_video_encode, error::finish_with_cleanup, Error, Result};
+use crate::{
+    capability::probe_semantic_video_encode, error::finish_with_cleanup, tool_probe::cached_probe,
+    Error, Result,
+};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::AtomicBool,
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, Receiver, Sender},
+        Mutex, PoisonError,
+    },
+    thread,
 };
 use termtrace_engine::{replay::visit_session_states_while, Error as EngineError};
 use termtrace_evidence::{
@@ -35,6 +44,7 @@ use termtrace_render::{
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const SEMANTIC_SOURCE_FILE: &str = "semantic-source.mkv";
+const MAX_RASTER_WORKERS: usize = 4;
 
 /// Plan a bounded semantic video source from one completed session.
 ///
@@ -81,20 +91,14 @@ pub fn plan_session(
     raster_profile: SemanticRasterProfile,
 ) -> Result<SemanticVideoSourcePlan> {
     let completion = validate_completed_session(session)?;
-    let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
-    let mut maximum = (cursor.header().cols, cursor.header().rows);
 
+    let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
+    let mut geometry = AppliedGeometry::new(cursor.header().cols, cursor.header().rows);
     let mut final_monotonic_ns = 0;
     while let Some(record) = cursor.next_record()? {
         final_monotonic_ns = record.monotonic_ns;
+        geometry.observe(&record.event);
     }
-
-    visit_session_states_while(session, &AtomicBool::new(false), |_, state| {
-        maximum.0 = maximum.0.max(state.cols);
-        maximum.1 = maximum.1.max(state.rows);
-
-        return Ok(true);
-    })?;
 
     let verified = validate_completed_session(session)?;
 
@@ -113,7 +117,7 @@ pub fn plan_session(
             session_id: completion.session_id,
             final_event_hash: completion.final_event_hash,
             final_monotonic_ns,
-            maximum,
+            maximum: geometry.maximum,
         },
     );
 }
@@ -301,94 +305,96 @@ pub fn materialize(
     return Ok((output, manifest));
 }
 
-fn render_semantic_frames(
+fn render_semantic_frames<W: Write + Send>(
     source: &SemanticVideoSourcePlan,
-    output: &mut impl Write,
-    span_sink: &mut dyn FnMut(&SemanticFrameSpan) -> Result<()>,
+    output: &mut W,
+    span_sink: &mut (dyn FnMut(&SemanticFrameSpan) -> Result<()> + Send),
 ) -> Result<FrameSummary> {
-    let expected_bytes = usize::from(source.canvas.width)
-        .saturating_mul(usize::from(source.canvas.height))
-        .saturating_mul(4);
+    return write_scheduled_frames(source, output, span_sink, |schedule| {
+        let mut pending: Option<PendingState> = None;
 
-    let mut scheduler = SemanticFrameScheduler::new(source, output, expected_bytes, span_sink);
-    let mut pending: Option<(StateRecord, SemanticState)> = None;
+        visit_session_states_while(&source.session, &AtomicBool::new(false), |record, state| {
+            if !record.presented || record.monotonic_ns < source.start_monotonic_ns {
+                if record.presented {
+                    pending = Some(PendingState::new(record, state));
+                }
 
-    visit_session_states_while(&source.session, &AtomicBool::new(false), |record, state| {
-        if !record.presented || record.monotonic_ns < source.start_monotonic_ns {
-            if record.presented {
-                pending = Some((record.clone(), state.clone()));
+                return Ok(true);
             }
 
-            return Ok(true);
-        }
+            if record.monotonic_ns > source.end_monotonic_ns {
+                return Ok(false);
+            }
 
-        if record.monotonic_ns > source.end_monotonic_ns {
-            return Ok(false);
-        }
-
-        if let Some((previous_record, previous_state)) = pending.take() {
-            let boundary = source_frame_at_or_after(source, record.monotonic_ns);
-            scheduler
-                .emit(&previous_record, &previous_state, boundary)
-                .map_err(|error| {
+            if let Some(previous) = pending.take() {
+                let boundary = source_frame_at_or_after(source, record.monotonic_ns);
+                schedule.emit(previous, boundary).map_err(|error| {
                     return EngineError::InvalidReplay {
                         reason: error.to_string(),
                         source: None,
                     };
                 })?;
-        }
+            }
 
-        pending = Some((record.clone(), state.clone()));
+            pending = Some(PendingState::new(record, state));
 
-        return Ok(true);
-    })?;
+            return Ok(true);
+        })?;
 
-    let Some((final_record, final_state)) = pending else {
-        return Err(video_error(
-            "semantic replay produced no presentation-eligible state",
-        ));
-    };
-    scheduler.emit(&final_record, &final_state, source.frame_count)?;
-    return scheduler.finish();
+        let Some(final_state) = pending else {
+            return Err(video_error(
+                "semantic replay produced no presentation-eligible state",
+            ));
+        };
+
+        return schedule.emit(final_state, source.frame_count);
+    });
 }
 
-struct SemanticFrameScheduler<'scheduler, W> {
-    source: &'scheduler SemanticVideoSourcePlan,
-    output: &'scheduler mut W,
-    expected_bytes: usize,
+struct PendingState {
+    state_id: u64,
+    state_hash: String,
+    monotonic_ns: u64,
+    state: SemanticState,
+}
+
+impl PendingState {
+    fn new(record: &StateRecord, state: &SemanticState) -> Self {
+        return Self {
+            state_id: record.state_id,
+            state_hash: record.state_hash.clone(),
+            monotonic_ns: record.monotonic_ns,
+            state: state.clone(),
+        };
+    }
+}
+
+struct FrameJob {
+    sequence: u64,
+    span: SemanticFrameSpan,
+    // `None` repeats the previous span's pixels because both spans show the same state.
+    state: Option<SemanticState>,
+}
+
+struct FrameResult {
+    span: SemanticFrameSpan,
+    pixels: Result<Option<Vec<u8>>>,
+}
+
+struct FrameSchedule<'schedule> {
+    source: &'schedule SemanticVideoSourcePlan,
+    jobs: Sender<FrameJob>,
+    in_flight: Receiver<()>,
+    next_sequence: u64,
     next_frame: u64,
     presented_state_count: u64,
     rendered_state_count: u64,
     suppressed_state_count: u64,
-    pixel_stream_hasher: blake3::Hasher,
-    span_sink: &'scheduler mut dyn FnMut(&SemanticFrameSpan) -> Result<()>,
-    last_rendered_state_hash: Option<String>,
-    last_rendered_pixels: Option<Vec<u8>>,
+    last_state_hash: Option<String>,
 }
 
-impl<'scheduler, W: Write> SemanticFrameScheduler<'scheduler, W> {
-    fn new(
-        source: &'scheduler SemanticVideoSourcePlan,
-        output: &'scheduler mut W,
-        expected_bytes: usize,
-        span_sink: &'scheduler mut dyn FnMut(&SemanticFrameSpan) -> Result<()>,
-    ) -> Self {
-        return Self {
-            source,
-            output,
-            expected_bytes,
-            next_frame: 0,
-            presented_state_count: 0,
-            rendered_state_count: 0,
-            suppressed_state_count: 0,
-            pixel_stream_hasher: blake3::Hasher::new(),
-            span_sink,
-            last_rendered_state_hash: None,
-            last_rendered_pixels: None,
-        };
-    }
-
-    fn emit(&mut self, record: &StateRecord, state: &SemanticState, end_frame: u64) -> Result<()> {
+impl FrameSchedule<'_> {
+    fn emit(&mut self, pending: PendingState, end_frame: u64) -> Result<()> {
         self.presented_state_count = self.presented_state_count.saturating_add(1);
 
         let end_frame = end_frame.min(self.source.frame_count);
@@ -398,69 +404,220 @@ impl<'scheduler, W: Write> SemanticFrameScheduler<'scheduler, W> {
             return Ok(());
         }
 
-        let pixels = if self
-            .last_rendered_state_hash
+        let repeated = self
+            .last_state_hash
             .as_ref()
-            .is_some_and(|hash| return hash == &record.state_hash)
-            && let Some(cached) = &self.last_rendered_pixels
-        {
-            cached.clone()
-        } else {
-            let rendered = render_video_rgba(
-                state,
-                self.source.canvas.cols,
-                self.source.canvas.rows,
-                self.source.raster_profile,
-            )
-            .map_err(render_error)?;
+            .is_some_and(|hash| return *hash == pending.state_hash);
 
-            self.last_rendered_state_hash = Some(record.state_hash.clone());
-            self.last_rendered_pixels = Some(rendered.clone());
-            rendered
+        let job = FrameJob {
+            sequence: self.next_sequence,
+            span: SemanticFrameSpan {
+                start_frame: self.next_frame,
+                end_frame,
+                state_id: pending.state_id,
+                state_hash: pending.state_hash.clone(),
+                state_monotonic_ns: pending.monotonic_ns,
+            },
+            state: (!repeated).then_some(pending.state),
         };
 
-        if pixels.len() != self.expected_bytes {
-            return Err(video_error(
-                "semantic renderer returned an invalid RGBA frame",
-            ));
-        }
+        self.in_flight
+            .recv()
+            .map_err(|_error| return video_error("semantic frame writer stopped"))?;
 
-        let span = SemanticFrameSpan {
-            start_frame: self.next_frame,
-            end_frame,
-            state_id: record.state_id,
-            state_hash: record.state_hash.clone(),
-            state_monotonic_ns: record.monotonic_ns,
-        };
-        for _ in span.start_frame..span.end_frame {
-            self.output
-                .write_all(&pixels)
-                .map_err(|source_error| return filesystem_error("<ffmpeg-stdin>", source_error))?;
+        self.jobs
+            .send(job)
+            .map_err(|_error| return video_error("semantic frame renderers stopped"))?;
 
-            self.pixel_stream_hasher.update(&pixels);
-        }
-
+        self.last_state_hash = Some(pending.state_hash);
+        self.next_sequence = self.next_sequence.saturating_add(1);
         self.next_frame = end_frame;
         self.rendered_state_count = self.rendered_state_count.saturating_add(1);
-
-        (self.span_sink)(&span)?;
-
         return Ok(());
     }
+}
 
-    fn finish(self) -> Result<FrameSummary> {
-        if self.next_frame != self.source.frame_count {
+// Rasterization runs on a bounded pool while one consumer writes frames in schedule order, so
+// the pixel stream and its hash match a sequential render. The in-flight bound caps the number
+// of multi-megabyte RGBA frames held at once.
+fn write_scheduled_frames<W: Write + Send>(
+    source: &SemanticVideoSourcePlan,
+    output: &mut W,
+    span_sink: &mut (dyn FnMut(&SemanticFrameSpan) -> Result<()> + Send),
+    produce: impl FnOnce(&mut FrameSchedule<'_>) -> Result<()>,
+) -> Result<FrameSummary> {
+    let expected_bytes = usize::from(source.canvas.width)
+        .saturating_mul(usize::from(source.canvas.height))
+        .saturating_mul(4);
+
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_RASTER_WORKERS);
+    let in_flight_limit = workers.saturating_mul(2);
+    let (job_sender, job_receiver) = mpsc::channel::<FrameJob>();
+    let (result_sender, result_receiver) = mpsc::channel::<(u64, FrameResult)>();
+    let (token_sender, token_receiver) = mpsc::channel::<()>();
+
+    for _ in 0..in_flight_limit {
+        token_sender
+            .send(())
+            .map_err(|_error| return video_error("semantic frame scheduler stopped"))?;
+    }
+
+    let job_receiver = Mutex::new(job_receiver);
+
+    return thread::scope(|scope| {
+        let renderers = (0..workers)
+            .map(|_| {
+                let result_sender = result_sender.clone();
+                let job_receiver = &job_receiver;
+
+                return scope.spawn(move || loop {
+                    let job = job_receiver
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    let Ok(job) = job else {
+                        return;
+                    };
+                    let pixels = job.state.map(|state| {
+                        return render_video_rgba(
+                            &state,
+                            source.canvas.cols,
+                            source.canvas.rows,
+                            source.raster_profile,
+                        )
+                        .map_err(render_error);
+                    });
+
+                    let pixels = pixels.transpose().and_then(|pixels| {
+                        if pixels
+                            .as_ref()
+                            .is_some_and(|pixels| return pixels.len() != expected_bytes)
+                        {
+                            return Err(video_error(
+                                "semantic renderer returned an invalid RGBA frame",
+                            ));
+                        }
+                        return Ok(pixels);
+                    });
+
+                    let result = FrameResult {
+                        span: job.span,
+                        pixels,
+                    };
+
+                    if result_sender.send((job.sequence, result)).is_err() {
+                        return;
+                    }
+                });
+            })
+            .collect::<Vec<_>>();
+
+        drop(result_sender);
+
+        let writer = scope.spawn(move || {
+            return write_ordered_frames(output, span_sink, &result_receiver, &token_sender);
+        });
+
+        let mut schedule = FrameSchedule {
+            source,
+            jobs: job_sender,
+            in_flight: token_receiver,
+            next_sequence: 0,
+            next_frame: 0,
+            presented_state_count: 0,
+            rendered_state_count: 0,
+            suppressed_state_count: 0,
+            last_state_hash: None,
+        };
+        let produced = produce(&mut schedule);
+        let FrameSchedule {
+            jobs,
+            next_frame,
+            presented_state_count,
+            rendered_state_count,
+            suppressed_state_count,
+            ..
+        } = schedule;
+
+        drop(jobs);
+
+        let mut renderer_panicked = false;
+        for renderer in renderers {
+            renderer_panicked |= renderer.join().is_err();
+        }
+
+        let written = writer
+            .join()
+            .map_err(|_panic| return video_error("semantic frame writer panicked"))?;
+
+        if renderer_panicked {
+            return Err(video_error("semantic frame renderer panicked"));
+        }
+
+        let pixel_stream_hash = written?;
+
+        produced?;
+
+        if next_frame != source.frame_count {
             return Err(video_error(
                 "semantic frame schedule did not cover the source",
             ));
         }
         return Ok(FrameSummary {
-            presented_state_count: self.presented_state_count,
-            rendered_state_count: self.rendered_state_count,
-            suppressed_state_count: self.suppressed_state_count,
-            pixel_stream_hash: self.pixel_stream_hasher.finalize().to_hex().to_string(),
+            presented_state_count,
+            rendered_state_count,
+            suppressed_state_count,
+            pixel_stream_hash,
         });
+    });
+}
+
+fn write_ordered_frames(
+    output: &mut impl Write,
+    span_sink: &mut (dyn FnMut(&SemanticFrameSpan) -> Result<()> + Send),
+    results: &Receiver<(u64, FrameResult)>,
+    in_flight: &Sender<()>,
+) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut reordered = BTreeMap::new();
+    let mut next_sequence = 0_u64;
+    let mut last_pixels: Option<Vec<u8>> = None;
+    for (sequence, result) in results {
+        reordered.insert(sequence, result);
+
+        while let Some(FrameResult { span, pixels }) = reordered.remove(&next_sequence) {
+            if let Some(pixels) = pixels? {
+                last_pixels = Some(pixels);
+            }
+
+            let pixels = last_pixels
+                .as_deref()
+                .ok_or_else(|| return video_error("semantic frame repeat has no prior frame"))?;
+
+            for _ in span.start_frame..span.end_frame {
+                output.write_all(pixels).map_err(|source_error| {
+                    return filesystem_error("<ffmpeg-stdin>", source_error);
+                })?;
+
+                hasher.update(pixels);
+            }
+
+            span_sink(&span)?;
+            next_sequence = next_sequence.saturating_add(1);
+
+            // The scheduler may already have finished, so a closed token channel is expected.
+            in_flight.send(()).unwrap_or_default();
+        }
     }
+
+    if !reordered.is_empty() {
+        return Err(video_error(
+            "semantic frame results arrived out of schedule",
+        ));
+    }
+    return Ok(hasher.finalize().to_hex().to_string());
 }
 
 struct FrameSummary {
@@ -471,36 +628,53 @@ struct FrameSummary {
 }
 
 fn maximum_applied_geometry(log: &EventLog) -> (u16, u16) {
-    let mut maximum = (log.header.cols, log.header.rows);
-    let mut intents = HashMap::new();
+    let mut geometry = AppliedGeometry::new(log.header.cols, log.header.rows);
     for record in &log.events {
-        match &record.event {
+        geometry.observe(&record.event);
+    }
+
+    return geometry.maximum;
+}
+
+struct AppliedGeometry {
+    maximum: (u16, u16),
+    intents: HashMap<uuid::Uuid, (u16, u16)>,
+}
+
+impl AppliedGeometry {
+    fn new(cols: u16, rows: u16) -> Self {
+        return Self {
+            maximum: (cols, rows),
+            intents: HashMap::new(),
+        };
+    }
+
+    fn observe(&mut self, event: &Event) {
+        match event {
             Event::ResizeIntent {
                 operation_id,
                 cols,
                 rows,
                 ..
             } => {
-                intents.insert(*operation_id, (*cols, *rows));
+                self.intents.insert(*operation_id, (*cols, *rows));
             }
             Event::ResizeResult {
                 operation_id,
                 status: OperationStatus::Applied,
                 ..
             } => {
-                if let Some((cols, rows)) = intents.remove(operation_id) {
-                    maximum.0 = maximum.0.max(cols);
-                    maximum.1 = maximum.1.max(rows);
+                if let Some((cols, rows)) = self.intents.remove(operation_id) {
+                    self.maximum.0 = self.maximum.0.max(cols);
+                    self.maximum.1 = self.maximum.1.max(rows);
                 }
             }
             Event::ResizeResult { operation_id, .. } => {
-                intents.remove(operation_id);
+                self.intents.remove(operation_id);
             }
             _ => {}
         }
     }
-
-    return maximum;
 }
 
 fn validate_source_plan(source: &SemanticVideoSourcePlan) -> Result<()> {
@@ -581,7 +755,7 @@ fn semantic_ffmpeg_arguments(source: &SemanticVideoSourcePlan) -> Vec<String> {
         "-crf".to_owned(),
         "0".to_owned(),
         "-preset".to_owned(),
-        "medium".to_owned(),
+        "ultrafast".to_owned(),
         SEMANTIC_SOURCE_FILE.to_owned(),
     ];
 }
@@ -626,21 +800,25 @@ fn require_semantic_video_capability() -> Result<()> {
 }
 
 fn command_version(command: &str) -> Result<String> {
-    let output = Command::new(command)
-        .arg("-version")
-        .output()
-        .map_err(|source_error| return filesystem_error(command, source_error))?;
+    let stdout = cached_probe(&[command], "version", "", || {
+        let output = Command::new(command)
+            .arg("-version")
+            .output()
+            .map_err(|source_error| return filesystem_error(command, source_error))?;
 
-    if !output.status.success() {
-        return Err(Error::ExternalCommand {
-            operation: "media tool version query".to_owned(),
-            reason: format!(
-                "{command} -version failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        });
-    }
-    return Ok(String::from_utf8_lossy(&output.stdout)
+        if !output.status.success() {
+            return Err(Error::ExternalCommand {
+                operation: "media tool version query".to_owned(),
+                reason: format!(
+                    "{command} -version failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            });
+        }
+        return Ok(output.stdout);
+    })?;
+
+    return Ok(String::from_utf8_lossy(&stdout)
         .lines()
         .next()
         .unwrap_or_default()
@@ -784,26 +962,24 @@ mod tests {
             spans.push(span.clone());
             return Ok(());
         };
-        let mut scheduler =
-            SemanticFrameScheduler::new(&source, &mut bytes, frame_bytes, &mut collect_span);
-        scheduler.emit(&record, &state, 2).expect("schedule span");
-        let summary = scheduler.finish().expect("finish schedule");
+        let summary = write_scheduled_frames(&source, &mut bytes, &mut collect_span, |schedule| {
+            return schedule.emit(PendingState::new(&record, &state), 2);
+        })
+        .expect("schedule span");
+
         let mut supersampled_source = source.clone();
         supersampled_source.raster_profile = SemanticRasterProfile::Supersampled2x;
         let mut supersampled_bytes = Vec::new();
         let mut discard_span = |_: &SemanticFrameSpan| return Ok(());
-        let mut supersampled_scheduler = SemanticFrameScheduler::new(
+        let supersampled_summary = write_scheduled_frames(
             &supersampled_source,
             &mut supersampled_bytes,
-            frame_bytes,
             &mut discard_span,
-        );
-        supersampled_scheduler
-            .emit(&record, &state, 2)
-            .expect("schedule supersampled span");
-        let supersampled_summary = supersampled_scheduler
-            .finish()
-            .expect("finish supersampled schedule");
+            |schedule| {
+                return schedule.emit(PendingState::new(&record, &state), 2);
+            },
+        )
+        .expect("schedule supersampled span");
 
         assert_eq!(bytes.len(), frame_bytes * 2);
         assert_eq!(summary.presented_state_count, 1);
@@ -823,6 +999,112 @@ mod tests {
         );
         assert_eq!(spans[0].state_id, 7);
         assert_eq!((spans[0].start_frame, spans[0].end_frame), (0, 2));
+    }
+
+    #[test]
+    fn parallel_frame_schedule_preserves_sequential_pixel_order() {
+        let font_set = semantic_font_set().expect("semantic font set");
+        let mut engine = GhosttyVt::new(2, 2, 0).expect("semantic engine");
+        let mut states = Vec::new();
+        for text in [&b"A"[..], b"B", b"C", b"D", b"E", b"F"] {
+            engine.write(text);
+            states.push(engine.snapshot().expect("semantic state"));
+        }
+
+        let source = SemanticVideoSourcePlan {
+            version: SEMANTIC_VIDEO_VERSION,
+            session: PathBuf::from("session"),
+            session_id: uuid::Uuid::nil(),
+            source_event_hash: "a".repeat(64),
+            start_monotonic_ns: 0,
+            end_monotonic_ns: 1,
+            fps: 1,
+            frame_count: 12,
+            canvas: SemanticVideoCanvas {
+                cols: 2,
+                rows: 2,
+                cell_width: SEMANTIC_CELL_WIDTH,
+                cell_height: SEMANTIC_CELL_HEIGHT,
+                width: 24,
+                height: 48,
+                policy: "max_grid_top_left_v1".to_owned(),
+            },
+            renderer: SEMANTIC_PNG_RENDERER.to_owned(),
+            raster_profile: SemanticRasterProfile::Direct,
+            fonts: font_set.resources().cloned().collect(),
+            font_set_blake3: font_set.font_set_blake3().to_owned(),
+            scheduling_policy: "latest_presented_at_frame_start_v1".to_owned(),
+        };
+
+        // (state index, hash label, schedule end frame); the third entry is suppressed and the
+        // fifth repeats the fourth state's hash.
+        let schedule = [
+            (0, "s0", 2),
+            (1, "s1", 3),
+            (2, "s2", 3),
+            (3, "s3", 6),
+            (3, "s3", 8),
+            (4, "s4", 9),
+            (5, "s5", 12),
+        ];
+
+        let pending = |index: usize, label: &str| {
+            return PendingState {
+                state_id: u64::try_from(index).expect("state id"),
+                state_hash: label.to_owned(),
+                monotonic_ns: 0,
+                state: states[index].clone(),
+            };
+        };
+
+        let mut bytes = Vec::new();
+        let mut spans = Vec::new();
+        let mut collect_span = |span: &SemanticFrameSpan| {
+            spans.push(span.clone());
+            return Ok(());
+        };
+        let summary = write_scheduled_frames(&source, &mut bytes, &mut collect_span, |frames| {
+            for (index, label, end_frame) in schedule {
+                frames.emit(pending(index, label), end_frame)?;
+            }
+            return Ok(());
+        })
+        .expect("schedule frames");
+
+        let mut expected = Vec::new();
+        let mut start = 0;
+
+        for (index, _, end_frame) in schedule {
+            let pixels = render_video_rgba(&states[index], 2, 2, SemanticRasterProfile::Direct)
+                .expect("render state");
+            for _ in start..end_frame {
+                expected.extend_from_slice(&pixels);
+            }
+
+            start = start.max(end_frame);
+        }
+
+        assert!(
+            bytes == expected,
+            "frame bytes differ from sequential rendering"
+        );
+        assert_eq!(summary.presented_state_count, 7);
+        assert_eq!(summary.suppressed_state_count, 1);
+        assert_eq!(summary.rendered_state_count, 6);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| return (span.state_id, span.start_frame, span.end_frame))
+                .collect::<Vec<_>>(),
+            [
+                (0, 0, 2),
+                (1, 2, 3),
+                (3, 3, 6),
+                (3, 6, 8),
+                (4, 8, 9),
+                (5, 9, 12)
+            ]
+        );
     }
 
     #[test]

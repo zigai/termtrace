@@ -22,8 +22,7 @@ pub fn create(
     policy: &BundleVerificationPolicy,
 ) -> Result<()> {
     let directory = directory.as_ref();
-    bundle::verify_profile(directory, policy)?;
-    let identity = bundle::identity_for_policy(policy)?;
+    let (_, identity) = bundle::verify_profile_identity(directory, policy)?;
     create_archive(directory, destination.as_ref(), Some(&identity))?;
 
     return Ok(());

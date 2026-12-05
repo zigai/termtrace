@@ -4,9 +4,11 @@ use crate::{error::finish_with_cleanup, Error, Result};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Read as _, Write as _},
+    io::{self, BufWriter, Read as _, Write},
+    num::NonZeroUsize,
     os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _},
     path::{Component, Path, PathBuf},
+    thread,
 };
 use termtrace_engine::{
     observation::{state_selector_for_session, state_text},
@@ -14,8 +16,8 @@ use termtrace_engine::{
 };
 use termtrace_evidence::{
     artifact::{
-        commit_directory, create_private_directory, hash_regular_file, secure_file, sync_directory,
-        write_secure, BudgetWriter,
+        commit_directory, create_private_directory, hash_regular_file, open_regular_file_nofollow,
+        secure_file, sync_directory, write_secure, write_secure_unsynced, BudgetWriter,
     },
     event_log::CanonicalBoundary,
     session::{read_manifest, validate_completed_session},
@@ -335,53 +337,101 @@ pub fn save_screenshot_batch(
         };
 
         let mut entries: Vec<ScreenshotBatchEntry> = Vec::with_capacity(points.len());
+        let image_resources = semantic_image_resources()?;
+        let selections = points.iter().zip(&inspections).collect::<Vec<_>>();
+        let workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let mut staged_files = Vec::with_capacity(points.len().saturating_mul(2));
 
-        for (index, (point, inspection)) in points.iter().zip(inspections).enumerate() {
-            let directory = format!("state-{index:04}");
-            let entry_directory = staging.join(&directory);
-            create_private_directory(&entry_directory)?;
+        // Rendering runs a bounded chunk at a time so at most `workers` images are held.
+        for chunk in selections.chunks(workers) {
+            let rendered = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for (_, inspection) in chunk {
+                    handles.push(scope.spawn(move || -> Result<(Vec<u8>, String)> {
+                        let bytes = match format {
+                            SaveFormat::Svg => {
+                                render_svg(&inspection.state).map_err(render_error)?
+                            }
+                            SaveFormat::Png => {
+                                render_png(&inspection.state).map_err(render_error)?
+                            }
+                            _ => return Err(save_error("batch format must be SVG or PNG")),
+                        };
 
-            let bytes = match format {
-                SaveFormat::Svg => render_svg(&inspection.state).map_err(render_error)?,
-                SaveFormat::Png => render_png(&inspection.state).map_err(render_error)?,
-                _ => return Err(save_error("batch format must be SVG or PNG")),
-            };
+                        let blake3 = blake3::hash(&bytes).to_hex().to_string();
 
-            write_secure(&entry_directory.join(filename), &bytes)?;
+                        return Ok((bytes, blake3));
+                    }));
+                }
 
-            let save_manifest = SaveManifest {
-                format: "termtrace-save".to_owned(),
-                version: 5,
-                session_id: source_manifest.session_id,
-                canonical_session: ByteString::from(canonical.as_os_str().as_bytes()),
-                state_point: point.clone(),
-                state_id: inspection.record.state_id,
-                state_hash: inspection.record.state_hash,
-                source_final_event_hash: completion.final_event_hash.clone(),
-                sensitivity: "terminal_screen_may_contain_secrets".to_owned(),
-                files: vec![SavedFile {
-                    path: filename.to_owned(),
-                    media_type: media_type.to_owned(),
-                    byte_count: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                    blake3: blake3::hash(&bytes).to_hex().to_string(),
-                    truth_layer: Some("semantic_rendering".to_owned()),
-                    renderer: Some(renderer.to_owned()),
-                }],
-                semantic_image_resources: semantic_image_resources()?,
-            };
-
-            let manifest_path = entry_directory.join("save-manifest.json");
-            write_secure(
-                &manifest_path,
-                &pretty_json(&save_manifest, &manifest_path)?,
-            )?;
-
-            sync_directory(&entry_directory)?;
-            entries.push(ScreenshotBatchEntry {
-                image: format!("{directory}/{filename}"),
-                directory,
-                manifest: save_manifest,
+                return handles
+                    .into_iter()
+                    .map(|handle| {
+                        return handle
+                            .join()
+                            .map_err(|_panic| return save_error("semantic renderer panicked"))?;
+                    })
+                    .collect::<Vec<_>>();
             });
+
+            for ((point, inspection), rendered) in chunk.iter().zip(rendered) {
+                let (bytes, blake3) = rendered?;
+                let index = entries.len();
+                let directory = format!("state-{index:04}");
+                let entry_directory = staging.join(&directory);
+                create_private_directory(&entry_directory)?;
+
+                let image_path = entry_directory.join(filename);
+                write_secure_unsynced(&image_path, &bytes)?;
+                staged_files.push(image_path);
+
+                let save_manifest = SaveManifest {
+                    format: "termtrace-save".to_owned(),
+                    version: 5,
+                    session_id: source_manifest.session_id,
+                    canonical_session: ByteString::from(canonical.as_os_str().as_bytes()),
+                    state_point: (*point).clone(),
+                    state_id: inspection.record.state_id,
+                    state_hash: inspection.record.state_hash.clone(),
+                    source_final_event_hash: completion.final_event_hash.clone(),
+                    sensitivity: "terminal_screen_may_contain_secrets".to_owned(),
+                    files: vec![SavedFile {
+                        path: filename.to_owned(),
+                        media_type: media_type.to_owned(),
+                        byte_count: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                        blake3,
+                        truth_layer: Some("semantic_rendering".to_owned()),
+                        renderer: Some(renderer.to_owned()),
+                    }],
+                    semantic_image_resources: image_resources.clone(),
+                };
+
+                let manifest_path = entry_directory.join("save-manifest.json");
+                write_secure_unsynced(
+                    &manifest_path,
+                    &pretty_json(&save_manifest, &manifest_path)?,
+                )?;
+
+                staged_files.push(manifest_path);
+
+                entries.push(ScreenshotBatchEntry {
+                    image: format!("{directory}/{filename}"),
+                    directory,
+                    manifest: save_manifest,
+                });
+            }
+        }
+
+        // Staged files are unpublished until the directory commit, so they are made durable
+        // together here instead of syncing every file and its parent as it is written.
+        for path in &staged_files {
+            let (file, _) = open_regular_file_nofollow(path)?;
+            file.sync_all()
+                .map_err(|source| return filesystem_error(path, source))?;
+        }
+
+        for entry in &entries {
+            sync_directory(&staging.join(&entry.directory))?;
         }
 
         let manifest = ScreenshotBatchManifest {
@@ -498,8 +548,9 @@ fn save_rendered_file(
     };
     let target = staging.join(path);
     let mut output = secure_file(&target)?;
+    let mut hashed = HashingWriter::new(BufWriter::new(&mut output));
     {
-        let mut writer = BudgetWriter::new(&mut output, *remaining_bytes);
+        let mut writer = BudgetWriter::new(&mut hashed, *remaining_bytes);
 
         match format {
             SaveFormat::Txt => writer
@@ -549,11 +600,12 @@ fn save_rendered_file(
         *remaining_bytes = writer.remaining();
     }
 
+    let (byte_count, blake3) = hashed
+        .finish()
+        .map_err(|source| return filesystem_error(&target, source))?;
     output
         .sync_all()
         .map_err(|source| return filesystem_error(&target, source))?;
-
-    let (byte_count, blake3) = hash_regular_file(&target)?;
 
     return Ok(SavedFile {
         path: path.to_owned(),
@@ -563,6 +615,48 @@ fn save_rendered_file(
         truth_layer: truth_layer.map(str::to_owned),
         renderer: renderer.map(str::to_owned),
     });
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: blake3::Hasher,
+    byte_count: u64,
+}
+
+impl<W: Write> HashingWriter<BufWriter<W>> {
+    fn new(inner: BufWriter<W>) -> Self {
+        return Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            byte_count: 0,
+        };
+    }
+
+    fn finish(self) -> io::Result<(u64, String)> {
+        self.inner
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+
+        return Ok((self.byte_count, self.hasher.finalize().to_hex().to_string()));
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        let written = buf
+            .get(..count)
+            .ok_or_else(|| return io::Error::other("writer reported more bytes than offered"))?;
+        self.hasher.update(written);
+        self.byte_count = self
+            .byte_count
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        return Ok(count);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        return self.inner.flush();
+    }
 }
 
 fn validate_formats(formats: &[SaveFormat]) -> Result<()> {

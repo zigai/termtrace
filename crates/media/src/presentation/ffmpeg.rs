@@ -1,8 +1,9 @@
 use super::{
     filter_path_value, mapping::mapped_source_frame, plan_error, validation::validate_ass_resource,
 };
-use crate::{Error, Result};
+use crate::{tool_probe::cached_probe, Error, Result};
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -198,7 +199,7 @@ fn scheduled_semantic_boxes(
     let y_origin = plan.source_height.saturating_sub(geometry.text_height) / 2;
 
     for frame in &plan.change_frames {
-        let regions = match change.mode {
+        let mut regions = match change.mode {
             ChangeMode::DirtyRows => frame
                 .dirty_rows
                 .iter()
@@ -217,6 +218,14 @@ fn scheduled_semantic_boxes(
             _ => frame.changed_regions.clone(),
         };
 
+        // Adjacent filled cells blend exactly like their union; outlines would not.
+        if matches!(
+            change.mode,
+            ChangeMode::DirtyRows | ChangeMode::Heatmap | ChangeMode::Trail
+        ) {
+            regions = coalesce_regions(regions);
+        }
+
         for output_frame in &frame.output_frames {
             for region in &regions {
                 boxes.push(ScheduledBox {
@@ -231,6 +240,46 @@ fn scheduled_semantic_boxes(
     }
 
     return boxes;
+}
+
+// Merges only edge-adjacent, non-overlapping regions so every pixel stays covered exactly as often.
+fn coalesce_regions(mut regions: Vec<ChangeRegion>) -> Vec<ChangeRegion> {
+    regions.sort_by_key(|region| return (region.y, region.height, region.x, region.width));
+    let mut rows: Vec<ChangeRegion> = Vec::with_capacity(regions.len());
+
+    for region in regions {
+        if let Some(previous) = rows.last_mut()
+            && previous.y == region.y
+            && previous.height == region.height
+            && previous.x.checked_add(previous.width) == Some(region.x)
+            && let Some(width) = previous.width.checked_add(region.width)
+        {
+            previous.width = width;
+            continue;
+        }
+
+        rows.push(region);
+    }
+
+    rows.sort_by_key(|region| return (region.x, region.width, region.y, region.height));
+    let mut merged: Vec<ChangeRegion> = Vec::with_capacity(rows.len());
+
+    for region in rows {
+        if let Some(previous) = merged.last_mut()
+            && previous.x == region.x
+            && previous.width == region.width
+            && previous.y.checked_add(previous.height) == Some(region.y)
+            && let Some(height) = previous.height.checked_add(region.height)
+        {
+            previous.height = height;
+            continue;
+        }
+
+        merged.push(region);
+    }
+
+    merged.sort_by_key(|region| return (region.y, region.x, region.height, region.width));
+    return merged;
 }
 
 fn bounding_region(regions: &[ChangeRegion]) -> Option<ChangeRegion> {
@@ -555,21 +604,28 @@ pub(super) fn prepare_subtitle_resources(
 }
 
 fn require_ass_filter() -> Result<()> {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-filters"])
-        .output()
-        .map_err(|source| {
-            return Error::Filesystem {
-                path: PathBuf::from("ffmpeg"),
-                source,
-            };
-        })?;
+    let filters = cached_probe(&["ffmpeg"], "ffmpeg-list", "-filters", || {
+        let output = Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .map_err(|source| {
+                return Error::Filesystem {
+                    path: PathBuf::from("ffmpeg"),
+                    source,
+                };
+            })?;
 
-    if !output.status.success()
-        || !String::from_utf8_lossy(&output.stdout)
+        if !output.status.success() {
+            return Err(plan_error("FFmpeg filter listing failed"));
+        }
+        return Ok(output.stdout);
+    });
+
+    if !filters.is_ok_and(|filters| {
+        return String::from_utf8_lossy(&filters)
             .lines()
-            .any(|line| return line.split_whitespace().any(|field| return field == "ass"))
-    {
+            .any(|line| return line.split_whitespace().any(|field| return field == "ass"));
+    }) {
         return Err(plan_error(
             "FFmpeg ASS/libass filter is required for annotations or subtitle tracks",
         ));
@@ -622,6 +678,17 @@ pub(super) fn generated_ass(plan: &PresentationPlan) -> Result<String> {
         ));
     }
 
+    let mut markers_by_frame = HashMap::<u64, String>::new();
+
+    for marker in &plan.markers {
+        let labels = markers_by_frame.entry(marker.nominal_frame).or_default();
+        if !labels.is_empty() {
+            labels.push(',');
+        }
+
+        labels.push_str(&marker.label);
+    }
+
     for annotation in &plan.annotations {
         if let Some(text) = &annotation.text {
             write_ass_dialogue(
@@ -637,7 +704,7 @@ pub(super) fn generated_ass(plan: &PresentationPlan) -> Result<String> {
 
         for output_frame in annotation.output_start_frame..annotation.output_end_frame {
             let template = annotation.template.as_deref().unwrap_or_default();
-            let text = expand_annotation_template(plan, output_frame, template)?;
+            let text = expand_annotation_template(plan, &markers_by_frame, output_frame, template)?;
             write_ass_dialogue(
                 &mut ass,
                 plan,
@@ -756,6 +823,7 @@ fn escape_ass_text(text: &str) -> String {
 
 fn expand_annotation_template(
     plan: &PresentationPlan,
+    markers_by_frame: &HashMap<u64, String>,
     output_frame: u64,
     template: &str,
 ) -> Result<String> {
@@ -767,14 +835,14 @@ fn expand_annotation_template(
         })
         .ok_or_else(|| return plan_error("annotation frame has no source mapping"))?;
 
+    if !template.contains('{') {
+        return Ok(template.to_owned());
+    }
+
     let (source_frame, _) = mapped_source_frame(clip, output_frame);
-    let marker = plan
-        .markers
-        .iter()
-        .filter(|marker| return marker.nominal_frame == source_frame)
-        .map(|marker| return marker.label.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
+    let marker = markers_by_frame
+        .get(&source_frame)
+        .map_or("", String::as_str);
 
     let source_millis = source_frame.saturating_mul(1000) / u64::from(plan.fps);
     let source_time = format!("{}.{:03}s", source_millis / 1000, source_millis % 1000);
@@ -791,25 +859,29 @@ fn expand_annotation_template(
         .replace("{output_frame}", &output_frame.to_string())
         .replace("{source_frame}", &source_frame.to_string())
         .replace("{source_time}", &source_time)
-        .replace("{marker}", &marker)
+        .replace("{marker}", marker)
         .replace("{timecode}", &timecode));
 }
 
 pub(super) fn command_version(command: &str) -> Result<String> {
-    let output = Command::new(command)
-        .arg("-version")
-        .output()
-        .map_err(|source| {
-            return Error::Filesystem {
-                path: PathBuf::from(command),
-                source,
-            };
-        })?;
+    let stdout = cached_probe(&[command], "version", "", || {
+        let output = Command::new(command)
+            .arg("-version")
+            .output()
+            .map_err(|source| {
+                return Error::Filesystem {
+                    path: PathBuf::from(command),
+                    source,
+                };
+            })?;
 
-    if !output.status.success() {
-        return Err(plan_error(format!("{command} -version failed")));
-    }
-    return String::from_utf8_lossy(&output.stdout)
+        if !output.status.success() {
+            return Err(plan_error(format!("{command} -version failed")));
+        }
+        return Ok(output.stdout);
+    })?;
+
+    return String::from_utf8_lossy(&stdout)
         .lines()
         .next()
         .map(str::to_owned)
@@ -961,15 +1033,35 @@ pub(super) fn probe_video_file(
     directory: &Path,
     filename: &str,
     gif: bool,
+    frame_timestamps: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<serde_json::Value> {
+    const STREAM_ENTRIES: &str = "stream=codec_name,pix_fmt,width,height,r_frame_rate,avg_frame_rate,time_base,nb_read_frames,color_range,color_space,color_transfer,color_primaries:format=format_name,duration";
+
     let mut args: Vec<String> = ["-v", "error"].map(str::to_owned).to_vec();
 
     if gif {
         args.extend(["-min_delay", "0"].map(str::to_owned));
     }
 
-    args.extend(["-i", filename, "-select_streams", "v:0", "-count_frames", "-show_entries",
-        "stream=codec_name,pix_fmt,width,height,r_frame_rate,avg_frame_rate,time_base,nb_read_frames,color_range,color_space,color_transfer,color_primaries:format=format_name,duration", "-of", "json"].map(str::to_owned));
+    let entries = if frame_timestamps {
+        format!("{STREAM_ENTRIES}:frame=best_effort_timestamp_time")
+    } else {
+        STREAM_ENTRIES.to_owned()
+    };
+
+    args.extend(
+        [
+            "-i",
+            filename,
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+        ]
+        .map(str::to_owned),
+    );
+    args.extend([entries, "-of".to_owned(), "json".to_owned()]);
 
     let stem = format!("{filename}-probe");
     run_logged_command(
@@ -977,7 +1069,7 @@ pub(super) fn probe_video_file(
         &args,
         directory,
         &stem,
-        None,
+        cancelled,
         Duration::from_secs(3600),
     )?;
 

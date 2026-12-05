@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{Error, Result};
 use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Read as _, Write as _},
+    fs::File,
+    io::{BufRead as _, BufReader, BufWriter, Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -17,6 +17,7 @@ use termtrace_model::artifact::{
 
 const MAP_MEMBER: &str = "video-map.jsonl";
 const ALIGNED_MEMBER: &str = "settled-source.mkv";
+const MAX_MAP_LINE_BYTES: u64 = 64 * 1024;
 
 pub(super) struct SettledSource {
     pub video: PathBuf,
@@ -98,6 +99,7 @@ pub(super) fn settled_source_frames(
 /// Build a settled frame schedule from one verified native video capture.
 pub(super) fn schedule_for_capture(
     video: &Path,
+    manifest: &VisualManifest,
     clips: &[NormalizedClip],
     output_frame_count: u64,
     fps: u16,
@@ -106,32 +108,12 @@ pub(super) fn schedule_for_capture(
         .parent()
         .ok_or_else(|| return plan_error("native capture video has no directory"))?;
 
-    let manifest_path = directory.join("manifest.json");
-    if !manifest_path.is_file() {
-        return Ok(None);
-    }
-
-    let manifest_bytes = fs::read(&manifest_path).map_err(|source| {
-        return Error::Filesystem {
-            path: manifest_path.clone(),
-            source,
-        };
-    })?;
-
-    let manifest: VisualManifest = serde_json::from_slice(&manifest_bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: manifest_path,
-            json_path: "$".to_owned(),
-            source,
-        };
-    })?;
-
     if manifest.capture_kind != "video" {
         return Ok(None);
     }
 
-    let entries = read_verified_map(directory, &manifest)?;
-    let frame_count = native_cfr_frame_count(&manifest)?;
+    let entries = read_verified_map(directory, manifest)?;
+    let frame_count = native_cfr_frame_count(manifest)?;
     let schedule = settled_source_frames(clips, output_frame_count, fps, &entries)?;
 
     if let Some(&frame) = schedule.iter().find(|frame| return **frame >= frame_count) {
@@ -228,44 +210,59 @@ fn read_verified_map(directory: &Path, manifest: &VisualManifest) -> Result<Vec<
         .ok_or_else(|| return plan_error("native video map is absent from its manifest"))?;
 
     let path = directory.join(MAP_MEMBER);
-    let contents = fs::read(&path).map_err(|source| {
+    let filesystem = |source| {
         return Error::Filesystem {
             path: path.clone(),
             source,
         };
-    })?;
-
-    if u64::try_from(contents.len()).unwrap_or(u64::MAX) != member.byte_length
-        || blake3::hash(&contents).to_hex().as_str() != member.blake3
-    {
-        return Err(plan_error(
-            "native video map content does not match its manifest",
-        ));
-    }
-
+    };
+    let mut reader = BufReader::new(File::open(&path).map_err(filesystem)?);
+    let mut hasher = blake3::Hasher::new();
+    let mut byte_length = 0_u64;
+    let mut line = Vec::new();
     let mut entries = Vec::new();
 
-    for (index, line) in contents.split(|byte| return *byte == b'\n').enumerate() {
-        if line.is_empty() {
-            continue;
+    for index in 1_usize.. {
+        line.clear();
+        // One byte past the limit is enough to reject an oversized line without buffering it.
+        let read = (&mut reader)
+            .take(MAX_MAP_LINE_BYTES + 2)
+            .read_until(b'\n', &mut line)
+            .map_err(filesystem)?;
+
+        if read == 0 {
+            break;
         }
 
-        if line.len() > 64 * 1024 {
+        hasher.update(&line);
+        byte_length = byte_length.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+
+        let content = line.strip_suffix(b"\n").unwrap_or(&line);
+        if u64::try_from(content.len()).unwrap_or(u64::MAX) > MAX_MAP_LINE_BYTES {
             return Err(plan_error(format!(
-                "native video-map line {} exceeds 64 KiB",
-                index.saturating_add(1)
+                "native video-map line {index} exceeds 64 KiB"
             )));
         }
 
+        if content.is_empty() {
+            continue;
+        }
+
         entries.push(
-            serde_json::from_slice::<VideoMapEntry>(line).map_err(|source| {
+            serde_json::from_slice::<VideoMapEntry>(content).map_err(|source| {
                 return Error::InvalidJson {
                     path: path.clone(),
-                    json_path: format!("line {}", index.saturating_add(1)),
+                    json_path: format!("line {index}"),
                     source,
                 };
             })?,
         );
+    }
+
+    if byte_length != member.byte_length || hasher.finalize().to_hex().as_str() != member.blake3 {
+        return Err(plan_error(
+            "native video map content does not match its manifest",
+        ));
     }
 
     if entries.is_empty() {

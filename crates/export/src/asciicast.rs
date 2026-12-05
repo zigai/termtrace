@@ -2,12 +2,18 @@
 
 use crate::{Error, Result};
 use serde::Serialize;
-use std::{collections::HashMap, io::Write, path::Path, str, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+    path::Path,
+    str,
+    time::Duration,
+};
 use termtrace_evidence::{
-    artifact::{finish_writer, secure_writer},
+    artifact::{commit_directory, finish_writer, secure_writer},
     event_log::{EventLogCursor, EventLogSummary},
 };
-use termtrace_model::execution::event::{Event, OperationStatus};
+use termtrace_model::execution::event::{Event, EventLogHeader, OperationStatus};
 use termtrace_model::execution::layout::SessionLayout;
 use termtrace_model::value::ByteString;
 use uuid::Uuid;
@@ -38,11 +44,50 @@ struct CastEnvironment<'term> {
 pub fn export(session_directory: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
     let session = session_directory.as_ref();
     let output = output.as_ref();
-    let mut writer = secure_writer(output)?;
-    export_to_writer(session, &mut writer, output)?;
-    finish_writer(writer, output)?;
+    let parent = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => return Err(Error::invalid("asciicast path has no parent")),
+    };
 
-    return Ok(());
+    let name = output
+        .file_name()
+        .ok_or_else(|| return Error::invalid("asciicast path has no basename"))?;
+
+    if fs_err::symlink_metadata(output).is_ok() {
+        return Err(Error::filesystem(
+            output,
+            io::Error::from(io::ErrorKind::AlreadyExists),
+        ));
+    }
+
+    // The cursor validates the log while the cast is written, so the cast is staged and
+    // published only once the complete log has verified.
+    let staging = parent.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        Uuid::now_v7()
+    ));
+
+    let result = (|| -> Result<()> {
+        let mut writer = secure_writer(&staging)?;
+        let cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
+        let header = cursor.header().clone();
+        write_cast(&header, cursor, &mut writer, output)?;
+        finish_writer(writer, &staging)?;
+
+        // A no-replace rename of the staged file; the helper accepts any directory entry.
+        return Ok(commit_directory(parent, &staging, output, false)?);
+    })();
+
+    let cleanup = match fs_err::remove_file(&staging) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(Error::filesystem(&staging, error))
+        }
+        _ => Ok(()),
+    };
+
+    return result.and(cleanup);
 }
 
 /// Export an asciinema v2 cast to an arbitrary writer.
@@ -58,20 +103,27 @@ pub fn export_to_writer(
 ) -> Result<()> {
     let session = session_directory.as_ref();
     let path = display_path.as_ref();
+    // Validating the whole log first keeps a corrupt log from emitting any cast output.
     let log = EventLogSummary::read(SessionLayout::new(session).event_log())?;
-    let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
+    let cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
 
+    return write_cast(&log.header, cursor, &mut writer, path);
+}
+
+fn write_cast(
+    header: &EventLogHeader,
+    mut cursor: EventLogCursor,
+    mut writer: impl Write,
+    path: &Path,
+) -> Result<()> {
     write_line(
         &mut writer,
         &CastHeader {
             version: 2,
-            width: log.header.cols,
-            height: log.header.rows,
-            timestamp: u64::try_from(log.header.started_unix_ns / 1_000_000_000)
-                .unwrap_or(u64::MAX),
-            env: CastEnvironment {
-                term: &log.header.term,
-            },
+            width: header.cols,
+            height: header.rows,
+            timestamp: u64::try_from(header.started_unix_ns / 1_000_000_000).unwrap_or(u64::MAX),
+            env: CastEnvironment { term: &header.term },
         },
         path,
     )?;
@@ -168,6 +220,16 @@ fn write_cast_event(
     data: &[u8],
     path: &Path,
 ) -> Result<()> {
+    if pending.is_empty()
+        && let Ok(text) = str::from_utf8(data)
+    {
+        if !text.is_empty() {
+            write_line(writer, &(seconds, code, text), path)?;
+        }
+
+        return Ok(());
+    }
+
     pending.extend_from_slice(data);
     let incomplete = pending.utf8_chunks().last().map_or(0, |chunk| {
         return if str::from_utf8(chunk.invalid())

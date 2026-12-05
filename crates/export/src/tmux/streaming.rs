@@ -1,20 +1,21 @@
 //! Aggregate exports with a bounded manifest and a streamed track inventory.
 
 use super::{
-    bundle, commit_directory, create_private_directory, journal, parse_aggregate,
-    read_regular_bounded, sync_directory, track_directory, validate_aggregate,
-    validate_destination, visit_source_tracks, write_secure, BundleProfile,
-    BundleVerificationPolicy, ByteString, DirectoryCleanup, Error, Result, TmuxBundleTrack,
-    TmuxRecordingManifest, Uuid, MAX_AGGREGATE_MANIFEST_BYTES,
+    bundle, commit_directory, create_private_directory, destination_candidate, journal,
+    parse_aggregate, read_regular_bounded, reject_destination_inside_track, sync_directory,
+    track_directory, validate_aggregate, visit_source_tracks, write_secure, BundleProfile,
+    BundleVerificationPolicy, ByteString, DirectoryCleanup, Error, Result, SourceTrack,
+    TmuxBundleTrack, TmuxRecordingManifest, Uuid, MAX_AGGREGATE_MANIFEST_BYTES,
 };
 use std::os::unix::ffi::OsStrExt as _;
 use std::{
-    io::{BufRead as _, BufReader, Read as _, Write as _},
+    fs::File,
+    io::{BufRead as _, BufReader, BufWriter, Read as _, Write as _},
+    num::NonZeroUsize,
     path::Path,
+    thread,
 };
-use termtrace_evidence::artifact::{
-    finish_writer, hash_regular_file, open_regular_file_nofollow, secure_writer,
-};
+use termtrace_evidence::artifact::{finish_writer, open_regular_file_nofollow, secure_writer};
 use termtrace_tmux::artifact::TmuxStreamingBundleManifest;
 
 const FORMAT: &str = "termtrace-tmux-streaming-bundle";
@@ -50,11 +51,11 @@ pub fn create(
     let aggregate = parse_aggregate(aggregate_manifest, &bytes)?;
     validate_aggregate(&aggregate)?;
 
-    validate_destination(destination, aggregate_manifest, &[])?;
+    let candidate = destination_candidate(destination, aggregate_manifest)?;
 
     // Validate every source before creating a destination that might lie inside it.
     visit_source_tracks(aggregate_manifest, &aggregate, |source| {
-        return validate_destination(destination, aggregate_manifest, &[source]);
+        return reject_destination_inside_track(&candidate, &source);
     })?;
 
     let parent = match destination.parent() {
@@ -80,54 +81,38 @@ pub fn create(
 
     create_private_directory(&staging.join("tracks"))?;
     let inventory_path = staging.join(INVENTORY);
-    let mut writer = secure_writer(&inventory_path)?;
-    let mut count = 0_usize;
+    let mut inventory = InventoryWriter {
+        path: &inventory_path,
+        writer: secure_writer(&inventory_path)?,
+        hasher: blake3::Hasher::new(),
+        bytes: 0,
+        count: 0,
+    };
 
+    let workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let mut batch = Vec::with_capacity(workers);
+
+    // Tracks export concurrently in bounded batches; inventory rows keep source order.
     visit_source_tracks(aggregate_manifest, &aggregate, |source| {
-        let directory = track_directory(count, source.pane_id.as_deref());
-        let nested = bundle::create(
-            &source.session,
-            &staging.join(&directory),
-            BundleProfile::Forensic,
-            None,
-        )?;
-
-        if nested.session_id != source.session_id {
-            return Err(Error::invalid(
-                "historical track identity differs from its canonical session",
-            ));
+        batch.push(source);
+        if batch.len() < workers {
+            return Ok(());
         }
-
-        let track = TmuxBundleTrack {
-            role: source.role.to_owned(),
-            pane_id: source.pane_id,
-            session_id: nested.session_id,
-            canonical_session: ByteString::from(source.session.as_os_str().as_bytes()),
-            directory,
-            source_final_event_hash: nested.source_final_event_hash,
-        };
-        let mut row = serde_json::to_vec(&track)
-            .map_err(|error| return Error::json(&inventory_path, error))?;
-        row.push(b'\n');
-        if u64::try_from(row.len()).unwrap_or(u64::MAX) > MAX_ROW_BYTES {
-            return Err(Error::invalid(
-                "tmux track inventory row exceeds its byte budget",
-            ));
-        }
-
-        writer
-            .write_all(&row)
-            .map_err(|error| return Error::filesystem(&inventory_path, error))?;
-
-        count = count
-            .checked_add(1)
-            .ok_or_else(|| return Error::invalid("tmux track count overflow"))?;
-
-        return Ok(());
+        return export_tracks(&staging, &mut batch, &mut inventory);
     })?;
 
+    export_tracks(&staging, &mut batch, &mut inventory)?;
+    let InventoryWriter {
+        writer,
+        hasher,
+        bytes: inventory_bytes,
+        count,
+        ..
+    } = inventory;
+
     finish_writer(writer, &inventory_path)?;
-    let (inventory_bytes, inventory_hash) = hash_regular_file(&inventory_path)?;
+
+    let inventory_hash = hasher.finalize().to_hex().to_string();
     let manifest = TmuxStreamingBundleManifest {
         format: FORMAT.to_owned(),
         version: VERSION,
@@ -155,6 +140,93 @@ pub fn create(
     cleanup.disarm();
 
     return Ok(manifest);
+}
+
+struct InventoryWriter<'path> {
+    path: &'path Path,
+    writer: BufWriter<File>,
+    hasher: blake3::Hasher,
+    bytes: u64,
+    count: usize,
+}
+
+fn export_tracks(
+    staging: &Path,
+    batch: &mut Vec<SourceTrack>,
+    inventory: &mut InventoryWriter<'_>,
+) -> Result<()> {
+    let first = inventory.count;
+    let exported = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(batch.len());
+
+        for (offset, source) in batch.iter().enumerate() {
+            let directory =
+                track_directory(first.saturating_add(offset), source.pane_id.as_deref());
+
+            handles.push(scope.spawn(move || {
+                let nested = bundle::create(
+                    &source.session,
+                    &staging.join(&directory),
+                    BundleProfile::Forensic,
+                    None,
+                )?;
+
+                return Ok((directory, nested));
+            }));
+        }
+
+        return handles
+            .into_iter()
+            .map(|handle| {
+                return handle
+                    .join()
+                    .map_err(|_panic| return Error::invalid("tmux track export panicked"))?;
+            })
+            .collect::<Vec<Result<_>>>();
+    });
+
+    for (source, exported) in batch.drain(..).zip(exported) {
+        let (directory, nested) = exported?;
+
+        if nested.session_id != source.session_id {
+            return Err(Error::invalid(
+                "historical track identity differs from its canonical session",
+            ));
+        }
+
+        let track = TmuxBundleTrack {
+            role: source.role.to_owned(),
+            pane_id: source.pane_id,
+            session_id: nested.session_id,
+            canonical_session: ByteString::from(source.session.as_os_str().as_bytes()),
+            directory,
+            source_final_event_hash: nested.source_final_event_hash,
+        };
+        let mut row = serde_json::to_vec(&track)
+            .map_err(|error| return Error::json(inventory.path, error))?;
+        row.push(b'\n');
+
+        let row_bytes = u64::try_from(row.len()).unwrap_or(u64::MAX);
+        if row_bytes > MAX_ROW_BYTES {
+            return Err(Error::invalid(
+                "tmux track inventory row exceeds its byte budget",
+            ));
+        }
+
+        inventory
+            .writer
+            .write_all(&row)
+            .map_err(|error| return Error::filesystem(inventory.path, error))?;
+
+        inventory.hasher.update(&row);
+        inventory.bytes = inventory.bytes.saturating_add(row_bytes);
+        inventory.count = inventory
+            .count
+            .checked_add(1)
+            .ok_or_else(|| return Error::invalid("tmux track count overflow"))?;
+    }
+
+    return Ok(());
 }
 
 /// Verify every exported track against the caller-owned aggregate and canonical sessions.
@@ -222,15 +294,15 @@ fn verify_contents(
     journal::visit(&lifecycle, boundary, |_| return Ok(()))?;
 
     let inventory = directory.join(INVENTORY);
-    let (bytes, hash) = hash_regular_file(&inventory)?;
+    // The digest is checked while the rows are verified below.
+    let (file, bytes) = open_regular_file_nofollow(&inventory)?;
 
-    if bytes != manifest.track_inventory_bytes || hash != manifest.track_inventory_blake3 {
+    if bytes != manifest.track_inventory_bytes {
         return Err(Error::invalid(
             "tmux track inventory digest or length changed",
         ));
     }
 
-    let (file, _) = open_regular_file_nofollow(&inventory)?;
     let mut reader = BufReader::new(file);
     let mut count = 0_usize;
     let mut hasher = blake3::Hasher::new();

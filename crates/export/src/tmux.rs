@@ -136,11 +136,7 @@ fn validate_aggregate(aggregate: &TmuxRecordingManifest) -> Result<()> {
     return Ok(());
 }
 
-fn validate_destination(
-    destination: &Path,
-    aggregate_manifest: &Path,
-    tracks: &[SourceTrack],
-) -> Result<()> {
+fn destination_candidate(destination: &Path, aggregate_manifest: &Path) -> Result<PathBuf> {
     let parent = match destination.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         Some(_) => Path::new("."),
@@ -173,20 +169,20 @@ fn validate_destination(
             "tmux evidence export destination must be outside the aggregate recording",
         ));
     }
+    return Ok(candidate);
+}
 
-    for track in tracks {
-        let canonical = track
-            .session
-            .canonicalize()
-            .map_err(|source| return Error::filesystem(&track.session, source))?;
+fn reject_destination_inside_track(candidate: &Path, track: &SourceTrack) -> Result<()> {
+    let canonical = track
+        .session
+        .canonicalize()
+        .map_err(|source| return Error::filesystem(&track.session, source))?;
 
-        if candidate.starts_with(&canonical) {
-            return Err(Error::invalid(
-                "tmux evidence export destination must be outside every canonical track",
-            ));
-        }
+    if candidate.starts_with(&canonical) {
+        return Err(Error::invalid(
+            "tmux evidence export destination must be outside every canonical track",
+        ));
     }
-
     return Ok(());
 }
 
