@@ -108,8 +108,10 @@ pub(in crate::cli) fn run_screen(
             return write_session_lifecycle(response, &resolved, "screen", ExitCode::FAILURE);
         }
 
-        // A failed formatted replay falls through so the ordinary path reports its own error.
-        let preformatted = if resolved.phase == SessionPhase::Completed {
+        // A failed formatted replay falls through so the ordinary path reports its own error;
+        // `--since` resolves and compares the state hash first so unchanged outputs skip formatting.
+        let preformatted = if resolved.phase == SessionPhase::Completed && arguments.since.is_none()
+        {
             completed_format(arguments.format).and_then(|format| {
                 return observe_formatted(
                     &session,
