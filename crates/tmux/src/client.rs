@@ -131,7 +131,11 @@ impl TmuxClient {
         return Ok(());
     }
 
-    fn checked(&self, mut command: Command) -> Result<Vec<u8>> {
+    fn checked(&self, command: Command) -> Result<Vec<u8>> {
+        return self.checked_raw(command).map(trim_one_newline);
+    }
+
+    fn checked_raw(&self, mut command: Command) -> Result<Vec<u8>> {
         let output = command.output().map_err(|error| {
             return Error::Tmux(format!(
                 "could not run tmux executable {}: {error}",
@@ -146,7 +150,7 @@ impl TmuxClient {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        return Ok(trim_one_newline(output.stdout));
+        return Ok(output.stdout);
     }
 
     /// Check that the executable is tmux 3.6 or newer, the oldest release that prints format
@@ -272,45 +276,10 @@ impl TmuxClient {
             arguments.extend([";", "show-options", "-gqv", name]);
         }
 
-        let mut output = self.output(arguments)?;
-
-        if global.is_none() {
-            output.push(b'\n');
-        }
-
-        let end = output
-            .windows(ROW_END.len())
-            .position(|window| return window == ROW_END)
-            .ok_or_else(|| {
-                return Error::Tmux("tmux returned an unterminated option row".to_owned());
-            })?;
-        let (row, tail) = output.split_at(end);
-        let tail = tail.get(ROW_END.len()..).unwrap_or_default().to_vec();
-        let mut fields = decode_fields(row).into_iter();
-        let (Some(pid), Some(socket_path)) = (fields.next(), fields.next()) else {
-            return Err(Error::Tmux(
-                "tmux returned an invalid option row".to_owned(),
-            ));
-        };
-        let values = names
-            .iter()
-            .copied()
-            .zip(fields.by_ref())
-            .collect::<Vec<_>>();
-
-        if values.len() != names.len() || fields.next().is_some() {
-            return Err(Error::Tmux(
-                "tmux returned an invalid option row".to_owned(),
-            ));
-        }
-        return Ok((
-            OptionValues {
-                pid,
-                socket_path,
-                values,
-            },
-            tail,
-        ));
+        let mut command = self.command();
+        command.args(arguments);
+        let output = self.checked_raw(command)?;
+        return parse_options_output(names, &output);
     }
 
     /// Whether the current integration version is enabled.
@@ -934,6 +903,42 @@ pub fn hook_name(name: &str) -> String {
     return format!("{name}[{HOOK_INDEX}]");
 }
 
+fn parse_options_output(names: &[&'static str], output: &[u8]) -> Result<(OptionValues, Vec<u8>)> {
+    let end = output
+        .windows(ROW_END.len())
+        .position(|window| return window == ROW_END)
+        .ok_or_else(|| {
+            return Error::Tmux("tmux returned an unterminated option row".to_owned());
+        })?;
+    let (row, tail) = output.split_at(end);
+    let tail = trim_one_newline(tail.get(ROW_END.len()..).unwrap_or_default().to_vec());
+    let mut fields = decode_fields(row).into_iter();
+    let (Some(pid), Some(socket_path)) = (fields.next(), fields.next()) else {
+        return Err(Error::Tmux(
+            "tmux returned an invalid option row".to_owned(),
+        ));
+    };
+    let values = names
+        .iter()
+        .copied()
+        .zip(fields.by_ref())
+        .collect::<Vec<_>>();
+
+    if values.len() != names.len() || fields.next().is_some() {
+        return Err(Error::Tmux(
+            "tmux returned an invalid option row".to_owned(),
+        ));
+    }
+    return Ok((
+        OptionValues {
+            pid,
+            socket_path,
+            values,
+        },
+        tail,
+    ));
+}
+
 fn trim_one_newline(mut bytes: Vec<u8>) -> Vec<u8> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -1006,5 +1011,41 @@ mod tests {
             .get(1)
             .is_some_and(|row| return row.snapshot.recording_session.is_none()));
         assert!(parse_rows(b"0\x1f%1\x1e\n").is_err());
+    }
+
+    #[test]
+    fn batched_options_parse_absent_empty_and_multiline_global_values() {
+        let row = b"42\x1f/tmp/tmux.sock\x1fenabled\x1e\n";
+        let (parsed, global) =
+            parse_options_output(&["@termtrace"], row).expect("unset optional global value");
+
+        assert_eq!(parsed.pid, b"42");
+        assert_eq!(parsed.socket_path, b"/tmp/tmux.sock");
+        assert_eq!(parsed.option("@termtrace").expect("option"), b"enabled");
+        assert_eq!(global, b"");
+
+        let mut empty_global = row.to_vec();
+        empty_global.push(b'\n');
+        let (_, global) =
+            parse_options_output(&["@termtrace"], &empty_global).expect("empty global value");
+
+        assert_eq!(global, b"");
+
+        let mut multiline_global = row.to_vec();
+        multiline_global.extend_from_slice(b"first\nsecond\n");
+        let (_, global) = parse_options_output(&["@termtrace"], &multiline_global)
+            .expect("multiline global value");
+
+        assert_eq!(global, b"first\nsecond");
+
+        let mut trailing_newline_global = row.to_vec();
+        trailing_newline_global.extend_from_slice(b"first\n\n");
+        let (_, global) = parse_options_output(&["@termtrace"], &trailing_newline_global)
+            .expect("global value ending in newline");
+
+        assert_eq!(global, b"first\n");
+        assert!(
+            parse_options_output(&["@termtrace"], b"42\x1f/tmp/tmux.sock\x1fenabled\x1e").is_err()
+        );
     }
 }
