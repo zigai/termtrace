@@ -270,8 +270,17 @@ impl TmuxClient {
         );
 
         // `display-message` passes its format through strftime, which corrupts the percent
-        // encoding; `list-commands` expands it once, for its single named command.
-        let mut arguments = vec!["list-commands", "-F", format.as_str(), "display-message"];
+        // encoding; `list-commands` expands it once, for its single named command. Unlike a
+        // read, `list-commands` starts a missing server; `-N` keeps it from starting one
+        // without the configuration a private server's first command passes.
+        let mut arguments = vec![
+            "-N",
+            "list-commands",
+            "-F",
+            format.as_str(),
+            "display-message",
+        ];
+
         if let Some(name) = global {
             arguments.extend([";", "show-options", "-gqv", name]);
         }
