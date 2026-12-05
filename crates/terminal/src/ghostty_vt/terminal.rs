@@ -276,6 +276,10 @@ impl GhosttyVt {
 
         if !bytes.is_empty() {
             self.hold_probe.unknown();
+
+            if self.render_holds {
+                self.note_unmarked_rows(bytes);
+            }
         }
 
         while !bytes.is_empty() {
@@ -375,6 +379,11 @@ impl GhosttyVt {
 
                     let target =
                         hold_final.map_or(rest, |end| return rest.get(..end).unwrap_or_default());
+
+                    if self.render_holds {
+                        self.note_unmarked_rows(target);
+                    }
+
                     let stop = self.write_until(target, GROUND | OSC_START);
                     self.hold_probe
                         .advance(rest.get(..stop.consumed).unwrap_or_default());
@@ -571,9 +580,9 @@ impl GhosttyVt {
     }
 
     fn vt_write(&mut self, bytes: &[u8]) {
-        unsafe { sys::ghostty_terminal_vt_write(self.terminal, bytes.as_ptr(), bytes.len()) };
-
         self.note_unmarked_rows(bytes);
+
+        unsafe { sys::ghostty_terminal_vt_write(self.terminal, bytes.as_ptr(), bytes.len()) };
     }
 
     // Ghostty can attach a zero-width codepoint to a cell without marking its row dirty.
@@ -627,7 +636,11 @@ impl GhosttyVt {
                 introducer: 0,
             }
         };
-        self.note_unmarked_rows(bytes.get(..stop.consumed).unwrap_or(bytes));
+
+        if !self.render_holds {
+            self.note_unmarked_rows(bytes.get(..stop.consumed).unwrap_or(bytes));
+        }
+
         return stop;
     }
 
@@ -1559,5 +1572,50 @@ mod tests {
             .iter()
             .all(|step| return !step.hold_edge));
         assert!(plain.synchronized_output().expect("mode"));
+    }
+
+    #[test]
+    fn hold_start_captures_preceding_combining_mark_with_warm_snapshot() {
+        let attachment = "\u{0301}\x1b[?2026hhidden".as_bytes();
+
+        for stepped in [false, true] {
+            for snapshot_at_edge in [false, true] {
+                if !stepped && snapshot_at_edge {
+                    continue;
+                }
+
+                let mut terminal = GhosttyVt::new(20, 4, 0).expect("create terminal");
+                terminal.capture_render_holds().expect("capture holds");
+                terminal.write(b"\x1b[?2027le");
+                let warm = terminal.snapshot().expect("warm snapshot");
+                assert_eq!(warm.grid[0].cells[0].grapheme, "e");
+
+                if stepped {
+                    let mut rest = attachment;
+                    while !rest.is_empty() {
+                        let step = terminal.write_step(rest);
+                        if snapshot_at_edge && step.hold_edge {
+                            let edge = terminal.snapshot().expect("edge snapshot");
+                            assert_eq!(edge.grid[0].cells[0].grapheme, "e\u{0301}");
+                        }
+
+                        rest = rest.get(step.consumed..).unwrap_or_default();
+                    }
+                } else {
+                    terminal.write(attachment);
+                }
+
+                let holds = terminal.take_render_holds().expect("take render holds");
+                let [RenderHold::Began(kept)] = holds.as_slice() else {
+                    panic!(
+                        "expected one hold start (stepped={stepped}, snapshot_at_edge={snapshot_at_edge}), got {holds:?}"
+                    );
+                };
+                assert_eq!(
+                    kept.grid[0].cells[0].grapheme, "e\u{0301}",
+                    "stepped={stepped}, snapshot_at_edge={snapshot_at_edge}"
+                );
+            }
+        }
     }
 }
