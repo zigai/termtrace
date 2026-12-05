@@ -14,7 +14,8 @@ use crate::{
 };
 use resvg::{
     tiny_skia::{
-        Color, GradientStop, LinearGradient, Paint, Pixmap, Point, Rect, SpreadMode, Transform,
+        Color, GradientStop, LinearGradient, Paint, Pixmap, PixmapPaint, Point, Rect, SpreadMode,
+        Transform,
     },
     usvg::{
         fontdb::{Database, Family, Query, Weight},
@@ -184,12 +185,44 @@ pub(crate) fn render_frame(
         geometry.canvas_width,
         geometry.canvas_height,
     )?;
-    draw_framed_pane(&mut canvas, &pane, &content.pixmap);
+
+    let backed = backed_content(&content.pixmap, &resolved.titlebar)?;
+    draw_framed_pane(
+        &mut canvas,
+        &pane,
+        backed.as_ref().unwrap_or(&content.pixmap),
+    );
 
     return Ok(RenderedFrame {
         pixmap: canvas,
         card,
     });
+}
+
+fn backed_content(content: &Pixmap, backing: &Rgba) -> Result<Option<Pixmap>> {
+    if backing.a == 0
+        || content
+            .pixels()
+            .iter()
+            .all(|pixel| return pixel.alpha() == u8::MAX)
+    {
+        return Ok(None);
+    }
+
+    let mut pixmap = Pixmap::new(content.width(), content.height())
+        .ok_or_else(|| return frame_error("allocate framed card backing"))?;
+    pixmap.fill(Color::from_rgba8(
+        backing.r, backing.g, backing.b, backing.a,
+    ));
+    pixmap.draw_pixmap(
+        0,
+        0,
+        content.as_ref(),
+        &PixmapPaint::default(),
+        Transform::default(),
+        None,
+    );
+    return Ok(Some(pixmap));
 }
 
 /// Static window chrome with a transparent terminal area.
@@ -2470,5 +2503,56 @@ mod tests {
         assert_eq!(plan.bands, vec![2..4, 7..8]);
         assert_eq!(plan.columns, 1..2);
         assert_eq!(plan.rows, 3);
+    }
+
+    #[test]
+    fn still_frame_preserves_card_backing_under_transparent_capture_pixels() {
+        let transparent_and_semi = capture(WIDTH, HEIGHT, |x, _| {
+            if x < WIDTH / 2 {
+                return [0, 0, 0, 0];
+            }
+            // Premultiplied RGBA for 50% opaque pure red.
+            return [128, 0, 0, 128];
+        });
+
+        let mut frame_settings = settings(FramePreset::Macos);
+        frame_settings.titlebar_color = Some("#112233".to_owned());
+        frame_settings.background = Some(FrameBackground::Color("#00ff00".to_owned()));
+        frame_settings.edge = Some(FrameEdge {
+            color: Some("#ff00ff".to_owned()),
+            width_px: Some(2.0),
+        });
+        let framed = pixmap(&frame(&transparent_and_semi, &frame_settings).expect("frame"));
+        assert_eq!(
+            rgba(&framed, 0, 0),
+            [0, 255, 0, 255],
+            "outer canvas keeps its background"
+        );
+        assert_eq!(
+            rgba(&framed, 150, 200),
+            [0x11, 0x22, 0x33, 255],
+            "transparent capture reveals card backing, not outer canvas"
+        );
+
+        let semi = rgba(&framed, 350, 200);
+
+        assert_eq!(semi[3], 255);
+        assert!(
+            semi[0] > 0x60 && semi[1] < 0x22 && semi[2] < 0x33,
+            "semi-transparent capture blends over card backing, not outer green: {semi:?}"
+        );
+
+        let bottom_corner_y = 112 + 56 + HEIGHT - 1;
+
+        assert_ne!(
+            rgba(&framed, 112, bottom_corner_y),
+            [0x11, 0x22, 0x33, 255],
+            "rounded corner outside card mask must not show card backing"
+        );
+        assert_eq!(
+            rgba(&framed, 312, 112),
+            [255, 0, 255, 255],
+            "edge stroke renders on top of card"
+        );
     }
 }
