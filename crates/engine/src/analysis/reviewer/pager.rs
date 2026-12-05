@@ -387,7 +387,7 @@ impl<'query> TargetFinder<'query> {
         let selected = match self.query {
             ReviewQuery::Final => return PageTarget::Final,
             ReviewQuery::State(target) => Some(*target),
-            ReviewQuery::Marker(_) | ReviewQuery::Event { .. } => self.last,
+            ReviewQuery::Marker(_) | ReviewQuery::Event { .. } => self.candidate.or(self.last),
             ReviewQuery::Move { .. } | ReviewQuery::Search { .. } => self.candidate,
         };
         return selected.map_or(PageTarget::Nothing, PageTarget::State);
@@ -414,48 +414,65 @@ impl SearchVerdict {
     }
 }
 
-type VisitedState = (StateRecord, SemanticState);
+#[derive(Clone)]
+struct PageCandidate {
+    entry: ReviewEntry,
+    bytes: usize,
+}
 
 const PAGE_BEFORE: usize = REVIEW_PAGE_STATES;
 const PAGE_AFTER: usize = REVIEW_PAGE_STATES / 2;
 const PAGE_SPAN: usize = PAGE_BEFORE + 1 + PAGE_AFTER;
 
-// Viewport text is rendered only for states of the final page.
+// Viewport text is bounded and rendered as states arrive so large grids cannot exceed the page
+// budget before `finish()`.
 #[derive(Default)]
 struct PageWindow {
-    recent: VecDeque<VisitedState>,
+    recent: VecDeque<PageCandidate>,
+    recent_bytes: usize,
     candidate: Option<usize>,
     after: usize,
-    pinned: Option<Vec<VisitedState>>,
+    pinned: Option<Vec<PageCandidate>>,
 }
 
 impl PageWindow {
     fn push(&mut self, record: &StateRecord, state: &SemanticState, candidate: bool) {
-        if self.recent.len() == PAGE_SPAN {
+        let entry = ReviewEntry::new(record, state);
+        let bytes = entry_bytes(&entry);
+
+        while !self.recent.is_empty()
+            && (self.recent.len() >= PAGE_SPAN
+                || self.recent_bytes.saturating_add(bytes) > MAX_PAGE_TEXT_BYTES)
+        {
             // The oldest state still belongs to the candidate's page, so keep that page whole.
             if self.pinned.is_none()
                 && let Some(position) = self.candidate
                 && position <= PAGE_BEFORE
+                && (position == 0 || self.recent.len() >= PAGE_SPAN || self.after >= PAGE_AFTER)
             {
                 let first = position.saturating_sub(PAGE_BEFORE);
                 let last = position.saturating_add(PAGE_AFTER);
-                self.pinned = Some(
-                    self.recent
-                        .iter()
-                        .skip(first)
-                        .take(last.saturating_sub(first).saturating_add(1))
-                        .cloned()
-                        .collect(),
-                );
+                let span = self
+                    .recent
+                    .iter()
+                    .skip(first)
+                    .take(last.saturating_sub(first).saturating_add(1))
+                    .cloned()
+                    .collect();
+                self.pinned = Some(bounded_pin(span, position.saturating_sub(first)));
             }
 
-            self.recent.pop_front();
+            if let Some(evicted) = self.recent.pop_front() {
+                self.recent_bytes = self.recent_bytes.saturating_sub(evicted.bytes);
+            }
+
             self.candidate = self
                 .candidate
                 .and_then(|position| return position.checked_sub(1));
         }
 
-        self.recent.push_back((record.clone(), state.clone()));
+        self.recent_bytes = self.recent_bytes.saturating_add(bytes);
+        self.recent.push_back(PageCandidate { entry, bytes });
 
         if candidate {
             self.candidate = Some(self.recent.len().saturating_sub(1));
@@ -467,7 +484,7 @@ impl PageWindow {
     }
 
     fn entries(&self, target: Option<u64>) -> Result<VecDeque<ReviewEntry>> {
-        let visited: Vec<&VisitedState> = self.pinned.as_ref().map_or_else(
+        let visited: Vec<&PageCandidate> = self.pinned.as_ref().map_or_else(
             || return self.recent.iter().collect(),
             |pinned| return pinned.iter().collect(),
         );
@@ -476,7 +493,7 @@ impl PageWindow {
             Some(target) => {
                 let Some(position) = visited
                     .iter()
-                    .position(|(record, _)| return record.state_id == target)
+                    .position(|candidate| return candidate.entry.state_id == target)
                 else {
                     return Ok(VecDeque::new());
                 };
@@ -493,15 +510,46 @@ impl PageWindow {
     }
 }
 
+fn bounded_pin(span: Vec<PageCandidate>, target_index: usize) -> Vec<PageCandidate> {
+    let mut entries: VecDeque<PageCandidate> = VecDeque::new();
+    let mut retained_bytes = 0_usize;
+    for (index, candidate) in span.into_iter().enumerate() {
+        if index > target_index
+            && (entries.len() >= REVIEW_PAGE_STATES
+                || retained_bytes.saturating_add(candidate.bytes) > MAX_PAGE_TEXT_BYTES)
+        {
+            break;
+        }
+
+        while !entries.is_empty()
+            && (entries.len() >= REVIEW_PAGE_STATES
+                || retained_bytes.saturating_add(candidate.bytes) > MAX_PAGE_TEXT_BYTES)
+        {
+            if index <= target_index {
+                if let Some(evicted) = entries.pop_front() {
+                    retained_bytes = retained_bytes.saturating_sub(evicted.bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        retained_bytes = retained_bytes.saturating_add(candidate.bytes);
+        entries.push_back(candidate);
+    }
+
+    return entries.into_iter().collect();
+}
+
 // The page an unbounded forward pass would build: entries roll through the budgets, stopping at
 // the target's page end or when keeping one more would evict the target.
-fn page_entries(visited: &[&VisitedState], target: Option<u64>) -> Result<VecDeque<ReviewEntry>> {
+fn page_entries(visited: &[&PageCandidate], target: Option<u64>) -> Result<VecDeque<ReviewEntry>> {
     let mut entries = VecDeque::<ReviewEntry>::new();
     let mut retained_bytes = 0_usize;
     let mut after_target = 0_usize;
 
-    for (record, state) in visited {
-        if target.is_some_and(|target| return record.state_id > target) {
+    for candidate in visited {
+        if target.is_some_and(|target| return candidate.entry.state_id > target) {
             if after_target == PAGE_AFTER {
                 break;
             }
@@ -509,8 +557,7 @@ fn page_entries(visited: &[&VisitedState], target: Option<u64>) -> Result<VecDeq
             after_target = after_target.saturating_add(1);
         }
 
-        let entry = ReviewEntry::new(record, state);
-        let bytes = entry_bytes(&entry);
+        let bytes = candidate.bytes;
         if bytes > MAX_PAGE_TEXT_BYTES {
             return Err(review_error(
                 "one semantic reviewer viewport exceeds the 16 MiB page budget",
@@ -534,7 +581,7 @@ fn page_entries(visited: &[&VisitedState], target: Option<u64>) -> Result<VecDeq
         }
 
         retained_bytes = retained_bytes.saturating_add(bytes);
-        entries.push_back(entry);
+        entries.push_back(candidate.entry.clone());
     }
 
     return Ok(entries);
@@ -609,4 +656,89 @@ fn event_target(
         )));
     }
     return Ok(selected);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termtrace_model::terminal::{replay::StateDelta, state::DirtyState};
+    use termtrace_terminal::GhosttyVt;
+
+    fn dummy_record(state_id: u64, monotonic_ns: u64) -> StateRecord {
+        return StateRecord {
+            state_id,
+            event_seq: Some(state_id),
+            event_byte_offset: None,
+            monotonic_ns,
+            state_hash: format!("{state_id:064x}"),
+            presented: true,
+            ghostty_dirty: DirtyState::Clean,
+            ghostty_dirty_rows: Vec::new(),
+            delta: StateDelta {
+                geometry: None,
+                cursor: None,
+                modes: None,
+                colors: None,
+                active_style: None,
+                metadata: None,
+                rows: Vec::new(),
+            },
+        };
+    }
+
+    #[test]
+    fn marker_and_event_target_finder_selects_first_state_at_or_after_event_time() {
+        let state = GhosttyVt::new(10, 2, 0)
+            .expect("terminal")
+            .snapshot()
+            .expect("state");
+
+        for query in [
+            ReviewQuery::Marker("target".to_owned()),
+            ReviewQuery::Event {
+                from_ns: 0,
+                forward: true,
+                marker: true,
+            },
+        ] {
+            let mut finder = TargetFinder::new(&query, Some(500));
+            let mut window = PageWindow::default();
+
+            for step in 0..50_u64 {
+                let record = dummy_record(step, (step + 1) * 100);
+                let candidate = finder.visit(&record, &state);
+                window.push(&record, &state, candidate);
+                if finder.complete(window.after) {
+                    break;
+                }
+            }
+
+            let target = match finder.finish() {
+                PageTarget::State(id) => id,
+                other => panic!(
+                    "expected PageTarget::State, got {:?}",
+                    matches!(other, PageTarget::Final)
+                ),
+            };
+
+            assert_eq!(
+                target, 4,
+                "state 4 has monotonic_ns 500; trailing context must not override it"
+            );
+
+            let entries = window.entries(Some(target)).expect("page entries");
+            assert!(entries.iter().any(|entry| return entry.state_id == 4));
+            assert!(entries.iter().any(|entry| return entry.state_id > 4));
+        }
+
+        // When no state reaches the event time, finish falls back to the last visited state.
+        let query = ReviewQuery::Marker("late".to_owned());
+        let mut finder = TargetFinder::new(&query, Some(9_999));
+        for step in 0..5_u64 {
+            let record = dummy_record(step, (step + 1) * 100);
+            let _ = finder.visit(&record, &state);
+        }
+
+        assert!(matches!(finder.finish(), PageTarget::State(4)));
+    }
 }
