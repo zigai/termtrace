@@ -596,7 +596,7 @@ fn locate_offset_checkpoint(
 
     return Ok(Some((
         checkpoint_rank,
-        index.seed(&checkpoint)?,
+        index.seed(checkpoint)?,
         Some(checkpoint.control_index_offset),
     )));
 }

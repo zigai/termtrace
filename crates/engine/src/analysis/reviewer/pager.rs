@@ -5,7 +5,7 @@ use crate::{
     observation::state_text,
     replay::{
         trust::{check_cancelled, ValidatedSession},
-        visit_session_states_while,
+        visit_validated_states_while, DerivedIndex, ReplaySeed, ReplayStop,
     },
     Result,
 };
@@ -154,98 +154,11 @@ pub fn load_review_page(
 
     let validated = ValidatedSession::open_cancellable(session, Some(cancelled))?;
 
-    let target = match query {
-        ReviewQuery::Final => None,
-        ReviewQuery::State(id) => Some(*id),
-        ReviewQuery::Move {
-            from,
-            forward,
-            presented_only,
-        } => {
-            let mut target = None;
+    if let ReviewQuery::Search { query, .. } = query {
+        super::validate_query(query)?;
+    }
 
-            visit_session_states_while(session, cancelled, |record, _| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
-
-                if *forward {
-                    if record.state_id > *from && (!presented_only || record.presented) {
-                        target = Some(record.state_id);
-
-                        return Ok(false);
-                    }
-                } else if record.state_id >= *from {
-                    return Ok(false);
-                } else if !presented_only || record.presented {
-                    target = Some(record.state_id);
-                }
-
-                return Ok(true);
-            })?;
-
-            if target.is_none() {
-                validated.check()?;
-
-                return Ok(None);
-            }
-
-            target
-        }
-        ReviewQuery::Search {
-            from,
-            forward,
-            query,
-        } => {
-            super::validate_query(query)?;
-
-            let mut target = None;
-            let mut wrap = None;
-
-            visit_session_states_while(session, cancelled, |record, state| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
-
-                if !*forward
-                    && from.is_some_and(|id| return record.state_id >= id)
-                    && target.is_some()
-                {
-                    return Ok(false);
-                }
-
-                if state_text(state).contains(query) {
-                    if *forward {
-                        if wrap.is_none() {
-                            wrap = Some(record.state_id);
-                        }
-
-                        if from.is_none_or(|id| return record.state_id > id) {
-                            target = Some(record.state_id);
-
-                            return Ok(false);
-                        }
-                    } else {
-                        wrap = Some(record.state_id);
-
-                        if from.is_none_or(|id| return record.state_id < id) {
-                            target = Some(record.state_id);
-                        }
-                    }
-                }
-
-                return Ok(true);
-            })?;
-
-            let target = target.or(wrap);
-            if target.is_none() {
-                validated.check()?;
-
-                return Ok(None);
-            }
-
-            target
-        }
+    let event_time = match query {
         ReviewQuery::Marker(_) | ReviewQuery::Event { .. } => {
             let Some(time) = event_target(session, query, cancelled)? else {
                 validated.check()?;
@@ -253,78 +166,44 @@ pub fn load_review_page(
                 return Ok(None);
             };
 
-            let mut target = None;
-            visit_session_states_while(session, cancelled, |record, _| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
-
-                target = Some(record.state_id);
-
-                return Ok(record.monotonic_ns < time);
-            })?;
-
-            target
+            Some(time)
         }
+        _ => None,
     };
 
-    let mut entries = VecDeque::<ReviewEntry>::new();
-    let mut retained_bytes = 0_usize;
-    let mut after_target = 0_usize;
+    let seed = match query {
+        ReviewQuery::Final => page_seed(&validated, None)?,
+        ReviewQuery::State(id) => page_seed(&validated, Some(*id))?,
+        _ => None,
+    };
 
-    visit_session_states_while(session, cancelled, |record, state| {
+    let mut finder = TargetFinder::new(query, event_time);
+    let mut window = PageWindow::default();
+
+    visit_validated_states_while(&validated, seed, cancelled, |record, state| {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(false);
         }
 
-        if target.is_some_and(|target| return record.state_id > target) {
-            if after_target == REVIEW_PAGE_STATES / 2 {
-                return Ok(false);
-            }
+        let candidate = finder.visit(record, state);
+        window.push(record, state, candidate);
 
-            after_target = after_target.saturating_add(1);
-        }
-
-        let entry = ReviewEntry::new(record, state);
-        let bytes = entry
-            .viewport
-            .text
-            .len()
-            .saturating_add(entry.dirty_rows.len().saturating_mul(2));
-
-        if bytes > MAX_PAGE_TEXT_BYTES {
-            return Err(review_error(
-                "one semantic reviewer viewport exceeds the 16 MiB page budget",
-            ));
-        }
-
-        while entries.len() >= REVIEW_PAGE_STATES
-            || retained_bytes.saturating_add(bytes) > MAX_PAGE_TEXT_BYTES
-        {
-            if target.is_some_and(|target| {
-                return entries
-                    .front()
-                    .is_some_and(|entry| return entry.state_id == target);
-            }) {
-                return Ok(false);
-            }
-
-            if let Some(evicted) = entries.pop_front() {
-                retained_bytes = retained_bytes.saturating_sub(
-                    evicted
-                        .viewport
-                        .text
-                        .len()
-                        .saturating_add(evicted.dirty_rows.len().saturating_mul(2)),
-                );
-            }
-        }
-
-        retained_bytes = retained_bytes.saturating_add(bytes);
-        entries.push_back(entry);
-
-        return Ok(true);
+        return Ok(!finder.complete(window.after));
     })?;
+
+    check_cancelled(Some(cancelled))?;
+
+    let target = match finder.finish() {
+        PageTarget::Nothing => {
+            validated.check()?;
+
+            return Ok(None);
+        }
+        PageTarget::Final => None,
+        PageTarget::State(target) => Some(target),
+    };
+
+    let entries = window.entries(target)?;
 
     validated.check()?;
 
@@ -344,6 +223,331 @@ pub fn load_review_page(
         )));
     }
     return Ok(Some(ReviewPage { entries, selected }));
+}
+
+// A checkpoint at least a page before the selected state, so the replay skips states that cannot
+// reach the page.
+fn page_seed(validated: &ValidatedSession, target: Option<u64>) -> Result<Option<ReplaySeed>> {
+    let Some(index) = DerivedIndex::open_validated(validated)? else {
+        return Ok(None);
+    };
+
+    let mut recent = VecDeque::with_capacity(REVIEW_PAGE_STATES.saturating_add(1));
+
+    index.visit_listed(|entry| {
+        if target.is_some_and(|target| return entry.state_id > target) {
+            return Ok(false);
+        }
+
+        if recent.len() > REVIEW_PAGE_STATES {
+            recent.pop_front();
+        }
+
+        recent.push_back(entry.state_id);
+
+        return Ok(true);
+    })?;
+
+    if recent.len() <= REVIEW_PAGE_STATES {
+        return Ok(None);
+    }
+
+    let Some(first) = recent.front().copied() else {
+        return Ok(None);
+    };
+
+    return index.seed_for(Some(ReplayStop::Position(first)));
+}
+
+enum PageTarget {
+    Nothing,
+    Final,
+    State(u64),
+}
+
+// Picks the page target in the pass that collects the page. The latest candidate stands until
+// `settled`, after which no later state can replace it.
+struct TargetFinder<'query> {
+    query: &'query ReviewQuery,
+    event_time: Option<u64>,
+    candidate: Option<u64>,
+    settled: bool,
+    missing: bool,
+    last: Option<u64>,
+    verdict: SearchVerdict,
+}
+
+impl<'query> TargetFinder<'query> {
+    fn new(query: &'query ReviewQuery, event_time: Option<u64>) -> Self {
+        return Self {
+            query,
+            event_time,
+            candidate: None,
+            settled: false,
+            missing: false,
+            last: None,
+            verdict: SearchVerdict::default(),
+        };
+    }
+
+    // Whether the visited state became the candidate.
+    fn visit(&mut self, record: &StateRecord, state: &SemanticState) -> bool {
+        let id = record.state_id;
+        self.last = Some(id);
+
+        if self.settled {
+            return false;
+        }
+
+        match self.query {
+            ReviewQuery::Final => return false,
+            ReviewQuery::State(target) => {
+                self.settled = id >= *target;
+                self.missing = id > *target;
+
+                return id == *target && self.take(id);
+            }
+            ReviewQuery::Move {
+                from,
+                forward,
+                presented_only,
+            } => {
+                let eligible = !presented_only || record.presented;
+
+                if *forward {
+                    self.settled = id > *from && eligible;
+
+                    return self.settled && self.take(id);
+                }
+
+                if id >= *from {
+                    self.settled = true;
+                    return false;
+                }
+                return eligible && self.take(id);
+            }
+            ReviewQuery::Search {
+                from,
+                forward,
+                query,
+            } => {
+                // Backward, only a match before `from` settles; later matches are wrap targets.
+                if !*forward
+                    && from.is_some_and(|from| {
+                        return id >= from
+                            && self
+                                .candidate
+                                .is_some_and(|candidate| return candidate < from);
+                    })
+                {
+                    self.settled = true;
+                    return false;
+                }
+
+                if !self.verdict.matches(record, state, query) {
+                    return false;
+                }
+
+                if *forward {
+                    self.settled = from.is_none_or(|from| return id > from);
+
+                    // The first match is the wrap-around target until a later one settles.
+                    return (self.settled || self.candidate.is_none()) && self.take(id);
+                }
+                return self.take(id);
+            }
+            ReviewQuery::Marker(_) | ReviewQuery::Event { .. } => {
+                self.settled = self
+                    .event_time
+                    .is_some_and(|time| return record.monotonic_ns >= time);
+
+                return self.take(id);
+            }
+        }
+    }
+
+    fn take(&mut self, id: u64) -> bool {
+        self.candidate = Some(id);
+        return true;
+    }
+
+    // Whether the pass has seen everything the page needs.
+    fn complete(&self, after_candidate: usize) -> bool {
+        if !self.settled {
+            return false;
+        }
+
+        if self.missing || self.candidate.is_none() {
+            return true;
+        }
+        return after_candidate >= REVIEW_PAGE_STATES / 2;
+    }
+
+    fn finish(&self) -> PageTarget {
+        let selected = match self.query {
+            ReviewQuery::Final => return PageTarget::Final,
+            ReviewQuery::State(target) => Some(*target),
+            ReviewQuery::Marker(_) | ReviewQuery::Event { .. } => self.last,
+            ReviewQuery::Move { .. } | ReviewQuery::Search { .. } => self.candidate,
+        };
+        return selected.map_or(PageTarget::Nothing, PageTarget::State);
+    }
+}
+
+// Viewport text follows the grid alone, so a state whose delta leaves every row and the geometry
+// unchanged shares the previous state's verdict.
+#[derive(Default)]
+struct SearchVerdict {
+    previous: Option<bool>,
+}
+
+impl SearchVerdict {
+    fn matches(&mut self, record: &StateRecord, state: &SemanticState, query: &str) -> bool {
+        let verdict = match self.previous {
+            Some(previous) if record.delta.rows.is_empty() && record.delta.geometry.is_none() => {
+                previous
+            }
+            _ => state_text(state).contains(query),
+        };
+        self.previous = Some(verdict);
+        return verdict;
+    }
+}
+
+type VisitedState = (StateRecord, SemanticState);
+
+const PAGE_BEFORE: usize = REVIEW_PAGE_STATES;
+const PAGE_AFTER: usize = REVIEW_PAGE_STATES / 2;
+const PAGE_SPAN: usize = PAGE_BEFORE + 1 + PAGE_AFTER;
+
+// A page is the longest run of states ending at its last one that fits the entry and byte
+// budgets. Only states that can still reach it are kept: those around the latest candidate and
+// the most recent ones. Viewport text is rendered only for the states of the final page.
+#[derive(Default)]
+struct PageWindow {
+    recent: VecDeque<VisitedState>,
+    candidate: Option<usize>,
+    after: usize,
+    pinned: Option<Vec<VisitedState>>,
+}
+
+impl PageWindow {
+    fn push(&mut self, record: &StateRecord, state: &SemanticState, candidate: bool) {
+        if self.recent.len() == PAGE_SPAN {
+            // The oldest state still belongs to the candidate's page, so keep that page whole.
+            if self.pinned.is_none()
+                && let Some(position) = self.candidate
+                && position <= PAGE_BEFORE
+            {
+                let first = position.saturating_sub(PAGE_BEFORE);
+                let last = position.saturating_add(PAGE_AFTER);
+                self.pinned = Some(
+                    self.recent
+                        .iter()
+                        .skip(first)
+                        .take(last.saturating_sub(first).saturating_add(1))
+                        .cloned()
+                        .collect(),
+                );
+            }
+
+            self.recent.pop_front();
+            self.candidate = self
+                .candidate
+                .and_then(|position| return position.checked_sub(1));
+        }
+
+        self.recent.push_back((record.clone(), state.clone()));
+
+        if candidate {
+            self.candidate = Some(self.recent.len().saturating_sub(1));
+            self.after = 0;
+            self.pinned = None;
+        } else {
+            self.after = self.after.saturating_add(1);
+        }
+    }
+
+    fn entries(&self, target: Option<u64>) -> Result<VecDeque<ReviewEntry>> {
+        let visited: Vec<&VisitedState> = self.pinned.as_ref().map_or_else(
+            || return self.recent.iter().collect(),
+            |pinned| return pinned.iter().collect(),
+        );
+
+        let span = match target {
+            Some(target) => {
+                let Some(position) = visited
+                    .iter()
+                    .position(|(record, _)| return record.state_id == target)
+                else {
+                    return Ok(VecDeque::new());
+                };
+                let first = position.saturating_sub(PAGE_BEFORE);
+                let last = position.saturating_add(PAGE_AFTER);
+
+                visited
+                    .get(first..=last.min(visited.len().saturating_sub(1)))
+                    .unwrap_or_default()
+            }
+            None => visited.as_slice(),
+        };
+        return page_entries(span, target);
+    }
+}
+
+// The page an unbounded forward pass would build: entries roll through the budgets, stopping at
+// the target's page end or when keeping one more would evict the target.
+fn page_entries(visited: &[&VisitedState], target: Option<u64>) -> Result<VecDeque<ReviewEntry>> {
+    let mut entries = VecDeque::<ReviewEntry>::new();
+    let mut retained_bytes = 0_usize;
+    let mut after_target = 0_usize;
+
+    for (record, state) in visited {
+        if target.is_some_and(|target| return record.state_id > target) {
+            if after_target == PAGE_AFTER {
+                break;
+            }
+
+            after_target = after_target.saturating_add(1);
+        }
+
+        let entry = ReviewEntry::new(record, state);
+        let bytes = entry_bytes(&entry);
+        if bytes > MAX_PAGE_TEXT_BYTES {
+            return Err(review_error(
+                "one semantic reviewer viewport exceeds the 16 MiB page budget",
+            ));
+        }
+
+        while entries.len() >= REVIEW_PAGE_STATES
+            || retained_bytes.saturating_add(bytes) > MAX_PAGE_TEXT_BYTES
+        {
+            if target.is_some_and(|target| {
+                return entries
+                    .front()
+                    .is_some_and(|entry| return entry.state_id == target);
+            }) {
+                return Ok(entries);
+            }
+
+            if let Some(evicted) = entries.pop_front() {
+                retained_bytes = retained_bytes.saturating_sub(entry_bytes(&evicted));
+            }
+        }
+
+        retained_bytes = retained_bytes.saturating_add(bytes);
+        entries.push_back(entry);
+    }
+
+    return Ok(entries);
+}
+
+fn entry_bytes(entry: &ReviewEntry) -> usize {
+    return entry
+        .viewport
+        .text
+        .len()
+        .saturating_add(entry.dirty_rows.len().saturating_mul(2));
 }
 
 fn event_target(

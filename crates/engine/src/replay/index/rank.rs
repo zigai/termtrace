@@ -1,21 +1,23 @@
 use super::{
     super::{invalid_replay, json_error, timeline_event},
     seekable::{open_seekable, SeekableReader},
-    source::Records,
 };
 use crate::{Error, Result};
 use std::{
+    collections::VecDeque,
     io::BufRead as _,
     path::{Path, PathBuf},
 };
-use termtrace_model::terminal::{replay::SourceRange, vt::VtToken};
+use termtrace_model::{
+    execution::event::EventRecord,
+    terminal::{replay::SourceRange, vt::VtToken},
+};
 
 pub(super) type TimelineKey = (u64, u64, u8, u64);
 
 /// Merge monotonically ordered canonical/control cursors instead of retaining all keys.
-pub(super) struct TimelineRanks<'source> {
-    canonical: Records<'source>,
-    canonical_next: Option<TimelineKey>,
+pub(super) struct TimelineRanks {
+    canonical: VecDeque<TimelineKey>,
     canonical_count: u64,
     controls: SeekableReader,
     controls_path: PathBuf,
@@ -23,20 +25,16 @@ pub(super) struct TimelineRanks<'source> {
     control_count: u64,
     control_offset: u64,
     source_range: Option<SourceRange>,
+    line: String,
 }
 
-impl<'source> TimelineRanks<'source> {
-    pub(super) fn open(
-        directory: &Path,
-        canonical: Records<'source>,
-        source_range: Option<SourceRange>,
-    ) -> Result<Self> {
+impl TimelineRanks {
+    pub(super) fn open(directory: &Path, source_range: Option<SourceRange>) -> Result<Self> {
         let path = directory.join(super::CONTROL_INDEX);
         let controls = open_seekable(&path, 0)?;
 
         let mut ranks = Self {
-            canonical,
-            canonical_next: None,
+            canonical: VecDeque::new(),
             canonical_count: 0,
             controls,
             controls_path: path,
@@ -44,33 +42,28 @@ impl<'source> TimelineRanks<'source> {
             control_count: 0,
             control_offset: 0,
             source_range,
+            line: String::new(),
         };
-        ranks.advance_canonical()?;
         ranks.advance_control()?;
         return Ok(ranks);
     }
 
-    fn advance_canonical(&mut self) -> Result<()> {
-        self.canonical_next = None;
-
-        for record in self.canonical.by_ref() {
-            let record = record?;
-            if self
-                .source_range
-                .is_none_or(|range| return range.contains(record.monotonic_ns))
-                && timeline_event(&record.event)
-            {
-                self.canonical_next = Some((record.monotonic_ns, record.seq, 0, 0));
-                break;
-            }
+    // The replay pass observes each record one ahead of the record it applies. Timestamps never
+    // decrease, so no unobserved record can sort before a state that replay emits.
+    pub(super) fn observe(&mut self, record: &EventRecord) {
+        if self
+            .source_range
+            .is_none_or(|range| return range.contains(record.monotonic_ns))
+            && timeline_event(&record.event)
+        {
+            self.canonical
+                .push_back((record.monotonic_ns, record.seq, 0, 0));
         }
-
-        return Ok(());
     }
 
     fn advance_control(&mut self) -> Result<()> {
-        let mut line = String::new();
-        let bytes = self.controls.read_line(&mut line).map_err(|source| {
+        self.line.clear();
+        let bytes = self.controls.read_line(&mut self.line).map_err(|source| {
             return Error::Filesystem {
                 path: self.controls_path.clone(),
                 source,
@@ -83,7 +76,7 @@ impl<'source> TimelineRanks<'source> {
             return Ok(());
         }
 
-        let token: VtToken = serde_json::from_str(&line)
+        let token: VtToken = serde_json::from_str(&self.line)
             .map_err(|source| return json_error(self.controls_path.clone(), source))?;
 
         let first = token
@@ -109,12 +102,17 @@ impl<'source> TimelineRanks<'source> {
         state_id: u64,
         effects_before: u64,
     ) -> Result<(u64, u64, u64)> {
-        while self.canonical_next.is_some_and(|next| return next < key) {
+        while self
+            .canonical
+            .front()
+            .is_some_and(|next| return *next < key)
+        {
             self.canonical_count = self
                 .canonical_count
                 .checked_add(1)
                 .ok_or_else(|| return invalid_replay("canonical timeline rank overflow"))?;
-            self.advance_canonical()?;
+
+            self.canonical.pop_front();
         }
 
         while self.control_next.is_some_and(|(next, _)| return next < key) {

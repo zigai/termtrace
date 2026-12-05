@@ -1,4 +1,8 @@
-use super::{between, invalid_replay, DerivedIndex, EndpointInspection};
+use super::{
+    between, invalid_replay,
+    trust::{SourceIdentity, ValidatedSession},
+    DerivedIndex, EndpointInspection,
+};
 use crate::{completion, Error, Result};
 #[cfg(test)]
 use std::cell::Cell;
@@ -301,12 +305,30 @@ pub fn inspect(log: &EventLog, selector: StateSelector) -> Result<StateInspectio
 /// Returns an error when replay fails or any selector has no matching state.
 pub fn inspect_many(log: &EventLog, selectors: &[StateSelector]) -> Result<Vec<StateInspection>> {
     let index = DerivedIndex::open(log)?;
-    let recording = Recording::Log(log);
+
+    return select_many(&Recording::Log(log), index.as_ref(), selectors);
+}
+
+// Selectors that repeat replay once. A single pass cannot serve distinct selectors: each stop
+// snapshots Ghostty, which resets the dirty tracking every later selected state reports.
+fn select_many(
+    recording: &Recording<'_>,
+    index: Option<&DerivedIndex>,
+    selectors: &[StateSelector],
+) -> Result<Vec<StateInspection>> {
+    let mut resolved: Vec<(&StateSelector, StateInspection)> = Vec::new();
 
     return selectors
         .iter()
         .map(|selector| {
-            let (inspection, _) = select(&recording, index.as_ref(), selector.clone(), &[])?;
+            if let Some((_, inspection)) =
+                resolved.iter().find(|(seen, _)| return *seen == selector)
+            {
+                return Ok(inspection.clone());
+            }
+
+            let (inspection, _) = select(recording, index, selector.clone(), &[])?;
+            resolved.push((selector, inspection.clone()));
             return Ok(inspection);
         })
         .collect();
@@ -540,26 +562,19 @@ pub fn inspect_completed_many(
     session: &Path,
     selectors: &[StateSelector],
 ) -> Result<Vec<StateInspection>> {
-    let validated = super::trust::ValidatedSession::open(session)?;
+    let validated = ValidatedSession::open(session)?;
 
     if selectors.is_empty() {
         return Ok(Vec::new());
     }
 
-    let index = completed_index(session)?;
+    let source = SessionSource::Validated(&validated);
+    let index = source.index()?;
     let recording = Recording::Session {
-        path: session,
-        completed: true,
+        source,
         cancelled: None,
     };
-
-    let inspections = selectors
-        .iter()
-        .map(|selector| {
-            let (inspection, _) = select(&recording, index.as_ref(), selector.clone(), &[])?;
-            return Ok(inspection);
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let inspections = select_many(&recording, index.as_ref(), selectors)?;
 
     validated.check()?;
 
@@ -587,8 +602,8 @@ pub fn inspect_completed_session_with_formats(
     selector: StateSelector,
     formats: &[Format],
 ) -> Result<StateInspectionWithFormats> {
-    let validated = super::trust::ValidatedSession::open(session)?;
-    let inspection = inspect_session_stream_with_formats(session, selector, formats)?;
+    let validated = ValidatedSession::open(session)?;
+    let inspection = inspect_validated_with_formats(&validated, selector, formats)?;
 
     validated.check()?;
 
@@ -610,18 +625,57 @@ pub fn inspect_with_formats(
     return select(&Recording::Log(log), index.as_ref(), selector, formats);
 }
 
-fn completed_index(session: &Path) -> Result<Option<DerivedIndex>> {
-    let Some(completion) = completion::published(session)? else {
-        return Ok(None);
-    };
-    return DerivedIndex::open_completed(session, &completion);
+/// How a session replay establishes that it reads the source its caller trusts.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionSource<'source> {
+    // The caller holds the validation and checks the source again once it is done.
+    Validated(&'source ValidatedSession),
+    // A completed session the replay checks on its own, from start to end.
+    Completed(&'source Path),
+    // An incomplete canonical prefix.
+    Prefix(&'source Path),
+}
+
+impl SessionSource<'_> {
+    fn path(&self) -> &Path {
+        return match self {
+            Self::Validated(validated) => validated.root(),
+            Self::Completed(path) | Self::Prefix(path) => path,
+        };
+    }
+
+    fn completed(&self) -> bool {
+        return !matches!(self, Self::Prefix(_));
+    }
+
+    fn index(&self) -> Result<Option<DerivedIndex>> {
+        return match self {
+            Self::Validated(validated) => DerivedIndex::open_validated(validated),
+            Self::Completed(path) => completion::published(path)?.map_or(Ok(None), |completion| {
+                return DerivedIndex::open_completed(path, &completion);
+            }),
+            Self::Prefix(_) => Ok(None),
+        };
+    }
+
+    // The latest checkpoint before a range, so ranged replay skips the engine work before it.
+    fn range_seed(&self, range: Option<SourceRange>) -> Result<Option<ReplaySeed>> {
+        let Some(range) = range else {
+            return Ok(None);
+        };
+
+        return Ok(self
+            .index()?
+            .map(|index| return index.seed_before(range.start_monotonic_ns))
+            .transpose()?
+            .flatten());
+    }
 }
 
 enum Recording<'source> {
     Log(&'source EventLog),
     Session {
-        path: &'source Path,
-        completed: bool,
+        source: SessionSource<'source>,
         cancelled: Option<&'source AtomicBool>,
     },
 }
@@ -635,17 +689,12 @@ impl Recording<'_> {
     ) -> Result<ReplayEnd> {
         return match self {
             Self::Log(log) => replay_log(log, limits, request, visitor),
-            Self::Session {
-                path,
-                completed,
-                cancelled,
-            } => {
+            Self::Session { source, cancelled } => {
                 let never_cancelled = AtomicBool::new(false);
 
                 replay_session(
-                    path,
+                    *source,
                     cancelled.unwrap_or(&never_cancelled),
-                    *completed,
                     request,
                     visitor,
                 )
@@ -681,6 +730,14 @@ fn select(
         )),
         StateSelector::EventSeq(event_seq) => Some(ReplayStop::EventSeq(event_seq)),
         StateSelector::MonotonicNs(monotonic_ns) => Some(ReplayStop::MonotonicNs(monotonic_ns)),
+        StateSelector::LatestPresented if index.is_none() && formats.is_empty() => {
+            match latest_presented_unindexed(recording)? {
+                LatestPresented::Selected(inspection) => {
+                    return Ok((*inspection, RenderedStateFormats::new()));
+                }
+                LatestPresented::At(state_id) => Some(ReplayStop::Position(state_id)),
+            }
+        }
         StateSelector::LatestPresented => {
             Some(ReplayStop::Position(latest_presented(recording, index)?))
         }
@@ -717,6 +774,41 @@ fn select(
         return Err(no_match());
     }
     return Ok((StateInspection { record, state }, end.rendered));
+}
+
+enum LatestPresented {
+    Selected(Box<StateInspection>),
+    At(u64),
+}
+
+// A presented state whose replay engine already holds synchronized output came from the frame
+// Ghostty kept as a hold began. Selecting it by position captures the engine instead, so only
+// such a state needs the second replay.
+fn latest_presented_unindexed(recording: &Recording<'_>) -> Result<LatestPresented> {
+    let mut latest: Option<(StateRecord, Option<SemanticState>)> = None;
+
+    recording.replay(
+        ReplayRequest::default(),
+        DEFAULT_REPLAY_LIMITS,
+        states_only(|record, state, engine| {
+            if record.presented {
+                let captured = (!engine.synchronized_output()?).then(|| return state.clone());
+                latest = Some((record, captured));
+            }
+
+            return Ok(true);
+        }),
+    )?;
+    recording.check_cancelled()?;
+
+    return match latest {
+        Some((record, Some(state))) => Ok(LatestPresented::Selected(Box::new(StateInspection {
+            record,
+            state,
+        }))),
+        Some((record, None)) => Ok(LatestPresented::At(record.state_id)),
+        None => Err(no_match()),
+    };
 }
 
 fn latest_presented(recording: &Recording<'_>, index: Option<&DerivedIndex>) -> Result<u64> {
@@ -830,46 +922,42 @@ fn last_position_with_hash(
     return Ok(found);
 }
 
-pub(crate) fn inspect_session_stream(
-    session: &Path,
+/// Select one state of a validated session; the caller checks the source once it is done.
+pub(crate) fn inspect_validated(
+    validated: &ValidatedSession,
     selector: StateSelector,
     cancelled: Option<&AtomicBool>,
 ) -> Result<StateInspection> {
-    return inspect_recording_stream(session, selector, cancelled, true);
+    return inspect_recording_stream(SessionSource::Validated(validated), selector, cancelled);
 }
 
 pub(crate) fn inspect_prefix_stream(
     session: &Path,
     selector: StateSelector,
 ) -> Result<StateInspection> {
-    return inspect_recording_stream(session, selector, None, false);
+    return inspect_recording_stream(SessionSource::Prefix(session), selector, None);
 }
 
 fn inspect_recording_stream(
-    session: &Path,
+    source: SessionSource<'_>,
     selector: StateSelector,
     cancelled: Option<&AtomicBool>,
-    completed: bool,
 ) -> Result<StateInspection> {
-    let index = if completed { completed_index(session)? } else { None };
-    let recording = Recording::Session {
-        path: session,
-        completed,
-        cancelled,
-    };
+    let index = source.index()?;
+    let recording = Recording::Session { source, cancelled };
     let (inspection, _) = select(&recording, index.as_ref(), selector, &[])?;
     return Ok(inspection);
 }
 
-pub(crate) fn inspect_session_stream_with_formats(
-    session: &Path,
+pub(crate) fn inspect_validated_with_formats(
+    validated: &ValidatedSession,
     selector: StateSelector,
     formats: &[Format],
 ) -> Result<StateInspectionWithFormats> {
-    let index = completed_index(session)?;
+    let source = SessionSource::Validated(validated);
+    let index = source.index()?;
     let recording = Recording::Session {
-        path: session,
-        completed: true,
+        source,
         cancelled: None,
     };
 
@@ -994,13 +1082,40 @@ pub(super) fn replay_log(
 pub fn visit_session_states_while(
     session: &Path,
     cancelled: &AtomicBool,
+    visitor: impl FnMut(&StateRecord, &SemanticState) -> Result<bool>,
+) -> Result<()> {
+    return visit_source_states_while(SessionSource::Completed(session), None, cancelled, visitor);
+}
+
+/// Visit the boundary states of a validated session from an optional checkpoint, which is
+/// visited first; the caller checks the source afterwards.
+pub(crate) fn visit_validated_states_while(
+    validated: &ValidatedSession,
+    seed: Option<ReplaySeed>,
+    cancelled: &AtomicBool,
+    visitor: impl FnMut(&StateRecord, &SemanticState) -> Result<bool>,
+) -> Result<()> {
+    return visit_source_states_while(
+        SessionSource::Validated(validated),
+        seed,
+        cancelled,
+        visitor,
+    );
+}
+
+fn visit_source_states_while(
+    source: SessionSource<'_>,
+    seed: Option<ReplaySeed>,
+    cancelled: &AtomicBool,
     mut visitor: impl FnMut(&StateRecord, &SemanticState) -> Result<bool>,
 ) -> Result<()> {
     replay_session(
-        session,
+        source,
         cancelled,
-        true,
-        ReplayRequest::default(),
+        ReplayRequest {
+            seed,
+            ..ReplayRequest::default()
+        },
         states_only(|record, state, _| return visitor(&record, state)),
     )?;
 
@@ -1019,12 +1134,14 @@ pub fn visit_session_states_range_while(
     cancelled: &AtomicBool,
     mut visitor: impl FnMut(&StateRecord, &SemanticState) -> Result<bool>,
 ) -> Result<()> {
+    let source = SessionSource::Completed(session);
+
     replay_session(
-        session,
+        source,
         cancelled,
-        true,
         ReplayRequest {
             source_range: range,
+            seed: source.range_seed(range)?,
             ..ReplayRequest::default()
         },
         states_only(|record, state, _| return visitor(&record, state)),
@@ -1044,9 +1161,8 @@ pub fn visit_snapshot_states_while(
     mut visitor: impl FnMut(&StateRecord, &SemanticState) -> Result<bool>,
 ) -> Result<()> {
     replay_session(
-        snapshot.path(),
+        SessionSource::Prefix(snapshot.path()),
         cancelled,
-        false,
         ReplayRequest {
             source_range: range,
             ..ReplayRequest::default()
@@ -1058,18 +1174,17 @@ pub fn visit_snapshot_states_while(
 }
 
 pub(crate) fn visit_recording_replay_range_while(
-    session: &Path,
-    completed: bool,
+    source: SessionSource<'_>,
     range: Option<SourceRange>,
     cancelled: &AtomicBool,
     visitor: impl FnMut(ReplayVisit<'_>) -> Result<bool>,
 ) -> Result<()> {
     replay_session(
-        session,
+        source,
         cancelled,
-        completed,
         ReplayRequest {
             source_range: range,
+            seed: source.range_seed(range)?,
             ..ReplayRequest::default()
         },
         ignore_engine(visitor),
@@ -1079,25 +1194,35 @@ pub(crate) fn visit_recording_replay_range_while(
 }
 
 fn replay_session(
-    session: &Path,
+    source: SessionSource<'_>,
     cancelled: &AtomicBool,
-    completed: bool,
     request: ReplayRequest<'_>,
     visitor: impl FnMut(ReplayVisit<'_>, &GhosttyVt) -> Result<bool>,
 ) -> Result<ReplayEnd> {
-    let source = if completed {
-        super::trust::SourceIdentity::capture(session)?
-    } else {
-        super::trust::SourceIdentity::capture_candidate(session)?
+    let session = source.path();
+    let completed = source.completed();
+    let identity = match source {
+        SessionSource::Validated(_) => None,
+        SessionSource::Completed(_) => Some(SourceIdentity::capture(session)?),
+        SessionSource::Prefix(_) => Some(SourceIdentity::capture_candidate(session)?),
     };
 
     let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
     let seed = request.seed.as_ref();
+    let mut opened = None;
 
     // Only a validated session vouches for the prefix that resuming skips.
-    let resumed = match seed.and_then(|seed| return seed.source_position.as_ref()) {
-        Some(position) if completed => {
-            let validated = super::trust::ValidatedSession::open(session)?;
+    let resumed = match (
+        seed.and_then(|seed| return seed.source_position.as_ref()),
+        source,
+    ) {
+        (Some(position), SessionSource::Validated(validated)) => {
+            cursor.resume_at(position)?;
+
+            Some(validated)
+        }
+        (Some(position), SessionSource::Completed(_)) => {
+            let validated: &ValidatedSession = opened.insert(ValidatedSession::open(session)?);
 
             cursor.resume_at(position)?;
 
@@ -1157,7 +1282,7 @@ fn replay_session(
     }
 
     if exhausted && completed {
-        if let Some(validated) = &resumed {
+        if let Some(validated) = resumed {
             let completion = validated.completion();
             cursor.validate_boundary(completion.event_count, &completion.final_event_hash)?;
         } else {
@@ -1165,10 +1290,14 @@ fn replay_session(
         }
     }
 
-    if completed {
-        source.check(session)?;
-    } else if source != super::trust::SourceIdentity::capture_candidate(session)? {
-        return Err(invalid_replay("canonical prefix changed during replay"));
+    match (source, identity) {
+        (SessionSource::Completed(_), Some(identity)) => identity.check(session)?,
+        (SessionSource::Prefix(_), Some(identity))
+            if identity != SourceIdentity::capture_candidate(session)? =>
+        {
+            return Err(invalid_replay("canonical prefix changed during replay"));
+        }
+        _ => {}
     }
 
     return Ok(end);

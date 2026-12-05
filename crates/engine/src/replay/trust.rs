@@ -5,7 +5,7 @@ use nix::{libc::O_NOFOLLOW, unistd::geteuid};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::value::{to_raw_value, RawValue};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{ErrorKind, Read as _, Write as _},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
@@ -140,28 +140,14 @@ impl ValidatedSession {
     }
 
     fn publish_record(&self) -> Result<()> {
-        let directory = SessionLayout::new(&self.root).derived_cache();
-        ensure_private_cache_directory(&directory)?;
-
-        let bytes = encode(
+        return publish_private_record(
             self,
+            VALIDATION_RECORD,
             &ValidationRecordRef {
                 version: VALIDATION_RECORD_VERSION,
                 completion: &self.completion,
             },
-        )?;
-
-        let path = directory.join(VALIDATION_RECORD);
-
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(source) => return Err(Error::Filesystem { path, source }),
-        }
-
-        write_secure(&path, &bytes)?;
-
-        return Ok(sync_directory(&directory)?);
+        );
     }
 
     /// The validated session directory.
@@ -189,7 +175,7 @@ impl ValidatedSession {
 pub(crate) struct SourceIdentity(Vec<FileIdentity>, String);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     device: u64,
     inode: u64,
     bytes: u64,
@@ -238,7 +224,58 @@ impl SourceIdentity {
     }
 }
 
+// Replace one authenticated record in the session's private verification cache.
+pub(crate) fn publish_private_record<T: Serialize + ?Sized>(
+    validated: &ValidatedSession,
+    name: &str,
+    payload: &T,
+) -> Result<()> {
+    let directory = SessionLayout::new(&validated.root).derived_cache();
+    ensure_private_cache_directory(&directory)?;
+
+    let bytes = encode(validated, payload)?;
+    let path = directory.join(name);
+
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(source) => return Err(Error::Filesystem { path, source }),
+    }
+
+    write_secure(&path, &bytes)?;
+
+    return Ok(sync_directory(&directory)?);
+}
+
+// Read one authenticated record from the session's private verification cache.
+pub(crate) fn read_private_record<T: DeserializeOwned>(
+    session: &Path,
+    name: &str,
+) -> Result<Option<T>> {
+    let path = SessionLayout::new(session).derived_cache().join(name);
+
+    return read_private_file(&path)?
+        .map(|bytes| return decode(session, &bytes))
+        .transpose();
+}
+
 fn file_identity(path: &Path) -> Result<FileIdentity> {
+    let identity = entry_identity(path)?;
+    if !identity.regular {
+        return Err(invalid_replay(
+            "canonical cache source must be a regular file",
+        ));
+    }
+    return Ok(identity.file);
+}
+
+pub(crate) struct EntryIdentity {
+    pub(crate) file: FileIdentity,
+    pub(crate) regular: bool,
+}
+
+// The kernel identity of a file or directory, without following a final symlink.
+pub(crate) fn entry_identity(path: &Path) -> Result<EntryIdentity> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)
@@ -256,18 +293,20 @@ fn file_identity(path: &Path) -> Result<FileIdentity> {
         };
     })?;
 
-    if !metadata.is_file() {
-        return Err(invalid_replay(
-            "canonical cache source must be a regular file",
-        ));
-    }
-    return Ok(FileIdentity {
+    return Ok(EntryIdentity {
+        file: metadata_identity(&metadata),
+        regular: metadata.is_file(),
+    });
+}
+
+pub(crate) fn metadata_identity(metadata: &Metadata) -> FileIdentity {
+    return FileIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
         bytes: metadata.len(),
         modified: (metadata.mtime(), metadata.mtime_nsec()),
         changed: (metadata.ctime(), metadata.ctime_nsec()),
-    });
+    };
 }
 
 // The MAC covers the payload's exact JSON bytes, so neither side serializes the payload twice.
@@ -322,7 +361,6 @@ pub(crate) fn decode<T: DeserializeOwned>(session: &Path, bytes: &[u8]) -> Resul
 
 fn authenticate<T: DeserializeOwned>(session: &Path, bytes: &[u8]) -> Result<(SourceIdentity, T)> {
     let authenticated: Authenticated = serde_json::from_slice(bytes).map_err(cache_json_error)?;
-
     let key = verification_key(session)?;
     let body = authenticated_body(&authenticated.source, &authenticated.payload)?;
     let expected = blake3::keyed_hash(&key, &body);

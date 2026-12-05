@@ -5,9 +5,9 @@ use super::{
 use crate::completion;
 use crate::replay::{
     inspect_latest_presented_prefix, inspect_latest_presented_stream, inspect_prefix_stream,
-    inspect_session_stream, inspect_session_stream_with_formats,
+    inspect_validated, inspect_validated_with_formats,
     trust::{check_cancelled, SourceIdentity, ValidatedSession},
-    EndpointInspection, RenderedStateFormats,
+    DerivedIndex, EndpointInspection, RenderedStateFormats,
 };
 use crate::{Error, Result};
 use std::{
@@ -188,8 +188,7 @@ pub fn observe_completed_with_formats(
 
     let validated = ValidatedSession::open(&canonical)?;
     let selector = state_selector_for_session(&canonical, &state_point, None)?;
-    let (inspection, rendered) =
-        inspect_session_stream_with_formats(&canonical, selector, formats)?;
+    let (inspection, rendered) = inspect_validated_with_formats(&validated, selector, formats)?;
 
     validated.check()?;
 
@@ -566,10 +565,46 @@ fn resolve_completed_state(
 
     let validated = ValidatedSession::open_cancellable(session, cancelled)?;
 
-    if matches!(
+    let latest_or_hash = matches!(
         point,
         StatePoint::LatestPresented | StatePoint::StateHash { .. }
-    ) {
+    );
+
+    // An index seeks straight to the latest presented state, so the endpoint stream that scans
+    // the whole log only runs without one.
+    if latest_or_hash && DerivedIndex::open_validated(&validated)?.is_some() {
+        let latest = inspect_validated(&validated, StateSelector::LatestPresented, cancelled)?;
+
+        validated.check()?;
+
+        if let Err(error) = publish_checkpoint(&validated, &StatePoint::LatestPresented, &latest) {
+            tracing::warn!(%error, "could not publish endpoint replay checkpoint");
+        }
+
+        if matches!(point, StatePoint::LatestPresented)
+            || matches!(
+                point,
+                StatePoint::StateHash { state_hash } if latest.record.state_hash == *state_hash
+            )
+        {
+            return Ok((
+                cached_state_from_endpoint(EndpointInspection {
+                    state_id: latest.record.state_id,
+                    event_seq: latest.record.event_seq,
+                    event_byte_offset: latest.record.event_byte_offset,
+                    monotonic_ns: latest
+                        .record
+                        .event_seq
+                        .map(|_| return latest.record.monotonic_ns),
+                    state_hash: latest.record.state_hash,
+                    presented: latest.record.presented,
+                    state: latest.state,
+                }),
+                ObservationResolution::CanonicalReplay,
+                validated.completion().clone(),
+            ));
+        }
+    } else if latest_or_hash {
         let endpoint =
             inspect_latest_presented_stream(&SessionLayout::new(session).event_log(), cancelled)?;
 
@@ -596,7 +631,7 @@ fn resolve_completed_state(
     }
 
     let selector = state_selector_for_session(session, point, cancelled)?;
-    let inspection = inspect_session_stream(session, selector, cancelled)?;
+    let inspection = inspect_validated(&validated, selector, cancelled)?;
 
     validated.check()?;
 

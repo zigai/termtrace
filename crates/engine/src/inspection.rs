@@ -1,17 +1,14 @@
 //! Save-independent state inspection and bounded evidence waits.
 
 use crate::completion;
-use crate::replay::{inspect_prefix_stream, inspect_session_stream, ValidatedSession};
+use crate::replay::{inspect_prefix_stream, inspect_validated, ValidatedSession};
 use crate::{Error, Result};
 use std::{
     path::Path,
     thread,
     time::{Duration, Instant},
 };
-use termtrace_evidence::{
-    event_log::{EventLogCursor, EventLogSummary},
-    session::validate_completed_session,
-};
+use termtrace_evidence::event_log::{EventLogCursor, EventLogSummary};
 pub use termtrace_model::terminal::inspection::WaitOutcome;
 use termtrace_model::{
     execution::event::Event,
@@ -36,7 +33,7 @@ pub fn inspect_session(
 
     if completion::published(session)?.is_some() {
         let validated = ValidatedSession::open(session)?;
-        let inspection = inspect_session_stream(session, selector, None)?;
+        let inspection = inspect_validated(&validated, selector, None)?;
 
         validated.check()?;
 
@@ -126,7 +123,7 @@ pub fn wait_for_completion(
 
     loop {
         if completion_path.is_file() {
-            return Ok(validate_completed_session(session)?);
+            return Ok(ValidatedSession::open(session)?.completion().clone());
         }
 
         let now = Instant::now();

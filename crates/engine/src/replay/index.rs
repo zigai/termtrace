@@ -1,16 +1,18 @@
 use super::{
-    invalid_replay, json_error, replay_for_index, trust::SourceIdentity, ReplaySeed, ReplayStop,
-    ReplayVisit, POSITION_STRIDE,
+    invalid_replay, json_error, replay_for_index,
+    trust::{metadata_identity, FileIdentity, SourceIdentity, ValidatedSession},
+    ReplaySeed, ReplayStop, ReplayVisit, POSITION_STRIDE,
 };
 use crate::completion;
 use crate::{timeline::resolve_source_range, Error, Result};
 use serde::Serialize;
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     env,
     fmt::Write as _,
     fs::File,
     io::{BufRead, BufReader, BufWriter, ErrorKind, Read as _, Seek as _, SeekFrom, Write},
+    iter::from_fn,
     num::TryFromIntError,
     path::{Path, PathBuf},
 };
@@ -18,9 +20,9 @@ use termtrace_evidence::{
     artifact::{
         append_artifact_root, collect_artifact_members, commit_directory, create_private_directory,
         finish_writer, open_verified_artifact, secure_file, secure_writer, sync_directory,
-        verify_artifact_members, write_secure,
+        write_secure,
     },
-    event_log::{EventLog, EventLogSummary},
+    event_log::{EventLog, EventLogCursor, EventLogSummary},
     session::{read_completion, validate_completion_summary_candidate},
 };
 use termtrace_model::{
@@ -47,11 +49,12 @@ mod seekable;
 mod source;
 #[cfg(test)]
 mod tests;
+mod verified;
 
 use control::write_control_index;
 use rank::TimelineRanks;
 pub(crate) use seekable::{open_seekable, seekable_len, SeekableReader};
-use source::IndexSource;
+use source::{FileBoundary, IndexSource};
 
 // Seeks restore a checkpoint and replay from it, so the positions between checkpoints grow with
 // the size of their frames: frames stay a small fraction of the index on long recordings.
@@ -153,32 +156,56 @@ pub fn index_session_with_options(
     }
 
     let event_path = session_layout.event_log();
-    let identity = completion_exists
-        .then(|| return SourceIdentity::capture(session_directory))
-        .transpose()?;
+    let unbounded = options.start_monotonic_ns.is_none() && options.end_monotonic_ns.is_none();
 
-    let summary = if completion_exists {
-        EventLogSummary::read(&event_path)?
+    // A validated completed session already vouches for every count a summary pass would read,
+    // so only bounds that need the final timestamp still summarize the log.
+    let (identity, boundary, final_monotonic_ns) = if completion_exists && unbounded {
+        let validated = ValidatedSession::open(session_directory)?;
+        let completion = validated.completion();
+        let boundary = FileBoundary {
+            header: EventLogCursor::open(&event_path)?.header().clone(),
+            event_count: completion.event_count,
+            final_hash: Some(completion.final_event_hash.clone()),
+        };
+
+        (
+            Some(SourceCheck::Validated(Box::new(validated))),
+            boundary,
+            0,
+        )
     } else {
-        EventLogSummary::snapshot(&event_path)?
+        let identity = completion_exists
+            .then(|| return SourceIdentity::capture(session_directory))
+            .transpose()?;
+
+        let summary = if completion_exists {
+            EventLogSummary::read(&event_path)?
+        } else {
+            EventLogSummary::snapshot(&event_path)?
+        };
+
+        if completion_exists {
+            validate_completion_summary_candidate(
+                session_directory,
+                &summary,
+                &read_completion(session_directory)?,
+            )?;
+        }
+
+        let final_monotonic_ns = summary
+            .terminal
+            .as_ref()
+            .map_or(0, |record| return record.monotonic_ns);
+
+        (
+            identity.map(SourceCheck::Captured),
+            FileBoundary::of(&summary),
+            final_monotonic_ns,
+        )
     };
 
-    let source_complete = if completion_exists {
-        validate_completion_summary_candidate(
-            session_directory,
-            &summary,
-            &read_completion(session_directory)?,
-        )?;
-
-        true
-    } else {
-        false
-    };
-
-    let final_monotonic_ns = summary
-        .terminal
-        .as_ref()
-        .map_or(0, |record| return record.monotonic_ns);
+    let source_complete = completion_exists;
 
     let source_range = resolve_source_range(
         options.start_monotonic_ns,
@@ -189,12 +216,9 @@ pub fn index_session_with_options(
     let mut directory_name = derived_directory_name_for(source_range, options.state_selection);
 
     if !source_complete {
-        let source_hash = summary.terminal.as_ref().map_or_else(
-            || return summary.header.session_id.simple().to_string(),
-            |record| {
-                return record.hash.clone();
-            },
-        );
+        let source_hash = boundary.final_hash.clone().unwrap_or_else(|| {
+            return boundary.header.session_id.simple().to_string();
+        });
 
         let short_hash = source_hash.get(..12).unwrap_or(source_hash.as_str());
         write!(directory_name, "-snapshot-{short_hash}")
@@ -214,9 +238,11 @@ pub fn index_session_with_options(
     let staging = session_directory.join(format!(".derived.{}.tmp", Uuid::now_v7()));
     create_private_directory(&staging)?;
 
+    let session_manifest_hash = boundary.header.session_manifest_hash.clone();
+    let final_hash = boundary.final_hash.clone();
     let result = write_source_index(
         &staging,
-        &IndexSource::File(&event_path, &summary),
+        &IndexSource::File(&event_path, &boundary),
         source_range,
         source_complete,
         options.state_selection,
@@ -224,8 +250,10 @@ pub fn index_session_with_options(
         CHECKPOINT_SPACING,
     )
     .and_then(|(artifacts, retained_state_count)| {
-        if let Some(identity) = identity.as_ref() {
-            identity.check(session_directory)?;
+        match identity.as_ref() {
+            Some(SourceCheck::Validated(validated)) => validated.check()?,
+            Some(SourceCheck::Captured(identity)) => identity.check(session_directory)?,
+            None => {}
         }
 
         commit_directory(session_directory, &staging, &destination, false)?;
@@ -243,11 +271,8 @@ pub fn index_session_with_options(
                 &destination,
                 "semantic_index",
                 &manifest_bytes,
-                &summary.header.session_manifest_hash,
-                summary
-                    .terminal
-                    .as_ref()
-                    .map(|record| return record.hash.as_str()),
+                &session_manifest_hash,
+                final_hash.as_deref(),
                 source_range.map(|range| {
                     return ArtifactSourceRange {
                         start_monotonic_ns: range.start_monotonic_ns,
@@ -281,6 +306,11 @@ pub fn index_session_with_options(
         return Err(primary);
     }
     return result;
+}
+
+enum SourceCheck {
+    Validated(Box<ValidatedSession>),
+    Captured(SourceIdentity),
 }
 
 fn configured_sampling_stride() -> Result<Option<u64>> {
@@ -340,6 +370,7 @@ pub(crate) struct DerivedIndex {
     final_state_id: u64,
     latest_presented_state_id: Option<u64>,
     sampled: bool,
+    checkpoints: OnceCell<Vec<SemanticReplayCheckpoint>>,
 }
 
 impl DerivedIndex {
@@ -357,6 +388,7 @@ impl DerivedIndex {
             session,
             &log.header.session_manifest_hash,
             log.events.last().map(|record| return record.hash.as_str()),
+            None,
         );
     }
 
@@ -373,39 +405,76 @@ impl DerivedIndex {
             session,
             &completion.session_manifest_hash,
             Some(completion.final_event_hash.as_str()),
+            None,
+        );
+    }
+
+    /// Open the default index of a validated session, remembering a full verification so later
+    /// opens only compare file identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a cataloged index fails its catalog binding or member verification.
+    pub(crate) fn open_validated(validated: &ValidatedSession) -> Result<Option<Self>> {
+        let completion = validated.completion();
+        return Self::open_source(
+            validated.root(),
+            &completion.session_manifest_hash,
+            Some(completion.final_event_hash.as_str()),
+            Some(validated),
         );
     }
 
     // Member classification and the manifest schema follow the format version, so an index
     // written by another version is passed over before it is verified or decoded.
-    fn current_format(session: &Path) -> Result<bool> {
+    fn open_source(
+        session: &Path,
+        session_manifest_hash: &str,
+        final_event_hash: Option<&str>,
+        validated: Option<&ValidatedSession>,
+    ) -> Result<Option<Self>> {
         #[derive(serde::Deserialize)]
         struct Format {
             version: u32,
             ghostty_revision: String,
         }
 
-        let path = session.join(layout::DERIVED).join(INDEX_MANIFEST);
-        let bytes = match fs_err::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
-            Err(source) => return Err(Error::Filesystem { path, source }),
-        };
-        let format: Format =
-            serde_json::from_slice(&bytes).map_err(|source| return json_error(path, source))?;
-        return Ok(
-            format.version == STATE_FORMAT_VERSION && format.ghostty_revision == GHOSTTY_REVISION
-        );
-    }
+        let manifest_path = session.join(layout::DERIVED).join(INDEX_MANIFEST);
+        let read = read_identified(&manifest_path)?;
 
-    fn open_source(
-        session: &Path,
-        session_manifest_hash: &str,
-        final_event_hash: Option<&str>,
-    ) -> Result<Option<Self>> {
-        if !Self::current_format(session)? {
-            return Ok(None);
+        if let Some((bytes, _)) = &read {
+            let format: Format = serde_json::from_slice(bytes)
+                .map_err(|source| return json_error(manifest_path.clone(), source))?;
+
+            if format.version != STATE_FORMAT_VERSION || format.ghostty_revision != GHOSTTY_REVISION
+            {
+                return Ok(None);
+            }
         }
+
+        if let Some((bytes, identity)) = &read
+            && verified::is_verified(session, session_manifest_hash, final_event_hash, identity)
+        {
+            let manifest: ReplayManifest = serde_json::from_slice(bytes)
+                .map_err(|source| return json_error(manifest_path.clone(), source))?;
+
+            return Ok(Self::from_manifest(
+                session.join(layout::DERIVED),
+                &manifest,
+            ));
+        }
+
+        // Identities taken before and after verification pin exactly the bytes it checked.
+        let before = match (&read, validated) {
+            (Some((bytes, _)), Some(_)) => serde_json::from_slice::<ReplayManifest>(bytes)
+                .ok()
+                .map(|manifest| return verified::verified_entries(&manifest.members))
+                .map(|entries| return verified::capture(session, entries))
+                .transpose()
+                .ok()
+                .flatten(),
+            _ => None,
+        };
 
         let Some(directory) = open_verified_artifact(
             session,
@@ -416,28 +485,53 @@ impl DerivedIndex {
         else {
             return Ok(None);
         };
-        let manifest_path = directory.join(INDEX_MANIFEST);
-        let manifest_bytes = fs_err::read(&manifest_path).map_err(|source| {
-            return Error::Filesystem {
-                path: manifest_path.clone(),
-                source,
-            };
-        })?;
-        let manifest: ReplayManifest = serde_json::from_slice(&manifest_bytes)
+
+        let (bytes, identity) = match read {
+            Some(read) => read,
+            None => read_identified(&manifest_path)?.ok_or_else(|| {
+                return invalid_replay("verified derived index manifest disappeared");
+            })?,
+        };
+        let manifest: ReplayManifest = serde_json::from_slice(&bytes)
             .map_err(|source| return json_error(manifest_path, source))?;
 
+        if let (Some(validated), Some(before)) = (validated, before) {
+            let after = verified::capture(
+                session,
+                before
+                    .iter()
+                    .map(|(entry, _)| return entry.clone())
+                    .collect(),
+            );
+
+            let manifest_entry = format!("{}/{INDEX_MANIFEST}", layout::DERIVED);
+
+            if after.is_ok_and(|after| return after == before)
+                && before
+                    .iter()
+                    .any(|(entry, current)| return *entry == manifest_entry && *current == identity)
+            {
+                verified::publish(validated, session_manifest_hash, final_event_hash, &before);
+            }
+        }
+
+        return Ok(Self::from_manifest(directory, &manifest));
+    }
+
+    fn from_manifest(directory: PathBuf, manifest: &ReplayManifest) -> Option<Self> {
         if manifest.version != STATE_FORMAT_VERSION
             || manifest.ghostty_revision != GHOSTTY_REVISION
             || manifest.state_selection != StateSelection::All
         {
-            return Ok(None);
+            return None;
         }
-        return Ok(Some(Self {
+        return Some(Self {
             directory,
             final_state_id: manifest.final_state_id,
             latest_presented_state_id: manifest.latest_presented_state_id,
             sampled: manifest.sampling_stride_ns.is_some(),
-        }));
+            checkpoints: OnceCell::new(),
+        });
     }
 
     /// Path of one verified index member.
@@ -458,7 +552,17 @@ impl DerivedIndex {
         return !self.sampled;
     }
 
-    pub(crate) fn checkpoints(&self) -> Result<Vec<SemanticReplayCheckpoint>> {
+    pub(crate) fn checkpoints(&self) -> Result<&[SemanticReplayCheckpoint]> {
+        if let Some(checkpoints) = self.checkpoints.get() {
+            return Ok(checkpoints);
+        }
+
+        let checkpoints = self.read_checkpoints()?;
+
+        return Ok(self.checkpoints.get_or_init(|| return checkpoints));
+    }
+
+    fn read_checkpoints(&self) -> Result<Vec<SemanticReplayCheckpoint>> {
         let path = self.directory.join(CHECKPOINTS);
         let filesystem_error = |source| {
             return Error::Filesystem {
@@ -520,6 +624,22 @@ impl DerivedIndex {
 
     /// Positions and hashes of the listed states, in stream order.
     pub(crate) fn listed_states(&self) -> Result<Vec<(u64, String)>> {
+        let mut listed = Vec::new();
+
+        self.visit_listed(|entry| {
+            listed.push((entry.state_id, entry.state_hash));
+
+            return Ok(true);
+        })?;
+
+        return Ok(listed);
+    }
+
+    /// Visit the listed states in stream order until the visitor returns false.
+    pub(crate) fn visit_listed(
+        &self,
+        mut visitor: impl FnMut(StateIndexEntry) -> Result<bool>,
+    ) -> Result<()> {
         let path = self.directory.join(STATE_INDEX);
         let file = fs_err::File::open(&path).map_err(|source| {
             return Error::Filesystem {
@@ -528,22 +648,56 @@ impl DerivedIndex {
             };
         })?;
 
-        let mut listed = Vec::new();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
 
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(|source| {
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).map_err(|source| {
                 return Error::Filesystem {
                     path: path.clone(),
                     source,
                 };
-            })?;
-            let entry: StateIndexEntry = serde_json::from_str(&line)
-                .map_err(|source| return json_error(path.clone(), source))?;
-            listed.push((entry.state_id, entry.state_hash));
-        }
+            })? == 0
+            {
+                return Ok(());
+            }
 
-        return Ok(listed);
+            let entry: StateIndexEntry = serde_json::from_str(line.trim_end_matches('\n'))
+                .map_err(|source| return json_error(path.clone(), source))?;
+
+            if !visitor(entry)? {
+                return Ok(());
+            }
+        }
     }
+}
+
+// The bytes of a file together with the identity of the open file they were read from.
+fn read_identified(path: &Path) -> Result<Option<(Vec<u8>, FileIdentity)>> {
+    let filesystem_error = |source| {
+        return Error::Filesystem {
+            path: path.to_path_buf(),
+            source,
+        };
+    };
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(filesystem_error(source)),
+    };
+    let metadata = file.metadata().map_err(filesystem_error)?;
+    let length = usize::try_from(metadata.len()).map_err(|source| {
+        return Error::InvalidReplay {
+            reason: "derived index manifest does not fit in memory".to_owned(),
+            source: Some(Box::new(source)),
+        };
+    })?;
+
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes).map_err(filesystem_error)?;
+
+    return Ok(Some((bytes, metadata_identity(&metadata))));
 }
 
 fn read_block(path: &Path, offset: u64, length: u64) -> Result<Vec<u8>> {
@@ -655,7 +809,7 @@ impl CheckpointWriter {
         record: &StateRecord,
         source_position: Option<EventLogPosition>,
         engine: &GhosttyVt,
-        ranks: &mut TimelineRanks<'_>,
+        ranks: &mut TimelineRanks,
         counts: StateCounts,
         directory: &Path,
     ) -> Result<bool> {
@@ -934,7 +1088,7 @@ fn write_source_index(
     checkpoint_spacing: CheckpointSpacing,
 ) -> Result<(ReplayArtifacts, u64)> {
     write_control_index(directory, source, source_range)?;
-    let mut ranks = TimelineRanks::open(directory, source.records()?, source_range)?;
+    let ranks = RefCell::new(TimelineRanks::open(directory, source_range)?);
     let mut checkpoints = (state_selection == StateSelection::All)
         .then(|| return CheckpointWriter::create(directory, checkpoint_spacing))
         .transpose()?;
@@ -944,7 +1098,24 @@ fn write_source_index(
     let mut latest_presented_state_id = None;
     let last_position = RefCell::new(None);
     let pending_resizes = RefCell::new(Vec::<(Uuid, Option<EventLogPosition>)>::new());
-    let mut records = source.positioned_records()?.map(|record| {
+
+    let mut upcoming = source.positioned_records()?;
+    let mut ahead = upcoming.next();
+    if let Some(Ok((record, _))) = &ahead {
+        ranks.borrow_mut().observe(record);
+    }
+
+    let mut records = from_fn(|| {
+        let current = ahead.take()?;
+        ahead = upcoming.next();
+
+        if let Some(Ok((record, _))) = &ahead {
+            ranks.borrow_mut().observe(record);
+        }
+
+        return Some(current);
+    })
+    .map(|record| {
         return record.map(|(record, position)| {
             match &record.event {
                 Event::ResizeIntent { operation_id, .. } => {
@@ -996,7 +1167,14 @@ fn write_source_index(
                             };
                         });
 
-                    checkpoints.push(&record, position, engine, &mut ranks, counts, directory)?
+                    checkpoints.push(
+                        &record,
+                        position,
+                        engine,
+                        &mut ranks.borrow_mut(),
+                        counts,
+                        directory,
+                    )?
                 }
                 None => false,
             };
@@ -1059,7 +1237,6 @@ fn write_source_index(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|source| return json_error(directory.join(INDEX_MANIFEST), source))?;
     write_secure(&directory.join(INDEX_MANIFEST), &manifest_bytes)?;
-    verify_artifact_members(directory, &manifest.members)?;
     sync_directory(directory)?;
 
     return Ok((artifacts, retained_state_count));

@@ -278,6 +278,7 @@ fn changed_rows(before: &SemanticState, after: &SemanticState) -> Vec<RowChange>
         let shared_cells = before_row
             .zip(after_row)
             .is_some_and(|(before, after)| return Arc::ptr_eq(&before.cells, &after.cells));
+
         let compared_columns = if shared_cells { 0 } else { columns };
 
         for column in 0..compared_columns {

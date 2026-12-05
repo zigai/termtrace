@@ -5,7 +5,10 @@ use super::{
 use crate::{
     analysis::diagnostics::diagnose_session_before,
     diff::diff_inspections_with_semantic_states,
-    replay::{visit_recording_replay_range_while, ReplayVisit, StateInspection, ValidatedSession},
+    replay::{
+        visit_recording_replay_range_while, ReplayVisit, SessionSource, StateInspection,
+        ValidatedSession,
+    },
     timeline::stream::TokenCursor,
     Result,
 };
@@ -66,8 +69,9 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
     let mut after = None;
     let mut presentation_eligible_states = 0_u64;
     let mut shell_command = ShellCommandTracker::after(action.intent_event_seq);
+    let source = SessionSource::Validated(&validated);
 
-    visit_recording_replay_range_while(session, true, None, &AtomicBool::new(false), |visit| {
+    visit_recording_replay_range_while(source, None, &AtomicBool::new(false), |visit| {
         let (record, state) = match visit {
             ReplayVisit::State(record, state) => (record, state),
             ReplayVisit::Effect(record) => {

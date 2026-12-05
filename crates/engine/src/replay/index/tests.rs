@@ -96,7 +96,7 @@ fn file_index_matches_memory_and_excludes_later_appends() {
         write(&memory, &log, range, false, StateSelection::All).expect("memory index");
         write_source_index(
             &stream,
-            &IndexSource::File(&event_path, &summary),
+            &IndexSource::File(&event_path, &FileBoundary::of(&summary)),
             range,
             false,
             StateSelection::All,
@@ -133,7 +133,7 @@ fn file_index_matches_memory_and_excludes_later_appends() {
     wrong.terminal.as_mut().expect("terminal").hash = "0".repeat(64);
     assert!(write_source_index(
         &invalid,
-        &IndexSource::File(&event_path, &wrong),
+        &IndexSource::File(&event_path, &FileBoundary::of(&wrong)),
         None,
         false,
         StateSelection::All,
@@ -175,7 +175,7 @@ fn streaming_index_exceeds_materializing_reader_event_limit() {
     create_private_directory(&derived).expect("derived directory");
     let (artifacts, retained) = write_source_index(
         &derived,
-        &IndexSource::File(&event_path, &summary),
+        &IndexSource::File(&event_path, &FileBoundary::of(&summary)),
         None,
         false,
         StateSelection::All,
@@ -220,7 +220,7 @@ fn video_stride_samples_intermediate_flutter_into_compact_index() {
 
     let (full_artifacts, full_retained) = write_source_index(
         &full_dir,
-        &IndexSource::File(&event_path, &summary),
+        &IndexSource::File(&event_path, &FileBoundary::of(&summary)),
         None,
         false,
         StateSelection::Presented,
@@ -231,7 +231,7 @@ fn video_stride_samples_intermediate_flutter_into_compact_index() {
 
     let (video_artifacts, video_retained) = write_source_index(
         &video_dir,
-        &IndexSource::File(&event_path, &summary),
+        &IndexSource::File(&event_path, &FileBoundary::of(&summary)),
         None,
         false,
         StateSelection::Presented,
@@ -512,7 +512,7 @@ fn catalog_file_index(session: &Path, log: &EventLog, sampling_stride_ns: Option
     let summary = EventLogSummary::read(&path).expect("completed summary");
     write_source_index(
         &directory,
-        &IndexSource::File(&path, &summary),
+        &IndexSource::File(&path, &FileBoundary::of(&summary)),
         None,
         true,
         StateSelection::All,

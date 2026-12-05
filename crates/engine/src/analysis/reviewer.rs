@@ -3,7 +3,7 @@
 use crate::{
     analysis::diagnostics::{visit_native_correlations, ValidatedVisualManifest},
     observation::state_text,
-    replay::{inspect_session_stream, visit_session_states_while, ValidatedSession},
+    replay::{inspect_validated, visit_validated_states_while, DerivedIndex, ValidatedSession},
     Error, Result,
 };
 use std::{
@@ -26,6 +26,7 @@ use termtrace_model::{
     terminal::reviewer::{
         ReviewExportManifest, ReviewSearchMatch, ReviewSearchResult, ReviewSummary,
     },
+    terminal::state::SemanticState,
 };
 
 mod pager;
@@ -51,18 +52,31 @@ pub fn summarize(
     let mut state_count = 0_u64;
     let mut presented_state_count = 0_u64;
     let mut final_state_hash = String::new();
-
-    visit_session_states_while(&session, &AtomicBool::new(false), |record, _| {
+    let mut count = |presented: bool, state_hash: &str| {
         state_count = state_count.saturating_add(1);
 
-        if record.presented {
+        if presented {
             presented_state_count = presented_state_count.saturating_add(1);
         }
 
-        final_state_hash.clone_from(&record.state_hash);
+        state_hash.clone_into(&mut final_state_hash);
+    };
 
-        return Ok(true);
-    })?;
+    // An index that lists every boundary state already holds what a replay would count.
+    match DerivedIndex::open_validated(&validated)?.filter(DerivedIndex::lists_every_state) {
+        Some(index) => index.visit_listed(|entry| {
+            count(entry.presented, &entry.state_hash);
+
+            return Ok(true);
+        })?,
+        None => {
+            visit_validated_states_while(&validated, None, &AtomicBool::new(false), |record, _| {
+                count(record.presented, &record.state_hash);
+
+                return Ok(true);
+            })?;
+        }
+    }
 
     if state_count == 0 {
         return Err(review_error(
@@ -111,20 +125,26 @@ pub fn search(session: impl AsRef<Path>, query: &str) -> Result<ReviewSearchResu
     let session = session.as_ref().to_path_buf();
     let validated = ValidatedSession::open(&session)?;
     let mut matches: Vec<ReviewSearchMatch> = Vec::new();
+    let mut verdict = SearchVerdict::default();
 
-    visit_session_states_while(&session, &AtomicBool::new(false), |record, state| {
-        if state_text(state).contains(query) {
-            matches.push(ReviewSearchMatch {
-                state_id: record.state_id,
-                event_seq: record.event_seq,
-                presented: record.presented,
-                state_hash: record.state_hash.clone(),
-                selector: format!("--state {}", record.state_id),
-            });
-        }
+    visit_validated_states_while(
+        &validated,
+        None,
+        &AtomicBool::new(false),
+        |record, state| {
+            if verdict.matches(record, state, query) {
+                matches.push(ReviewSearchMatch {
+                    state_id: record.state_id,
+                    event_seq: record.event_seq,
+                    presented: record.presented,
+                    state_hash: record.state_hash.clone(),
+                    selector: format!("--state {}", record.state_id),
+                });
+            }
 
-        return Ok(true);
-    })?;
+            return Ok(true);
+        },
+    )?;
 
     validated.check()?;
 
@@ -149,7 +169,7 @@ pub fn export_state(
 ) -> Result<ReviewExportManifest> {
     let session = session.as_ref().to_path_buf();
     let validated = ValidatedSession::open(&session)?;
-    let inspection = inspect_session_stream(&session, StateSelector::StateId(state_id), None)
+    let inspection = inspect_validated(&validated, StateSelector::StateId(state_id), None)
         .map_err(|error| {
             return review_error(format!("review state {state_id} does not exist: {error}"));
         })?;
@@ -239,6 +259,26 @@ fn export_into(
     commit_directory(parent, temporary, destination, false)?;
 
     return Ok(manifest);
+}
+
+// Viewport text follows the grid alone, so a state whose delta leaves every row and the geometry
+// unchanged shares the previous state's verdict.
+#[derive(Default)]
+struct SearchVerdict {
+    previous: Option<bool>,
+}
+
+impl SearchVerdict {
+    fn matches(&mut self, record: &StateRecord, state: &SemanticState, query: &str) -> bool {
+        let verdict = match self.previous {
+            Some(previous) if record.delta.rows.is_empty() && record.delta.geometry.is_none() => {
+                previous
+            }
+            _ => state_text(state).contains(query),
+        };
+        self.previous = Some(verdict);
+        return verdict;
+    }
 }
 
 fn validate_query(query: &str) -> Result<()> {

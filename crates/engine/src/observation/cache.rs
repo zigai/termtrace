@@ -270,7 +270,6 @@ fn publish_cached_checkpoint(
             source,
         };
     })?;
-
     let checkpoint = CheckpointPayload {
         version: REPLAY_CHECKPOINT_VERSION,
         state_format_version: STATE_FORMAT_VERSION,

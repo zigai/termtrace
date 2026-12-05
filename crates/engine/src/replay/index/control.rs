@@ -33,6 +33,7 @@ pub(super) fn write_control_index(
         current_source: None,
         file_offset: 0,
         range,
+        encoded: Vec::new(),
     };
 
     let mut framer = VtFramer::with_default_bound()?;
@@ -68,6 +69,7 @@ struct ControlWriter {
     current_source: Option<ControlSourceIndexEntry>,
     file_offset: u64,
     range: Option<SourceRange>,
+    encoded: Vec<u8>,
 }
 
 impl ControlWriter {
@@ -104,22 +106,20 @@ impl ControlWriter {
             });
         }
 
-        let encoded = serde_json::to_vec(&token)
+        self.encoded.clear();
+        serde_json::to_writer(&mut self.encoded, &token)
             .map_err(|source| return json_error(self.path.clone(), source))?;
-        self.writer
-            .write_all(&encoded)
-            .and_then(|()| return self.writer.write_all(b"\n"))
-            .map_err(|source| {
-                return Error::Filesystem {
-                    path: self.path.clone(),
-                    source,
-                };
-            })?;
+        self.encoded.push(b'\n');
+        self.writer.write_all(&self.encoded).map_err(|source| {
+            return Error::Filesystem {
+                path: self.path.clone(),
+                source,
+            };
+        })?;
 
         self.file_offset = self
             .file_offset
-            .checked_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
-            .and_then(|offset| return offset.checked_add(1))
+            .checked_add(u64::try_from(self.encoded.len()).unwrap_or(u64::MAX))
             .ok_or_else(|| return invalid_replay("control index byte offset overflow"))?;
 
         return Ok(());
