@@ -909,7 +909,7 @@ fn retained_native_video_exports_without_native_capture_tools() {
         .env("PATH", &presentation_tools)
         .args(["video"])
         .arg(&session)
-        .args(["--renderer", "native", "--fps", "24", "--out"])
+        .args(["--renderer", "native", "--sidecar", "--fps", "24", "--out"])
         .arg(&destination)
         .assert()
         .success()
