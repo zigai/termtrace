@@ -117,10 +117,39 @@ impl OwnerWatch {
 mod tests {
     use super::*;
     use crate::poll_until;
-    use std::{convert::Infallible, env, fs, time::Instant};
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use std::{convert::Infallible, env, fs, path::PathBuf, process::Child, time::Instant};
     use tempfile::TempDir;
 
     const OWNED_PID_FILE: &str = "OWNED_TEST_PID_FILE";
+
+    struct OwnedTestCleanup {
+        owner: Option<Child>,
+        pid_file: PathBuf,
+    }
+
+    impl Drop for OwnedTestCleanup {
+        fn drop(&mut self) {
+            if let Some(mut owner) = self.owner.take() {
+                if let Ok(None) = owner.try_wait() {
+                    let _kill = owner.kill();
+                }
+
+                let _wait = owner.wait();
+            }
+
+            if let Ok(contents) = fs::read_to_string(&self.pid_file)
+                && let Ok(pid) = contents.trim().parse::<u32>()
+                && ProcessIdentity::of(pid).is_ok()
+                && let Ok(raw) = i32::try_from(pid)
+            {
+                let _kill = kill(Pid::from_raw(raw), Signal::SIGKILL);
+            }
+        }
+    }
 
     #[test]
     fn helper_invocation_names_the_calling_process() {
@@ -189,15 +218,42 @@ mod tests {
         let pid_file = temporary.path().join("pid");
         let helper = env::current_exe().expect("test executable");
         let script = "\"$0\" --exact owned::tests::supervision_stops_when_the_parent_owner_exits \
-                      >/dev/null 2>&1 & while [ ! -s \"$1\" ]; do sleep 0.01; done";
+                      >/dev/null 2>&1 & hp=$!; \
+                      n=0; while [ ! -s \"$1\" ]; do \
+                      kill -0 \"$hp\" 2>/dev/null || exit 1; \
+                      n=$((n + 1)); [ \"$n\" -lt 500 ] || exit 1; \
+                      sleep 0.01; done";
 
-        let owner = Command::new("/bin/sh")
+        let child = Command::new("/bin/sh")
             .args([OsStr::new("-c"), OsStr::new(script), helper.as_os_str()])
             .arg(&pid_file)
             .env(OWNED_PID_FILE, &pid_file)
-            .status()
+            .spawn()
             .expect("owner shell");
-        assert!(owner.success());
+
+        let mut cleanup = OwnedTestCleanup {
+            owner: Some(child),
+            pid_file: pid_file.clone(),
+        };
+
+        let owner_status = poll_until(
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                let Some(child) = cleanup.owner.as_mut() else {
+                    return Ok::<_, Infallible>(None);
+                };
+                return Ok(child.try_wait().expect("poll owner shell"));
+            },
+        )
+        .expect("poll owner shell")
+        .expect("owner shell timed out waiting for supervised helper");
+        assert!(
+            owner_status.success(),
+            "owner shell exited with {owner_status}"
+        );
+
+        let _reaped = cleanup.owner.take();
 
         let supervised = fs::read_to_string(&pid_file)
             .expect("supervised pid")
