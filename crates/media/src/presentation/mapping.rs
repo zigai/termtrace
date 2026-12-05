@@ -1,5 +1,10 @@
 use crate::{Error, Result};
-use std::{io::Write as _, ops::Range, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead as _, BufReader, Write as _},
+    ops::Range,
+    path::Path,
+};
 use termtrace_evidence::artifact::{finish_writer, secure_writer};
 use termtrace_model::{
     artifact::presentation::{
@@ -17,6 +22,20 @@ pub(super) fn write_presentation_map(
     let mut writer = secure_writer(path)?;
     let mut span_cursor = 0usize;
     let mut mask_cursor = 0usize;
+    let mut change_states = ChangeStates::new(plan);
+    let mut annotations = ActiveIntervals::new(
+        plan.annotations
+            .iter()
+            .enumerate()
+            .map(|(position, annotation)| {
+                return (
+                    annotation.output_start_frame,
+                    annotation.output_end_frame,
+                    position,
+                );
+            })
+            .collect(),
+    );
     for (clip_index, clip) in plan.clips.iter().enumerate() {
         for output_frame in clip.output_start_frame..clip.output_end_frame {
             let (source_frame, operation) = plan_source_frame(plan, clip, output_frame)
@@ -54,6 +73,13 @@ pub(super) fn write_presentation_map(
                 .get(mask_cursor)
                 .filter(|mask| return mask.output_frame == output_frame);
 
+            let change_state_ids = change_states.at(output_frame);
+            let annotation_indices = annotations
+                .advance(output_frame)
+                .filter_map(|position| return plan.annotations.get(position))
+                .map(|annotation| return annotation.annotation_index)
+                .collect();
+
             let entry = PresentationMapEntry {
                 output_frame,
                 clip_index,
@@ -64,17 +90,14 @@ pub(super) fn write_presentation_map(
                     .map(|span| return span.state_monotonic_ns),
                 operation: operation.to_owned(),
                 captioned: clip.caption.is_some(),
-                annotation_indices: plan
-                    .annotations
-                    .iter()
-                    .filter(|annotation| {
-                        return annotation.output_start_frame <= output_frame
-                            && output_frame < annotation.output_end_frame;
-                    })
-                    .map(|annotation| return annotation.annotation_index)
-                    .collect(),
-                transforms: frame_transform_names(plan, output_frame, cursor_mask.is_some()),
-                change_state_ids: semantic_change_states_at(plan, output_frame),
+                annotation_indices,
+                transforms: frame_transform_names(
+                    plan,
+                    output_frame,
+                    cursor_mask.is_some(),
+                    !change_state_ids.is_empty(),
+                ),
+                change_state_ids,
                 encoded_pixel_change: plan.change_visualization.as_ref().is_some_and(|change| {
                     return change.source == ChangeSource::EncodedPixels && output_frame > 0;
                 }),
@@ -100,18 +123,20 @@ pub(super) fn write_presentation_map(
 }
 
 pub(super) fn read_semantic_frame_spans(path: &Path) -> Result<Vec<SemanticFrameSpan>> {
-    let contents = fs_err::read_to_string(path).map_err(|source| {
+    let filesystem = |source| {
         return Error::Filesystem {
             path: path.to_path_buf(),
             source,
         };
-    })?;
+    };
+    let reader = BufReader::new(fs_err::File::open(path).map_err(filesystem)?);
 
-    return contents
+    return reader
         .lines()
         .enumerate()
         .map(|(index, line)| {
-            return serde_json::from_str(line).map_err(|source| {
+            let line = line.map_err(filesystem)?;
+            return serde_json::from_str(&line).map_err(|source| {
                 return Error::InvalidJson {
                     path: path.to_path_buf(),
                     json_path: format!("line {}", index.saturating_add(1)),
@@ -122,22 +147,93 @@ pub(super) fn read_semantic_frame_spans(path: &Path) -> Result<Vec<SemanticFrame
         .collect();
 }
 
-pub(super) fn semantic_change_states_at(plan: &PresentationPlan, output_frame: u64) -> Vec<u64> {
-    let hold = plan
-        .change_visualization
-        .as_ref()
-        .map_or(0, |change| return u64::from(change.hold_frames));
+pub(super) struct ChangeStates<'plan> {
+    plan: &'plan PresentationPlan,
+    intervals: ActiveIntervals,
+}
 
-    return plan
-        .change_frames
-        .iter()
-        .filter(|change| {
-            return change.output_frames.iter().any(|frame| {
-                return *frame <= output_frame && output_frame <= frame.saturating_add(hold);
-            });
-        })
-        .map(|change| return change.state_id)
-        .collect();
+impl<'plan> ChangeStates<'plan> {
+    pub(super) fn new(plan: &'plan PresentationPlan) -> Self {
+        let hold = plan
+            .change_visualization
+            .as_ref()
+            .map_or(0, |change| return u64::from(change.hold_frames));
+
+        let intervals = plan
+            .change_frames
+            .iter()
+            .enumerate()
+            .flat_map(|(position, change)| {
+                return change.output_frames.iter().map(move |frame| {
+                    let end = frame.saturating_add(hold).saturating_add(1);
+                    return (*frame, end, position);
+                });
+            })
+            .collect();
+
+        return Self {
+            plan,
+            intervals: ActiveIntervals::new(intervals),
+        };
+    }
+
+    pub(super) fn at(&mut self, output_frame: u64) -> Vec<u64> {
+        let plan = self.plan;
+
+        return self
+            .intervals
+            .advance(output_frame)
+            .filter_map(|position| return plan.change_frames.get(position))
+            .map(|change| return change.state_id)
+            .collect();
+    }
+}
+
+// Half-open `(start, end, position)` intervals swept in output-frame order; positions active at a
+// frame are yielded ascending, so callers keep their source order without rescanning.
+struct ActiveIntervals {
+    intervals: Vec<(u64, u64, usize)>,
+    next: usize,
+    active: BTreeMap<usize, u64>,
+    last_frame: Option<u64>,
+}
+
+impl ActiveIntervals {
+    fn new(mut intervals: Vec<(u64, u64, usize)>) -> Self {
+        intervals.sort_unstable();
+
+        return Self {
+            intervals,
+            next: 0,
+            active: BTreeMap::new(),
+            last_frame: None,
+        };
+    }
+
+    fn advance(&mut self, frame: u64) -> impl Iterator<Item = usize> + '_ {
+        if self.last_frame.is_some_and(|last| return frame < last) {
+            self.next = 0;
+            self.active.clear();
+        }
+
+        while let Some(&(start, end, position)) = self.intervals.get(self.next)
+            && start <= frame
+        {
+            if frame < end {
+                self.active
+                    .entry(position)
+                    .and_modify(|active_end| *active_end = (*active_end).max(end))
+                    .or_insert(end);
+            }
+
+            self.next = self.next.saturating_add(1);
+        }
+
+        self.active.retain(|_, end| return frame < *end);
+        self.last_frame = Some(frame);
+
+        return self.active.keys().copied();
+    }
 }
 
 /// Clip, settled source frame, and operation behind output frame `output_frame`, or `None`
@@ -278,6 +374,7 @@ fn frame_transform_names(
     plan: &PresentationPlan,
     output_frame: u64,
     has_cursor_mask: bool,
+    has_semantic_change: bool,
 ) -> Vec<String> {
     let mut names = plan
         .transforms
@@ -292,9 +389,7 @@ fn frame_transform_names(
         names.push("branding".to_owned());
     }
 
-    let semantic_states = semantic_change_states_at(plan, output_frame);
-
-    if !semantic_states.is_empty()
+    if has_semantic_change
         || plan.change_visualization.as_ref().is_some_and(|change| {
             return change.source == ChangeSource::EncodedPixels && output_frame > 0;
         })

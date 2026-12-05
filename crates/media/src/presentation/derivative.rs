@@ -5,7 +5,7 @@ use super::{
     mapping::{read_semantic_frame_spans, write_presentation_map},
     pipeline::compose_pixels,
     plan_error,
-    planning::{hash_file, validate_planned_source},
+    planning::hash_file,
     validation::presentation_source_identity_hash,
     PresentationPlan, PresentationSource,
 };
@@ -15,12 +15,13 @@ use crate::{
 };
 use serde::Serialize;
 #[cfg(test)]
-use std::{env, fs::Permissions, path::PathBuf, sync::Barrier, thread};
+use std::{env, fs::Permissions, path::PathBuf, sync::Barrier};
 use std::{
     io::{self, BufReader, ErrorKind as IoErrorKind, Read, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::Duration,
 };
 use termtrace_evidence::{
@@ -80,7 +81,8 @@ pub fn verify_source_selection(
 ) -> Result<ArtifactSourceRef> {
     let completion = validate_completed_session(session)?;
 
-    validate_planned_source(&plan.source)?;
+    // The native arm verifies `session.mkv` through the capture manifest and requires the
+    // planned hash there; the semantic arm checks the planned canonical identity directly.
     match (&plan.source, kind) {
         (
             PresentationSource::Semantic { plan: semantic },
@@ -408,122 +410,37 @@ fn export_staged(
     )?;
 
     json(&staging.join("normalized-plan.json"), plan)?;
-    let composed_probe = probe_video_file(staging, "composed.mkv", false)?;
+    let composed_probe = probe_video_file(staging, "composed.mkv", false, false, None)?;
     validate_probe(&composed_probe, plan, "ffv1")?;
     json(&staging.join("composition-probe.json"), &composed_probe)?;
 
+    // Deliveries read the immutable composition and write disjoint members, so they encode
+    // concurrently; results keep the requested format order.
+    let deliveries = thread::scope(|scope| {
+        let handles = options
+            .formats
+            .iter()
+            .map(|delivery| {
+                return scope.spawn(|| return export_delivery(staging, plan, delivery, cancelled));
+            })
+            .collect::<Vec<_>>();
+
+        return handles
+            .into_iter()
+            .map(|handle| {
+                return handle
+                    .join()
+                    .map_err(|_panic| return plan_error("derivative delivery encoder panicked"))?;
+            })
+            .collect::<Vec<_>>();
+    });
+
     let mut outputs = Vec::new();
 
-    for delivery in &options.formats {
-        let filename = delivery.filename();
-        match delivery {
-            DerivativeFormat::Gif { loop_policy } => {
-                write_schedule(staging, plan)?;
-
-                let palette = vec![
-                    "-vf",
-                    "palettegen=stats_mode=full:reserve_transparent=0",
-                    "-frames:v",
-                    "1",
-                    "-threads",
-                    "1",
-                    "palette.png",
-                ];
-                encode(
-                    staging,
-                    "palette",
-                    &mut commands,
-                    palette.into_iter().map(str::to_owned).collect(),
-                    cancelled,
-                )?;
-
-                let final_delay = gif_boundary_centiseconds(plan.output_frame_count, plan.fps)
-                    .map_err(plan_error)?
-                    - gif_boundary_centiseconds(plan.output_frame_count - 1, plan.fps)
-                        .map_err(plan_error)?;
-
-                let filter = format!("[0:v][1:v]paletteuse=dither=bayer:bayer_scale=5:new=0:alpha_threshold=0,settb=1/100,setpts='floor((N*200+{})/(2*{}))'[out]", plan.fps, plan.fps);
-                let args = vec![
-                    "-i".into(),
-                    "palette.png".into(),
-                    "-filter_complex".into(),
-                    filter,
-                    "-map".into(),
-                    "[out]".into(),
-                    "-fps_mode".into(),
-                    "passthrough".into(),
-                    "-enc_time_base".into(),
-                    "1:100".into(),
-                    "-c:v".into(),
-                    "gif".into(),
-                    "-gifflags".into(),
-                    "0".into(),
-                    "-loop".into(),
-                    if *loop_policy == GifLoop::Infinite { "0" } else { "-1" }.into(),
-                    "-final_delay".into(),
-                    final_delay.to_string(),
-                    filename.clone(),
-                ];
-                encode(staging, "gif", &mut commands, args, cancelled)?;
-                verify_gif(&staging.join(&filename), plan, *loop_policy)?;
-            }
-            DerivativeFormat::Webm {} => {
-                let args: Vec<String> = [
-                    "-vf",
-                    "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p",
-                    "-c:v",
-                    "libvpx-vp9",
-                    "-crf",
-                    "32",
-                    "-b:v",
-                    "0",
-                    "-threads",
-                    "1",
-                    "-deadline",
-                    "good",
-                    "-cpu-used",
-                    "2",
-                    "-row-mt",
-                    "0",
-                    "-color_range",
-                    "tv",
-                    "-colorspace",
-                    "bt709",
-                    "-fps_mode",
-                    "passthrough",
-                ]
-                .map(str::to_owned)
-                .into_iter()
-                .chain([filename.clone()])
-                .collect();
-                encode(staging, "webm", &mut commands, args, cancelled)?;
-            }
-        }
-
-        let probe = probe_video_file(
-            staging,
-            &filename,
-            matches!(delivery, DerivativeFormat::Gif { .. }),
-        )?;
-
-        validate_probe(
-            &probe,
-            plan,
-            if matches!(delivery, DerivativeFormat::Webm {}) { "vp9" } else { "gif" },
-        )?;
-
-        if matches!(delivery, DerivativeFormat::Webm {}) {
-            verify_webm_timestamps(staging, &filename, plan, &probe, cancelled)?;
-        }
-
-        json(&staging.join(format!("{filename}-probe.json")), &probe)?;
-        outputs.push(DerivativeOutput {
-            delivery: *delivery,
-            path: filename.clone(),
-            blake3: hash_file(&staging.join(&filename))?,
-            frame_count: DecimalU64(plan.output_frame_count),
-            probe,
-        });
+    for delivery in deliveries {
+        let (delivery_commands, output) = delivery?;
+        commands.extend(delivery_commands);
+        outputs.push(output);
     }
 
     if verify_source_selection(plan, session, options.source_kind)? != *source {
@@ -637,6 +554,119 @@ fn export_staged(
     return Ok(result);
 }
 
+fn export_delivery(
+    staging: &Path,
+    plan: &PresentationPlan,
+    delivery: &DerivativeFormat,
+    cancelled: &AtomicBool,
+) -> Result<(Vec<Vec<String>>, DerivativeOutput)> {
+    let mut commands = Vec::new();
+    let filename = delivery.filename();
+    match delivery {
+        DerivativeFormat::Gif { loop_policy } => {
+            write_schedule(staging, plan)?;
+
+            let palette = vec![
+                "-vf",
+                "palettegen=stats_mode=full:reserve_transparent=0",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "palette.png",
+            ];
+            encode(
+                staging,
+                "palette",
+                &mut commands,
+                palette.into_iter().map(str::to_owned).collect(),
+                cancelled,
+            )?;
+
+            let final_delay = gif_boundary_centiseconds(plan.output_frame_count, plan.fps)
+                .map_err(plan_error)?
+                - gif_boundary_centiseconds(plan.output_frame_count - 1, plan.fps)
+                    .map_err(plan_error)?;
+
+            let filter = format!("[0:v][1:v]paletteuse=dither=bayer:bayer_scale=5:new=0:alpha_threshold=0,settb=1/100,setpts='floor((N*200+{})/(2*{}))'[out]", plan.fps, plan.fps);
+            let args = vec![
+                "-i".into(),
+                "palette.png".into(),
+                "-filter_complex".into(),
+                filter,
+                "-map".into(),
+                "[out]".into(),
+                "-fps_mode".into(),
+                "passthrough".into(),
+                "-enc_time_base".into(),
+                "1:100".into(),
+                "-c:v".into(),
+                "gif".into(),
+                "-gifflags".into(),
+                "0".into(),
+                "-loop".into(),
+                if *loop_policy == GifLoop::Infinite { "0" } else { "-1" }.into(),
+                "-final_delay".into(),
+                final_delay.to_string(),
+                filename.clone(),
+            ];
+            encode(staging, "gif", &mut commands, args, cancelled)?;
+            verify_gif(&staging.join(&filename), plan, *loop_policy)?;
+        }
+        DerivativeFormat::Webm {} => {
+            let args: Vec<String> = [
+                "-vf",
+                "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p",
+                "-c:v",
+                "libvpx-vp9",
+                "-crf",
+                "32",
+                "-b:v",
+                "0",
+                "-threads",
+                "1",
+                "-deadline",
+                "good",
+                "-cpu-used",
+                "2",
+                "-row-mt",
+                "0",
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-fps_mode",
+                "passthrough",
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([filename.clone()])
+            .collect();
+            encode(staging, "webm", &mut commands, args, cancelled)?;
+        }
+    }
+
+    let webm = matches!(delivery, DerivativeFormat::Webm {});
+    let mut probe = probe_video_file(staging, &filename, !webm, webm, Some(cancelled))?;
+    let frames = probe
+        .as_object_mut()
+        .and_then(|probe| return probe.remove("frames"));
+    validate_probe(&probe, plan, if webm { "vp9" } else { "gif" })?;
+    if webm {
+        verify_webm_timestamps(plan, &probe, frames.as_ref())?;
+    }
+
+    json(&staging.join(format!("{filename}-probe.json")), &probe)?;
+    let output = DerivativeOutput {
+        delivery: *delivery,
+        path: filename.clone(),
+        blake3: hash_file(&staging.join(&filename))?,
+        frame_count: DecimalU64(plan.output_frame_count),
+        probe,
+    };
+    return Ok((commands, output));
+}
+
 fn encode(
     staging: &Path,
     stem: &str,
@@ -737,13 +767,10 @@ fn validate_probe(probe: &serde_json::Value, plan: &PresentationPlan, codec: &st
     reason = "24h at u16 FPS is below 2^53; muxer timestamp tolerance is explicitly validated"
 )]
 fn verify_webm_timestamps(
-    staging: &Path,
-    filename: &str,
     plan: &PresentationPlan,
     probe: &serde_json::Value,
-    cancelled: &AtomicBool,
+    frames: Option<&serde_json::Value>,
 ) -> Result<()> {
-    use std::io::BufRead;
     let time_base = probe
         .get("streams")
         .and_then(|v| return v.get(0))
@@ -767,45 +794,18 @@ fn verify_webm_timestamps(
         return Err(plan_error("WebM time base cannot represent requested FPS"));
     }
 
-    let args = [
-        "-v",
-        "error",
-        "-i",
-        filename,
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "frame=best_effort_timestamp_time",
-        "-of",
-        "csv=p=0",
-    ]
-    .map(str::to_owned);
-
-    run_logged_command(
-        "ffprobe",
-        &args,
-        staging,
-        "webm-timestamps",
-        Some(cancelled),
-        Duration::from_secs(3600),
-    )?;
-
-    let path = staging.join("webm-timestamps.stdout");
-    let reader =
-        BufReader::new(fs_err::File::open(&path).map_err(|e| return filesystem(&path, e))?);
+    let frames = frames
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| return plan_error("WebM frame timestamps missing"))?;
 
     let mut count = 0u64;
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| return filesystem(&path, e))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let pts: f64 = line
-            .trim()
-            .parse()
-            .map_err(|_error| return plan_error("malformed WebM frame timestamp"))?;
+    for frame in frames {
+        let pts: f64 = frame
+            .get("best_effort_timestamp_time")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| return value.trim().parse().ok())
+            .ok_or_else(|| return plan_error("malformed WebM frame timestamp"))?;
 
         if !pts.is_finite() || (pts - count as f64 / f64::from(plan.fps)).abs() > tick + 0.000_001 {
             return Err(plan_error("WebM frame timestamp exceeds muxer tick error"));

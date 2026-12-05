@@ -4,8 +4,8 @@ use crate::{Error, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use termtrace_engine::{
-    analysis::last_action::analyze_session, observation::observe_session,
-    replay::inspect_completed_session,
+    analysis::last_action::analyze_session,
+    observation::{resolved_screen_state_for_session, state_text},
 };
 use termtrace_evidence::{
     artifact::{
@@ -20,7 +20,7 @@ use termtrace_model::{
     artifact::bug_report::{BugReportManifest, BugReportMetadata, BugReportSessionReference},
     artifact::metadata::ArtifactSensitivity,
     execution::event::Event,
-    terminal::{observation::StatePoint, replay::StateSelector},
+    terminal::observation::StatePoint,
     value::ByteString,
 };
 use termtrace_render::render_png;
@@ -68,7 +68,8 @@ pub fn create(
         .then(|| return analyze_session(&canonical, 50))
         .transpose()?;
 
-    let observation = observe_session(&canonical, StatePoint::LatestPresented)?;
+    let (latest_state, _, _) =
+        resolved_screen_state_for_session(&canonical, StatePoint::LatestPresented, false)?;
 
     let parent = match destination.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -121,7 +122,7 @@ pub fn create(
         write_json(&staging.join("metadata.json"), &metadata)?;
         write_secure(
             &staging.join("last-screen.txt"),
-            observation.frame.viewport_text.as_bytes(),
+            state_text(&latest_state).as_bytes(),
         )?;
 
         if let Some(analysis) = &analysis {
@@ -132,13 +133,7 @@ pub fn create(
         write_json(&staging.join("session-reference.json"), &reference)?;
 
         if include_screenshot {
-            let screenshot_state =
-                inspect_completed_session(&canonical, StateSelector::LatestPresented)?.state;
-
-            write_secure(
-                &staging.join("screenshot.png"),
-                &render_png(&screenshot_state)?,
-            )?;
+            write_secure(&staging.join("screenshot.png"), &render_png(&latest_state)?)?;
         }
 
         let mut members = collect_artifact_members(&staging)?;

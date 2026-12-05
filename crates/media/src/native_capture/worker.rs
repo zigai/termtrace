@@ -36,14 +36,15 @@ use termtrace_engine::recording::verify_profile_fonts;
 use termtrace_evidence::{
     artifact::{
         append_artifact_prefix_root, collect_artifact_members, commit_directory,
-        create_private_directory, secure_file, sync_directory, verify_artifact_members,
-        write_secure,
+        create_private_directory, hash_regular_file, member_media_type, member_schema_type,
+        secure_file, sync_directory, verify_artifact_members, write_secure,
     },
     event_log::{CanonicalBoundary, EventLogCursor},
     session::read_manifest,
 };
 use termtrace_model::execution::layout::{self, SessionLayout};
 use termtrace_model::{
+    artifact::metadata::{ArtifactMember, ArtifactSensitivity},
     artifact::playback::PlaybackFailure,
     artifact::visual::{
         CaptureOutcome, VisualManifest, GHOSTTY_EFFECTIVE_CONFIG_NAME, VISUAL_MANIFEST_VERSION,
@@ -58,6 +59,7 @@ use termtrace_model::{
 use termtrace_process::poll_until;
 
 const WORKER: &str = "native replay worker";
+const BATCH_MANIFEST: &str = "batch-manifest.json";
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 struct WorkDirectory(PathBuf);
@@ -85,6 +87,7 @@ pub struct NativeReplayWorker {
     target: CaptureTarget,
     canvas: CaptureTarget,
     effective: Vec<u8>,
+    effective_hash: String,
     version: String,
     cancelled: Arc<AtomicBool>,
     timeout: Duration,
@@ -157,7 +160,8 @@ impl NativeReplayWorker {
                     .strip_prefix("ghostty_show_config_blake3:");
             });
 
-        if expected.is_some_and(|hash| return hash != blake3::hash(&effective).to_hex().as_str()) {
+        let effective_hash = blake3::hash(&effective).to_hex().to_string();
+        if expected.is_some_and(|hash| return hash != effective_hash) {
             return Err(failure("recorded effective Ghostty configuration changed"));
         }
 
@@ -281,6 +285,7 @@ impl NativeReplayWorker {
             target,
             canvas,
             effective,
+            effective_hash,
             version,
             cancelled,
             timeout,
@@ -381,19 +386,40 @@ impl NativeReplayWorker {
                     .get("request_index")
                     .and_then(serde_json::Value::as_u64);
             });
+
+            let mut members = collect_artifact_members(&staging)?;
+            let batch_manifest = staging.join(BATCH_MANIFEST);
             write_json(
-                &staging.join("batch-manifest.json"),
+                &batch_manifest,
                 &serde_json::json!({
                     "version": 2, "kind": "native_replay_screenshot_batch", "entries": entries,
-                    "members": collect_artifact_members(&staging)?,
+                    "members": members,
                 }),
             )?;
+
+            // Only the batch manifest was added since the capture members were hashed.
+            let (byte_length, blake3) = hash_regular_file(&batch_manifest)?;
+            let position = members.partition_point(|member| {
+                return Path::new(&member.path) < Path::new(BATCH_MANIFEST);
+            });
+            members.insert(
+                position,
+                ArtifactMember {
+                    path: BATCH_MANIFEST.to_owned(),
+                    byte_length,
+                    blake3,
+                    media_type: member_media_type(BATCH_MANIFEST).to_owned(),
+                    schema_type: member_schema_type(BATCH_MANIFEST).map(str::to_owned),
+                    sensitivity: ArtifactSensitivity::SensitiveTerminalData,
+                    relationship: "derivation_diagnostic".to_owned(),
+                },
+            );
             write_json(
                 &staging.join("manifest.json"),
                 &serde_json::json!({
                     "version": 1, "kind": "native_replay_screenshot_batch", "session_id": source.session_id,
                     "source_event_hash": source.boundary.event_hash, "source_range": null,
-                    "members": collect_artifact_members(&staging)?,
+                    "members": members,
                 }),
             )?;
 
@@ -625,7 +651,7 @@ impl NativeReplayWorker {
             height,
             capture_started_unix_ns,
             replay_origin_unix_ns: 0,
-            effective_config_hash: blake3::hash(&self.effective).to_hex().to_string(),
+            effective_config_hash: self.effective_hash.clone(),
             ghostty_version: self.version.clone(),
             ffmpeg_version: None,
             ghostty_overrides: ghostty_overrides(self.target.padding),

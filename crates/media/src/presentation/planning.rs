@@ -12,7 +12,7 @@ use crate::{
     Error, Result,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -37,7 +37,7 @@ use termtrace_model::{
     },
     artifact::visual::{visual_directory_name_for, VisualManifest},
     execution::{event::Event, session::SessionManifest},
-    terminal::replay::SourceRange,
+    terminal::replay::{SourceRange, StateRecord},
     terminal::state::{CursorState, CursorStyle},
     value::geometry::TerminalGeometryReport,
 };
@@ -236,12 +236,28 @@ pub fn markers(session: impl AsRef<Path>, fps: u16) -> Result<Vec<MarkerRecord>>
     if fps == 0 {
         return Err(plan_error("marker frame rate must be nonzero"));
     }
-    return marker_records(session.as_ref(), fps, 0);
-}
 
-fn marker_records(session: &Path, fps: u16, capture_start_ns: i128) -> Result<Vec<MarkerRecord>> {
+    let session = session.as_ref();
     validate_completed_session(session)?;
 
+    let Some(mut binder) = MarkerBinder::new(marker_candidates(session, fps, 0)?) else {
+        return Ok(Vec::new());
+    };
+
+    visit_session_states_while(session, &AtomicBool::new(false), |state, _| {
+        binder.observe(state);
+
+        return Ok(true);
+    })?;
+
+    return Ok(binder.finish());
+}
+
+fn marker_candidates(
+    session: &Path,
+    fps: u16,
+    capture_start_ns: i128,
+) -> Result<Vec<MarkerRecord>> {
     let mut occurrence_counts = HashMap::<String, u64>::new();
     let mut records = Vec::new();
     let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
@@ -270,32 +286,51 @@ fn marker_records(session: &Path, fps: u16, capture_start_ns: i128) -> Result<Ve
     for record in &mut records {
         record.occurrence_count = occurrence_counts.get(&record.label).copied().unwrap_or(0);
     }
+    return Ok(records);
+}
 
-    let mut pending = records.iter_mut().peekable();
-    let mut presented = None::<(u64, String)>;
+struct MarkerBinder {
+    records: Vec<MarkerRecord>,
+    next_pending: usize,
+    presented: Option<(u64, String)>,
+}
 
-    visit_session_states_while(session, &AtomicBool::new(false), |state, _| {
-        while pending
-            .peek()
-            .is_some_and(|marker| return marker.monotonic_ns < state.monotonic_ns)
+impl MarkerBinder {
+    fn new(records: Vec<MarkerRecord>) -> Option<Self> {
+        if records.is_empty() {
+            return None;
+        }
+        return Some(Self {
+            records,
+            next_pending: 0,
+            presented: None,
+        });
+    }
+
+    fn observe(&mut self, state: &StateRecord) {
+        while let Some(marker) = self.records.get_mut(self.next_pending)
+            && marker.monotonic_ns < state.monotonic_ns
         {
-            if let Some(marker) = pending.next() {
-                bind_marker_state(marker, presented.as_ref());
-            }
+            bind_marker_state(marker, self.presented.as_ref());
+            self.next_pending = self.next_pending.saturating_add(1);
         }
 
         if state.presented {
-            presented = Some((state.state_id, state.state_hash.clone()));
+            self.presented = Some((state.state_id, state.state_hash.clone()));
         }
-
-        return Ok(true);
-    })?;
-
-    for marker in pending {
-        bind_marker_state(marker, presented.as_ref());
     }
 
-    return Ok(records);
+    fn finish(mut self) -> Vec<MarkerRecord> {
+        let remaining = self
+            .records
+            .get_mut(self.next_pending..)
+            .unwrap_or_default();
+
+        for marker in remaining {
+            bind_marker_state(marker, self.presented.as_ref());
+        }
+        return self.records;
+    }
 }
 
 fn bind_marker_state(marker: &mut MarkerRecord, state: Option<&(u64, String)>) {
@@ -348,6 +383,7 @@ pub fn plan_with_capture_directory(
 
     let completion = validate_completed_session(session)?;
     let session_manifest = read_manifest(session)?;
+    let final_ns = session_final_ns(session)?;
     let ResolvedSource {
         source,
         fps,
@@ -358,12 +394,15 @@ pub fn plan_with_capture_directory(
         capture_range,
         semantic_final_frame,
         native_frame_count,
+        clip_ranges,
+        visual_manifest,
     } = resolve_source(
         session,
         edit,
         source_request,
         &session_manifest,
         capture_directory,
+        final_ns,
     )?;
 
     if fps == 0 {
@@ -379,11 +418,15 @@ pub fn plan_with_capture_directory(
     } = normalize_clips(
         session,
         edit,
-        capture_start,
-        fps,
-        capture_range,
-        semantic_final_frame,
-        native_frame_count,
+        &ClipTimeline {
+            capture_start_ns: capture_start,
+            fps,
+            final_ns,
+            capture_range,
+            semantic_final_frame,
+            native_frame_count,
+            resolved_ranges: clip_ranges.as_deref(),
+        },
     )?;
 
     let annotations = normalize_annotations(
@@ -396,7 +439,6 @@ pub fn plan_with_capture_directory(
     )?;
 
     let semantic_mapping = SemanticFrameMapping {
-        session,
         clips: &clips,
         capture_start_ns: capture_start,
         fps,
@@ -404,9 +446,35 @@ pub fn plan_with_capture_directory(
         source_height,
         geometry: source_geometry,
     };
-    let change_frames =
-        normalize_semantic_changes(&semantic_mapping, edit.change_visualization.as_ref())?;
-    let cursor_masks = normalize_cursor_masks(&semantic_mapping, &edit.transforms)?;
+    let mut changes =
+        SemanticChangeCollector::new(&semantic_mapping, edit.change_visualization.as_ref());
+    let mut cursors = CursorMaskCollector::new(&semantic_mapping, &edit.transforms);
+    let mut markers = MarkerBinder::new(marker_candidates(session, fps, capture_start)?);
+    if changes.is_some() || cursors.is_some() || markers.is_some() {
+        visit_session_states_while(session, &AtomicBool::new(false), |state, _| {
+            if let Some(changes) = &mut changes {
+                changes.observe(state);
+            }
+
+            if let Some(cursors) = &mut cursors {
+                cursors.observe(state);
+            }
+
+            if let Some(markers) = &mut markers {
+                markers.observe(state);
+            }
+
+            return Ok(true);
+        })?;
+    }
+
+    let change_frames = changes.map_or_else(Vec::new, SemanticChangeCollector::finish);
+    let cursor_masks = cursors
+        .map(CursorMaskCollector::finish)
+        .transpose()?
+        .unwrap_or_default();
+
+    let markers = markers.map_or_else(Vec::new, MarkerBinder::finish);
 
     let (output_width, output_height) = validate_transform_geometry(
         edit,
@@ -425,13 +493,13 @@ pub fn plan_with_capture_directory(
         ));
     }
 
-    let native_frame_schedule = match &source {
-        PresentationSource::Native { video, .. }
+    let native_frame_schedule = match (&source, &visual_manifest) {
+        (PresentationSource::Native { video, .. }, Some(manifest))
             if !edit.change_visualization.as_ref().is_some_and(|change| {
                 return change.source == ChangeSource::EncodedPixels;
             }) =>
         {
-            settled::schedule_for_capture(video, &clips, output_frame_count, fps)?
+            settled::schedule_for_capture(video, manifest, &clips, output_frame_count, fps)?
         }
         _ => None,
     };
@@ -449,7 +517,7 @@ pub fn plan_with_capture_directory(
         render_config: edit.render_config.clone(),
         clips,
         native_frame_schedule,
-        markers: marker_records(session, fps, capture_start)?,
+        markers,
         annotations,
         subtitles: edit
             .subtitles
@@ -488,6 +556,10 @@ struct ResolvedSource {
     capture_range: Option<SourceRange>,
     semantic_final_frame: Option<(u64, u64)>,
     native_frame_count: Option<u64>,
+    // Semantic sources resolve every clip while sizing the canvas; native ones resolve later
+    // against the capture clock.
+    clip_ranges: Option<Vec<SourceRange>>,
+    visual_manifest: Option<VisualManifest>,
 }
 
 struct NormalizedClips {
@@ -501,6 +573,7 @@ fn resolve_source(
     source_request: PresentationSourceRequest,
     session_manifest: &SessionManifest,
     capture_directory: Option<&Path>,
+    final_ns: u64,
 ) -> Result<ResolvedSource> {
     let cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
     let header = cursor.header();
@@ -595,6 +668,8 @@ fn resolve_source(
                 capture_range: manifest.source_range,
                 semantic_final_frame: None,
                 native_frame_count: Some(native_frame_count),
+                clip_ranges: None,
+                visual_manifest: Some(manifest),
             })
         }
         PresentationSourceRequest::Semantic {
@@ -616,11 +691,13 @@ fn resolve_source(
 
             let mut semantic_start = u64::MAX;
             let mut semantic_end = 0_u64;
+            let mut clip_ranges = Vec::with_capacity(edit.clips.len());
 
             for (index, clip) in edit.clips.iter().enumerate() {
-                let range = resolve_clip(session, clip, index, 0, fps)?;
+                let range = resolve_clip(session, clip, index, 0, fps, final_ns)?;
                 semantic_start = semantic_start.min(range.start_monotonic_ns);
                 semantic_end = semantic_end.max(range.end_monotonic_ns);
+                clip_ranges.push(range);
             }
 
             let semantic =
@@ -649,6 +726,8 @@ fn resolve_source(
                 capture_range: None,
                 semantic_final_frame: Some(final_frame),
                 native_frame_count: None,
+                clip_ranges: Some(clip_ranges),
+                visual_manifest: None,
             })
         }
     };
@@ -792,20 +871,40 @@ pub(super) fn hash_edit_identity(edit: &EditPlan) -> Result<String> {
     );
 }
 
-fn normalize_clips(
-    session: &Path,
-    edit: &EditPlan,
+struct ClipTimeline<'resolved> {
     capture_start_ns: i128,
     fps: u16,
+    final_ns: u64,
     capture_range: Option<SourceRange>,
     semantic_final_frame: Option<(u64, u64)>,
     native_frame_count: Option<u64>,
+    resolved_ranges: Option<&'resolved [SourceRange]>,
+}
+
+fn normalize_clips(
+    session: &Path,
+    edit: &EditPlan,
+    timeline: &ClipTimeline<'_>,
 ) -> Result<NormalizedClips> {
+    let ClipTimeline {
+        capture_start_ns,
+        fps,
+        final_ns,
+        capture_range,
+        semantic_final_frame,
+        native_frame_count,
+        resolved_ranges,
+    } = *timeline;
+
     let mut output_start_frame = 0_u64;
     let mut clips = Vec::new();
 
     for (index, clip) in edit.clips.iter().enumerate() {
-        let range = resolve_clip(session, clip, index, capture_start_ns, fps)?;
+        let range = match resolved_ranges.and_then(|ranges| return ranges.get(index)) {
+            Some(range) => *range,
+            None => resolve_clip(session, clip, index, capture_start_ns, fps, final_ns)?,
+        };
+
         let clip_failure = |code, reason: &str| {
             return Error::Edit(
                 EditFailure::new(code, format!("clips[{index}]"), reason).clip(index),
@@ -1054,7 +1153,6 @@ fn normalize_annotations(
 }
 
 struct SemanticFrameMapping<'source> {
-    session: &'source Path,
     clips: &'source [NormalizedClip],
     capture_start_ns: i128,
     fps: u16,
@@ -1079,45 +1177,57 @@ impl SemanticFrameMapping<'_> {
     }
 }
 
-fn normalize_semantic_changes(
-    mapping: &SemanticFrameMapping<'_>,
-    visualization: Option<&ChangeVisualization>,
-) -> Result<Vec<NormalizedChangeFrame>> {
-    if !visualization.is_some_and(|change| return change.source == ChangeSource::SemanticCells) {
-        return Ok(Vec::new());
-    }
+struct SemanticChangeCollector<'mapping> {
+    mapping: &'mapping SemanticFrameMapping<'mapping>,
+    output_frames_by_source: BTreeMap<u64, Vec<u64>>,
+    changes: Vec<NormalizedChangeFrame>,
+}
 
-    let geometry = mapping.geometry;
-    let (x_origin, y_origin) = mapping.text_origin();
-    let mut output_frames_by_source = BTreeMap::<u64, Vec<u64>>::new();
-    for clip in mapping.clips {
-        for output_frame in clip.output_start_frame..clip.output_end_frame {
-            let (source_frame, _) = mapped_source_frame(clip, output_frame);
-            output_frames_by_source
-                .entry(source_frame)
-                .or_default()
-                .push(output_frame);
+impl<'mapping> SemanticChangeCollector<'mapping> {
+    fn new(
+        mapping: &'mapping SemanticFrameMapping<'mapping>,
+        visualization: Option<&ChangeVisualization>,
+    ) -> Option<Self> {
+        if !visualization.is_some_and(|change| return change.source == ChangeSource::SemanticCells)
+        {
+            return None;
         }
+
+        let mut output_frames_by_source = BTreeMap::<u64, Vec<u64>>::new();
+        for clip in mapping.clips {
+            for output_frame in clip.output_start_frame..clip.output_end_frame {
+                let (source_frame, _) = mapped_source_frame(clip, output_frame);
+                output_frames_by_source
+                    .entry(source_frame)
+                    .or_default()
+                    .push(output_frame);
+            }
+        }
+
+        return Some(Self {
+            mapping,
+            output_frames_by_source,
+            changes: Vec::new(),
+        });
     }
 
-    let mut changes = Vec::new();
-
-    visit_session_states_while(mapping.session, &AtomicBool::new(false), |state, _| {
+    fn observe(&mut self, state: &StateRecord) {
         if !state.presented {
-            return Ok(true);
+            return;
         }
 
-        let source_frame = mapping.source_frame(state.monotonic_ns);
+        let source_frame = self.mapping.source_frame(state.monotonic_ns);
 
-        let output_frames = output_frames_by_source
+        let Some(output_frames) = self
+            .output_frames_by_source
             .get(&source_frame)
-            .cloned()
-            .unwrap_or_default();
+            .filter(|frames| return !frames.is_empty())
+        else {
+            return;
+        };
 
-        if output_frames.is_empty() {
-            return Ok(true);
-        }
-
+        let geometry = self.mapping.geometry;
+        let (x_origin, y_origin) = self.mapping.text_origin();
         let changed_regions = state
             .delta
             .rows
@@ -1135,129 +1245,156 @@ fn normalize_semantic_changes(
             .collect::<Vec<_>>();
 
         if changed_regions.is_empty() && state.ghostty_dirty_rows.is_empty() {
-            return Ok(true);
+            return;
         }
 
-        changes.push(NormalizedChangeFrame {
+        self.changes.push(NormalizedChangeFrame {
             state_id: state.state_id,
             state_hash: state.state_hash.clone(),
             source_frame,
-            output_frames,
+            output_frames: output_frames.clone(),
             changed_regions,
             dirty_rows: state.ghostty_dirty_rows.clone(),
             evidence_level: "semantic_scheduled_for_frame".to_owned(),
         });
+    }
 
-        return Ok(true);
-    })?;
-
-    return Ok(changes);
+    fn finish(self) -> Vec<NormalizedChangeFrame> {
+        return self.changes;
+    }
 }
 
-fn normalize_cursor_masks(
-    mapping: &SemanticFrameMapping<'_>,
-    transforms: &[PixelTransform],
-) -> Result<Vec<CursorMaskFrame>> {
-    if !transforms
-        .iter()
-        .any(|transform| return matches!(transform, PixelTransform::CursorMask))
-    {
-        return Ok(Vec::new());
-    }
+type PresentedCursor = (u64, String, CursorState);
 
-    let mut presented_by_frame = BTreeMap::new();
-    for clip in mapping.clips {
-        for output_frame in clip.output_start_frame..clip.output_end_frame {
-            let (source_frame, _) = mapped_source_frame(clip, output_frame);
-            presented_by_frame.insert(source_frame, None);
+struct CursorMaskCollector<'mapping> {
+    mapping: &'mapping SemanticFrameMapping<'mapping>,
+    // Sorted by source frame; each entry receives the latest presented cursor before that frame.
+    presented_by_frame: Vec<(u64, Option<PresentedCursor>)>,
+    next_pending: usize,
+    cursor: Option<CursorState>,
+    presented: Option<PresentedCursor>,
+}
+
+impl<'mapping> CursorMaskCollector<'mapping> {
+    fn new(
+        mapping: &'mapping SemanticFrameMapping<'mapping>,
+        transforms: &[PixelTransform],
+    ) -> Option<Self> {
+        if !transforms
+            .iter()
+            .any(|transform| return matches!(transform, PixelTransform::CursorMask))
+        {
+            return None;
         }
+
+        let mut frames = BTreeSet::new();
+        for clip in mapping.clips {
+            for output_frame in clip.output_start_frame..clip.output_end_frame {
+                let (source_frame, _) = mapped_source_frame(clip, output_frame);
+                frames.insert(source_frame);
+            }
+        }
+
+        return Some(Self {
+            mapping,
+            presented_by_frame: frames
+                .into_iter()
+                .map(|frame| return (frame, None))
+                .collect(),
+            next_pending: 0,
+            cursor: None,
+            presented: None,
+        });
     }
 
-    let mut pending = presented_by_frame.iter_mut().peekable();
-    let mut cursor = None::<CursorState>;
-    let mut presented = None;
-
-    visit_session_states_while(mapping.session, &AtomicBool::new(false), |state, _| {
-        if let Some(next) = state.delta.cursor.clone() {
-            cursor = Some(next);
+    fn observe(&mut self, state: &StateRecord) {
+        if let Some(next) = &state.delta.cursor {
+            self.cursor = Some(next.clone());
         }
 
         if state.presented {
-            let source_frame = mapping.source_frame(state.monotonic_ns);
+            let source_frame = self.mapping.source_frame(state.monotonic_ns);
 
-            while pending
-                .peek()
-                .is_some_and(|(frame, _)| return **frame < source_frame)
+            while let Some((frame, value)) = self.presented_by_frame.get_mut(self.next_pending)
+                && *frame < source_frame
             {
-                if let Some((_, value)) = pending.next() {
-                    value.clone_from(&presented);
-                }
+                value.clone_from(&self.presented);
+                self.next_pending = self.next_pending.saturating_add(1);
             }
 
-            if let Some(cursor) = &cursor {
-                presented = Some((state.state_id, state.state_hash.clone(), cursor.clone()));
+            if let Some(cursor) = &self.cursor {
+                self.presented = Some((state.state_id, state.state_hash.clone(), cursor.clone()));
             }
-        }
-
-        return Ok(true);
-    })?;
-
-    for (_, value) in pending {
-        value.clone_from(&presented);
-    }
-
-    let geometry = mapping.geometry;
-    let (x_origin, y_origin) = mapping.text_origin();
-    let mut masks = Vec::new();
-    for clip in mapping.clips {
-        for output_frame in clip.output_start_frame..clip.output_end_frame {
-            let (source_frame, _) = mapped_source_frame(clip, output_frame);
-            let Some(Some((state_id, state_hash, cursor))) = presented_by_frame.get(&source_frame)
-            else {
-                continue;
-            };
-            let (Some(column), Some(row)) = (cursor.column, cursor.row) else {
-                continue;
-            };
-
-            if !cursor.visible || !cursor.in_viewport {
-                continue;
-            }
-
-            let mut region = ChangeRegion {
-                x: x_origin.saturating_add(column.saturating_mul(geometry.cell_width)),
-                y: y_origin.saturating_add(row.saturating_mul(geometry.cell_height)),
-                width: geometry.cell_width,
-                height: geometry.cell_height,
-            };
-            match cursor.style {
-                CursorStyle::Bar => region.width = (geometry.cell_width / 8).max(2),
-                CursorStyle::Underline => {
-                    region.height = (geometry.cell_height / 8).max(2);
-                    region.y = region
-                        .y
-                        .saturating_add(geometry.cell_height.saturating_sub(region.height));
-                }
-                CursorStyle::Block | CursorStyle::HollowBlock => {}
-            }
-
-            masks.push(CursorMaskFrame {
-                output_frame,
-                source_frame,
-                state_id: *state_id,
-                state_hash: state_hash.clone(),
-                region,
-                evidence_level: "semantic_scheduled_for_frame".to_owned(),
-            });
         }
     }
 
-    if masks.len() > 1_000_000 {
-        return Err(plan_error(
-            "cursor masking exceeds one million output frames",
-        ));
+    fn finish(mut self) -> Result<Vec<CursorMaskFrame>> {
+        let remaining = self
+            .presented_by_frame
+            .get_mut(self.next_pending..)
+            .unwrap_or_default();
+        for (_, value) in remaining {
+            value.clone_from(&self.presented);
+        }
+
+        let mapping = self.mapping;
+        let geometry = mapping.geometry;
+        let (x_origin, y_origin) = mapping.text_origin();
+        let mut masks = Vec::new();
+        for clip in mapping.clips {
+            for output_frame in clip.output_start_frame..clip.output_end_frame {
+                let (source_frame, _) = mapped_source_frame(clip, output_frame);
+                let Some((_, Some((state_id, state_hash, cursor)))) = self
+                    .presented_by_frame
+                    .binary_search_by_key(&source_frame, |(frame, _)| return *frame)
+                    .ok()
+                    .and_then(|index| return self.presented_by_frame.get(index))
+                else {
+                    continue;
+                };
+                let (Some(column), Some(row)) = (cursor.column, cursor.row) else {
+                    continue;
+                };
+
+                if !cursor.visible || !cursor.in_viewport {
+                    continue;
+                }
+
+                let mut region = ChangeRegion {
+                    x: x_origin.saturating_add(column.saturating_mul(geometry.cell_width)),
+                    y: y_origin.saturating_add(row.saturating_mul(geometry.cell_height)),
+                    width: geometry.cell_width,
+                    height: geometry.cell_height,
+                };
+                match cursor.style {
+                    CursorStyle::Bar => region.width = (geometry.cell_width / 8).max(2),
+                    CursorStyle::Underline => {
+                        region.height = (geometry.cell_height / 8).max(2);
+                        region.y = region
+                            .y
+                            .saturating_add(geometry.cell_height.saturating_sub(region.height));
+                    }
+                    CursorStyle::Block | CursorStyle::HollowBlock => {}
+                }
+
+                masks.push(CursorMaskFrame {
+                    output_frame,
+                    source_frame,
+                    state_id: *state_id,
+                    state_hash: state_hash.clone(),
+                    region,
+                    evidence_level: "semantic_scheduled_for_frame".to_owned(),
+                });
+            }
+        }
+
+        if masks.len() > 1_000_000 {
+            return Err(plan_error(
+                "cursor masking exceeds one million output frames",
+            ));
+        }
+        return Ok(masks);
     }
-    return Ok(masks);
 }
 
 pub(super) fn validate_transform_geometry(
@@ -1383,6 +1520,7 @@ fn resolve_clip(
     index: usize,
     capture_start_ns: i128,
     fps: u16,
+    final_ns: u64,
 ) -> Result<SourceRange> {
     let with_clip = |error| {
         return match error {
@@ -1418,7 +1556,6 @@ fn resolve_clip(
         ));
     }
 
-    let final_ns = session_final_ns(session)?;
     let selector_out_of_range = |endpoint: &str, reason: String| {
         return Error::Edit(
             EditFailure::new(

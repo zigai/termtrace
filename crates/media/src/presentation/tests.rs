@@ -2,7 +2,7 @@ use super::{
     ffmpeg::{
         append_change_visualization, cursor_mask_ranges, generated_ass, probe_delivery_video,
     },
-    mapping::{semantic_change_states_at, write_presentation_map},
+    mapping::{write_presentation_map, ChangeStates},
     pipeline::select_preview_frames,
     planning::{
         frame_ceil, frame_floor, hash_file, missing_native_capture_error, native_frame_ns,
@@ -686,9 +686,10 @@ fn semantic_change_filters_retain_state_provenance_and_hold() {
     let output =
         append_change_visualization(&mut filters, &plan, "input").expect("build semantic overlay");
 
+    let mut change_states = ChangeStates::new(&plan);
     for frame in 0..6 {
         assert_eq!(
-            semantic_change_states_at(&plan, frame),
+            change_states.at(frame),
             if (2..=4).contains(&frame) { vec![7] } else { Vec::new() }
         );
     }
