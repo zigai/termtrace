@@ -2607,7 +2607,7 @@
       "id": "testing.node_helper",
       "family": "testing",
       "core": {
-        "path": "crates/bindings-node/testing.js",
+        "path": "crates/bindings-node/testing.ts",
         "symbol": "withTermtrace"
       },
       "canonical_model": "TerminalTestConfig / FinalizationReport / TestFailure",

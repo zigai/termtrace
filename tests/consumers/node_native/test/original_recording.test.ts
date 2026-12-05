@@ -1,29 +1,41 @@
 // Original recordings against the real Ghostty, Xvfb and FFmpeg toolchain.
-const test = require("node:test");
-const assert = require("node:assert");
-const os = require("node:os");
-const path = require("node:path");
-const fs = require("node:fs");
+import test, { type TestContext } from "node:test";
+import assert from "node:assert";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 
-const { Termtrace } = require("@zigai/termtrace");
+import termtrace from "@zigai/termtrace";
+import type {
+    ManagementTermtraceError,
+    OriginalCaptureError,
+    OriginalLaunchOptions,
+    OriginalRecording,
+    RecordOriginalOptions,
+    TermtraceError,
+} from "@zigai/termtrace";
+
+const { CancelToken, Termtrace } = termtrace;
 
 const TERMTRACE_BIN = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
-    : path.resolve(__dirname, "../../../../target/debug/termtrace");
-const OPTIONS = {
+    : path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
+const OPTIONS: RecordOriginalOptions = {
     grid: { cols: 80, rows: 24 },
     canvas: { width: 1280, height: 720 },
+    // @ts-expect-error The declared type is bigint, but the binding also accepts a safe number.
     startup_timeout_ms: 60000,
 };
 const LOOP = "trap 'echo winch $(stty size)' WINCH; echo ready; while :; do sleep 0.05; done";
 
-function root(t) {
+function root(t: TestContext) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "node-original-"));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     return directory;
 }
 
-function children(pid) {
+function children(pid: number) {
     return fs
         .readdirSync("/proc")
         .filter((name) => /^\d+$/.test(name))
@@ -38,7 +50,7 @@ function children(pid) {
         .map(Number);
 }
 
-function alive(pid) {
+function alive(pid: number) {
     try {
         const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
         return stat[stat.lastIndexOf(")") + 2] !== "Z";
@@ -47,7 +59,7 @@ function alive(pid) {
     }
 }
 
-async function waitForOutput(original, text) {
+async function waitForOutput(original: OriginalRecording, text: string) {
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
         if (await original.session().waitForOutput(text, 200)) {
@@ -65,7 +77,7 @@ test("resizes inside the canvas and publishes the capture", async (t) => {
 
     await original.session().resize(100, 30);
     await waitForOutput(original, "winch 30 100");
-    await assert.rejects(original.session().resize(400, 200), (error) => {
+    await assert.rejects(original.session().resize(400, 200), (error: TermtraceError) => {
         assert.strictEqual(error.code, "exceeds_native_canvas");
         assert.deepStrictEqual(error.effect, { kind: "not_applied" });
         return true;
@@ -98,7 +110,7 @@ test("a killed encoder rejects with canonical completion", async (t) => {
     assert.strictEqual(encoders.length, 1);
     process.kill(encoders[0], "SIGKILL");
 
-    await assert.rejects(original.finish(60000), (error) => {
+    await assert.rejects(original.finish(60000), (error: OriginalCaptureError) => {
         assert.strictEqual(error.kind, "original_capture_failed");
         assert.strictEqual(error.code, "acquisition_failed");
         assert.strictEqual(error.scope, "management");
@@ -124,14 +136,14 @@ test("aborting startup tears the capture down before rejecting", async (t) => {
     }
     controller.abort();
 
-    await assert.rejects(started, (error) => {
+    await assert.rejects(started, (error: TermtraceError) => {
         assert.strictEqual(error.code, "cancelled");
         return true;
     });
     const sidecar = fs
         .readdirSync(directory)
         .find((name) => name.endsWith(".original-capture.json"));
-    const status = JSON.parse(fs.readFileSync(path.join(directory, sidecar), "utf8"));
+    const status = JSON.parse(fs.readFileSync(path.join(directory, sidecar!), "utf8"));
     assert.strictEqual(alive(Number(status.supervisor_pid)), false);
 });
 
@@ -142,14 +154,13 @@ test("conflicting geometry is rejected before anything starts", async (t) => {
             grid: { cols: 80, rows: 24 },
             viewport: { width: 800, height: 600 },
         }),
-        (error) => error.kind === "invalid_operation",
+        (error: TermtraceError) => error.kind === "invalid_operation",
     );
+    // @ts-expect-error Original recordings take their grid from `grid`, not `rows`.
     await assert.rejects(tt.recordOriginal(["/bin/true"], { rows: 24 }), TypeError);
 });
 
-const { spawnSync } = require("node:child_process");
-
-function startNamed(state, session, alias, script = LOOP) {
+function startNamed(state: string, session: string, alias: string, script = LOOP) {
     // The shell turns the octal escape into the exact non-UTF-8 byte the path needs.
     const started = spawnSync(
         "/bin/sh",
@@ -166,7 +177,7 @@ function startNamed(state, session, alias, script = LOOP) {
     assert.strictEqual(started.status, 0, String(started.stderr));
 }
 
-function rewriteStatus(sidecar, status) {
+function rewriteStatus(sidecar: Buffer, status: unknown) {
     const staged = Buffer.concat([sidecar, Buffer.from(".rewrite")]);
     fs.writeFileSync(staged, JSON.stringify(status), { mode: 0o600, flag: "wx" });
     fs.renameSync(staged, sidecar);
@@ -228,7 +239,7 @@ test("an exact byte path attaches, controls and finishes a non-UTF-8 session", a
     actions.sendText("hello");
     actions.sendKey("Enter");
     actions.untilScreen("got hello", 20000);
-    assert.ok((await actions.execute()).text.includes("got hello"));
+    assert.ok((await actions.execute())!.text.includes("got hello"));
 
     await control.resize(100, 30);
     await screen.waitForText("winch 30 100", 20000);
@@ -263,10 +274,10 @@ test("capture status carries exact bigint counters and rejects malformed decimal
     let status = await original.captureStatus();
     assert.strictEqual(status.supervisor_pid, 18446744073709551615n);
     assert.strictEqual(status.supervisor_start_ticks, 9007199254740993n);
-    assert.strictEqual(status.result.source.boundary.output_bytes, 18446744073709551615n);
-    assert.strictEqual(status.result.members[0].byte_length, 9007199254740993n);
-    assert.strictEqual(status.result.members[0].schema_type, null);
-    assert.ok(status.result.directory_bytes instanceof Uint8Array);
+    assert.strictEqual(status.result!.source.boundary.output_bytes, 18446744073709551615n);
+    assert.strictEqual(status.result!.members[0].byte_length, 9007199254740993n);
+    assert.strictEqual(status.result!.members[0].schema_type, null);
+    assert.ok(status.result!.directory_bytes instanceof Uint8Array);
 
     const failed = JSON.parse(published);
     Object.assign(failed, {
@@ -282,8 +293,8 @@ test("capture status carries exact bigint counters and rejects malformed decimal
     rewriteStatus(sidecar, failed);
     status = await original.captureStatus();
     assert.strictEqual(status.result, null);
-    assert.strictEqual(status.failure.reason, "18446744073709551615");
-    assert.strictEqual(status.failure.cleanup, null);
+    assert.strictEqual(status.failure!.reason, "18446744073709551615");
+    assert.strictEqual(status.failure!.cleanup, null);
 
     for (const bad of ["01", "-1", "18446744073709551616", 7]) {
         const malformed = JSON.parse(published);
@@ -293,12 +304,12 @@ test("capture status carries exact bigint counters and rejects malformed decimal
     }
 });
 
-function parentOf(pid) {
+function parentOf(pid: number) {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
     return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
 }
 
-function sidecarOf(session) {
+function sidecarOf(session: Uint8Array) {
     return Buffer.concat([Buffer.from(session), Buffer.from(".original-capture.json")]);
 }
 
@@ -308,16 +319,16 @@ test("a sidecar swapped after attach is a capture failure", async (t) => {
     await first.waitFinished(60000);
     const second = await tt.recordOriginal(["/bin/sh", "-c", "echo second"], OPTIONS);
     await second.waitFinished(60000);
-    const other = fs.readFileSync(sidecarOf(first.pathBytes));
-    const own = fs.readFileSync(sidecarOf(second.pathBytes));
+    const other = fs.readFileSync(sidecarOf(first.pathBytes), "utf8");
+    const own = fs.readFileSync(sidecarOf(second.pathBytes), "utf8");
 
     const attached = await tt.attachOriginalTarget(Buffer.from(second.pathBytes));
     rewriteStatus(sidecarOf(second.pathBytes), JSON.parse(other));
     await assert.rejects(attached.captureStatus());
-    await assert.rejects(attached.waitFinished(60000), (error) => {
+    await assert.rejects(attached.waitFinished(60000), (error: OriginalCaptureError) => {
         assert.strictEqual(error.kind, "original_capture_failed");
         assert.strictEqual(error.code, "publication_failed");
-        assert.strictEqual(error.completion.session_id, second.sessionId);
+        assert.strictEqual(error.completion!.session_id, second.sessionId);
         return true;
     });
 
@@ -326,7 +337,10 @@ test("a sidecar swapped after attach is a capture failure", async (t) => {
     rewriteStatus(sidecarOf(second.pathBytes), JSON.parse(own));
     const moved = await tt.attachOriginalTarget(Buffer.from(second.pathBytes));
     rewriteStatus(sidecarOf(second.pathBytes), redirected);
-    await assert.rejects(moved.waitFinished(60000), (error) => error.code === "publication_failed");
+    await assert.rejects(
+        moved.waitFinished(60000),
+        (error: ManagementTermtraceError) => error.code === "publication_failed",
+    );
 
     rewriteStatus(sidecarOf(second.pathBytes), JSON.parse(own));
     const restored = await tt.attachOriginalTarget(Buffer.from(second.pathBytes));
@@ -343,7 +357,7 @@ test("the owner stops a HUP-ignoring application after supervisor loss", async (
     const supervisor = Number((await original.captureStatus()).supervisor_pid);
     const status = await original.session().status();
     assert.strictEqual(status.kind, "live");
-    const application = status.pid;
+    const application = status.pid!;
     for (const pid of [supervisor, parentOf(application)]) {
         process.kill(pid, "SIGKILL");
     }
@@ -355,6 +369,65 @@ test("the owner stops a HUP-ignoring application after supervisor loss", async (
     }
     await assert.rejects(
         original.waitFinished(60000),
-        (error) => error.code === "supervisor_abandoned",
+        (error: ManagementTermtraceError) => error.code === "supervisor_abandoned",
     );
 });
+
+// Compile-time API checks: tsc verifies these; the test runner never calls them.
+async function consumer(tt: InstanceType<typeof Termtrace>, signal: AbortSignal): Promise<boolean> {
+    const options: RecordOriginalOptions = {
+        grid: { cols: 80, rows: 24 },
+        canvas: { width: 1280, height: 720 },
+        fps: 30,
+        signal,
+        cancel: new CancelToken(),
+        output_byte_budget: 1024n,
+    };
+    const original = await tt.recordOriginal(["/bin/true"], options);
+    await original.session().resize(100, 30);
+    const state: string = (await original.captureStatus()).state;
+    void state;
+    try {
+        const result: Awaited<ReturnType<OriginalRecording["finish"]>> =
+            await original.finish(5000);
+        const seq: bigint = result.capture.source.boundary.next_event_seq;
+        const exit: number | null | undefined = result.completion.exit_code;
+        void seq;
+        void exit;
+        return result.canonical_success;
+    } catch (caught) {
+        const error = caught as OriginalCaptureError;
+        const reason: string = error.reason;
+        void reason;
+        return false;
+    }
+}
+
+async function attach(tt: InstanceType<typeof Termtrace>): Promise<bigint> {
+    const named = await tt.attachOriginalTarget("name:demo", "/state");
+    const exact = await tt.attachOriginalTarget(
+        new Uint8Array([0x2f, 0xff]),
+        new Uint8Array([0x2f]),
+    );
+    const bytes: Uint8Array = exact.pathBytes;
+    const sessionBytes: Uint8Array = exact.session().pathBytes;
+    void bytes;
+    void sessionBytes;
+    return (await named.captureStatus()).supervisor_pid;
+}
+
+function misuse(): void {
+    // @ts-expect-error The captured terminal owns its grid; rows are not original options.
+    const rows: OriginalLaunchOptions = { rows: 24 };
+    // @ts-expect-error Capture rates use numeric frames per second.
+    const rate: OriginalLaunchOptions = { fps: "30" };
+    // @ts-expect-error Output byte budgets are u64 and therefore bigint.
+    const budget: OriginalLaunchOptions = { output_byte_budget: 1024 };
+    void rows;
+    void rate;
+    void budget;
+}
+
+void consumer;
+void attach;
+void misuse;

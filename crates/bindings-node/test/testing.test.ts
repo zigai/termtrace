@@ -1,16 +1,39 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { createRequire } from "node:module";
 
-const source = fs.readFileSync(path.join(__dirname, "../testing.js"), "utf8");
+import type { FinalizationReport, TestOutcome } from "../index.js";
+import type * as Testing from "../testing.js";
 
-function harness(t, { recordings = [], constructorError, removeError } = {}) {
-    const roots = [];
-    const messages = [];
+type Diagnosed = { termtrace: Testing.TermtraceTestDiagnostics };
+
+interface FakeRecording {
+    stops: number;
+    forceCloses: number;
+    active: boolean;
+    isActive(): boolean;
+    stop(): Promise<void>;
+    forceClose(): void;
+}
+
+const require = createRequire(import.meta.url);
+const source = fs.readFileSync(path.join(import.meta.dirname, "../testing.js"), "utf8");
+
+function harness(
+    t: TestContext,
+    {
+        recordings = [],
+        constructorError,
+        removeError,
+    }: { recordings?: FakeRecording[]; constructorError?: Error; removeError?: Error } = {},
+) {
+    const roots: string[] = [];
+    const messages: [string, ...unknown[]][] = [];
     class Termtrace {
-        constructor(binary, root) {
+        constructor(_binary: string | undefined, root: string) {
             roots.push(root);
             fs.writeFileSync(path.join(root, "evidence.txt"), "canonical test evidence");
             if (constructorError) throw constructorError;
@@ -21,17 +44,22 @@ function harness(t, { recordings = [], constructorError, removeError } = {}) {
         }
     }
     // Fake only the native finalizer boundary. The runtime helper has no JS cleanup engine.
-    async function finalizeRecordings(recordings, root, outcome, policy) {
-        const cleanupErrors = [];
+    async function finalizeRecordings(
+        recordings: FakeRecording[],
+        root: string,
+        outcome: TestOutcome,
+        policy: string,
+    ): Promise<FinalizationReport> {
+        const cleanupErrors: Error[] = [];
         for (const rec of recordings) {
             try {
                 if (rec.isActive()) await rec.stop();
             } catch (error) {
-                cleanupErrors.push(error);
+                cleanupErrors.push(error as Error);
                 try {
                     await rec.forceClose();
                 } catch (error) {
-                    cleanupErrors.push(error);
+                    cleanupErrors.push(error as Error);
                 }
             }
         }
@@ -40,7 +68,7 @@ function harness(t, { recordings = [], constructorError, removeError } = {}) {
                 if (removeError) throw removeError;
                 fs.rmSync(root, { recursive: true, force: true });
             } catch (error) {
-                cleanupErrors.push(error);
+                cleanupErrors.push(error as Error);
             }
         }
         return {
@@ -55,14 +83,15 @@ function harness(t, { recordings = [], constructorError, removeError } = {}) {
             })),
         };
     }
-    const module = { exports: {} };
+    const module = { exports: {} as typeof Testing };
     vm.runInNewContext(
         source,
         {
             module,
+            exports: module.exports,
             AggregateError,
-            console: { error: (...args) => messages.push(args) },
-            require(name) {
+            console: { error: (...args: [string, ...unknown[]]) => messages.push(args) },
+            require(name: string) {
                 if (name === "./index") return { Termtrace, finalizeRecordings };
                 if (name === "fs" && removeError) {
                     return {
@@ -83,7 +112,11 @@ function harness(t, { recordings = [], constructorError, removeError } = {}) {
     return { ...module.exports, roots, messages };
 }
 
-function recording({ stopError, closeError, active = true } = {}) {
+function recording({
+    stopError,
+    closeError,
+    active = true,
+}: { stopError?: Error; closeError?: Error; active?: boolean } = {}): FakeRecording {
     return {
         stops: 0,
         forceCloses: 0,
@@ -104,7 +137,7 @@ function recording({ stopError, closeError, active = true } = {}) {
     };
 }
 
-function assertEvidence(root) {
+function assertEvidence(root: string) {
     assert.equal(
         fs.readFileSync(path.join(root, "evidence.txt"), "utf8"),
         "canonical test evidence",
@@ -126,7 +159,7 @@ test("successful callback returns its value, stops recordings and discards evide
 });
 
 test("callback failure retains evidence and rethrows the original error", async (t) => {
-    const failure = new Error("assertion failed");
+    const failure = new Error("assertion failed") as Error & Diagnosed;
     const rec = recording();
     const h = harness(t, { recordings: [rec] });
     await assert.rejects(
@@ -153,7 +186,7 @@ test("cleanup failure forces teardown, retains evidence and fails an otherwise p
             await record(["first"]);
             await record(["second"]);
         }),
-        (error) => {
+        (error: AggregateError & Diagnosed) => {
             assert.ok(error instanceof AggregateError);
             assert.deepEqual(
                 Array.from(error.errors, (error) => error.message),
@@ -166,11 +199,11 @@ test("cleanup failure forces teardown, retains evidence and fails an otherwise p
     assert.equal(rec.forceCloses, 1);
     assert.equal(other.stops, 1);
     assertEvidence(h.roots[0]);
-    assert.equal(h.messages[1][1].message, "finalization: stop failed");
+    assert.equal((h.messages[1][1] as Error).message, "finalization: stop failed");
 });
 
 test("cleanup failures stay secondary to the original test failure", async (t) => {
-    const failure = new Error("primary failure");
+    const failure = new Error("primary failure") as Error & Diagnosed;
     const stopError = new Error("stop failed");
     const closeError = new Error("force close failed");
     const rec = recording({ stopError, closeError });
@@ -183,7 +216,7 @@ test("cleanup failures stay secondary to the original test failure", async (t) =
         (error) => error === failure,
     );
     assert.deepEqual(
-        Array.from(failure.termtrace.cleanupErrors, (error) => error.message),
+        Array.from(failure.termtrace.cleanupErrors, (error) => (error as Error).message),
         ["finalization: stop failed", "finalization: force close failed"],
     );
     assertEvidence(h.roots[0]);
@@ -213,7 +246,7 @@ for (const [name, failure] of [
 }
 
 test("client construction failures also report their retained evidence", async (t) => {
-    const failure = new Error("client initialization failed");
+    const failure = new Error("client initialization failed") as Error & Diagnosed;
     const h = harness(t, { constructorError: failure });
     await assert.rejects(
         h.withTermtrace(async () => {

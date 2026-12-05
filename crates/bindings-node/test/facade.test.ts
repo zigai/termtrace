@@ -1,14 +1,17 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
-const { ActionResult, Termtrace } = require("..");
+import termtrace from "../index.js";
+import type { MutationFailure, TermtraceError } from "../index.js";
+
+const { ActionResult, Termtrace } = termtrace;
 
 const TERMTRACE_BIN = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
-    : path.resolve(__dirname, "../../../target/debug/termtrace");
+    : path.resolve(import.meta.dirname, "../../../target/debug/termtrace");
 
 test("the package entry point keeps the typed, fluent, and sealing facade", async () => {
     assert.throws(() => ActionResult.fromJson("{}"), TypeError);
@@ -29,7 +32,7 @@ test("the package entry point keeps the typed, fluent, and sealing facade", asyn
         const pending = builder.run();
         assert.throws(
             () => builder.sendText("late\n"),
-            (error) => error.kind === "invalid_operation",
+            (error: TermtraceError) => error.kind === "invalid_operation",
         );
 
         const winner = await Promise.race([
@@ -44,9 +47,12 @@ test("the package entry point keeps the typed, fluent, and sealing facade", asyn
         assert.strictEqual(typeof retry.input.bytes_written, "bigint");
         assert.deepStrictEqual(retry.input, first.input);
 
-        await assert.rejects(rec.pointer().click(0, 0, { strict: true }), (error) => {
-            return error.kind === "control_rejected" && typeof error.request_id === "string";
-        });
+        await assert.rejects(
+            rec.pointer().click(0, 0, { strict: true }),
+            (error: MutationFailure) => {
+                return error.kind === "control_rejected" && typeof error.request_id === "string";
+            },
+        );
     } finally {
         await rec.stop();
         fs.rmSync(root, { recursive: true, force: true });

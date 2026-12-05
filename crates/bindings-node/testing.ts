@@ -1,20 +1,51 @@
-const os = require("os");
-const path = require("path");
-const fs = require("fs");
-const native = require("./index");
+import os = require("os");
+import path = require("path");
+import fs = require("fs");
+import native = require("./index");
+import type {
+    EvidencePolicy,
+    FinalizationReport,
+    Recording,
+    Termtrace as TermtraceClient,
+} from "./index";
+
 const { Termtrace } = native;
 
+export type { MaskedSnapshotOptions, FinalizationReport, SecondaryFailure } from "./index";
+
+export interface WithTermtraceContext {
+    termtrace: TermtraceClient;
+    record: (...args: Parameters<TermtraceClient["record"]>) => Promise<Recording>;
+    evidenceRoot: string;
+    /** Explicit finalization commits this outcome; later body failures cannot undo deletion. */
+    finalize(outcome?: FinalizationReport["outcome"]): Promise<FinalizationReport>;
+    readonly report: FinalizationReport | undefined;
+}
+
+export interface WithTermtraceOptions {
+    binary?: string;
+    evidencePolicy?: EvidencePolicy;
+    finalizationTimeoutMs?: number;
+}
+
+/** Diagnostics attached to extensible thrown errors as `error.termtrace`. */
+export interface TermtraceTestDiagnostics {
+    /** Evidence retained after a test or cleanup failure; reported to stderr too. */
+    evidenceRoot: string | null;
+    report?: FinalizationReport;
+    /** Secondary cleanup failures, which never replace the original test failure. */
+    cleanupErrors: unknown[];
+}
+
 /**
- * Execute a test function within an isolated Termtrace environment.
- * Stops all tracked recordings and deletes evidence only after complete success.
- * On failure, reports the retained evidence path without replacing the primary error.
- * Extensible errors also receive `termtrace: { evidenceRoot, cleanupErrors }`.
- *
- * @param {Function} fn - async function ({ termtrace, record, evidenceRoot })
- * @param {Object} [options]
- * @param {string} [options.binary] - Optional path to termtrace binary
+ * Run with isolated evidence and stop all recordings created through `record`.
+ * Evidence is deleted only after the callback and cleanup both succeed.
+ * Callback failures are rethrown unchanged; cleanup-only failures throw AggregateError.
  */
-async function withTermtrace(fn, options = {}) {
+export async function withTermtrace<T>(
+    fn: (ctx: WithTermtraceContext) => Promise<T>,
+    options: WithTermtraceOptions = {},
+): Promise<T> {
     const policy = options.evidencePolicy ?? "on_failure";
     const timeout = options.finalizationTimeoutMs;
     if (!["on_failure", "always", "manual"].includes(policy)) {
@@ -24,19 +55,19 @@ async function withTermtrace(fn, options = {}) {
         throw new RangeError("finalizationTimeoutMs must be a non-negative safe integer");
     }
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "termtrace-test-"));
-    const activeRecordings = [];
-    const pending = new Set();
+    const activeRecordings: Recording[] = [];
+    const pending = new Set<Promise<Recording>>();
     let closing = false;
-    let finalization;
-    let report;
-    const finalize = (outcome = "passed") => {
+    let finalization: Promise<FinalizationReport> | undefined;
+    let report: FinalizationReport | undefined;
+    const finalize = (outcome: FinalizationReport["outcome"] = "passed") => {
         if (finalization) return finalization;
         if (!["passed", "assertion_failed", "error", "panic", "timed_out"].includes(outcome)) {
             throw new TypeError("invalid finalization outcome");
         }
         closing = true;
         finalization = (async () => {
-            await Promise.allSettled([...pending]);
+            await Promise.allSettled(pending);
             report = await native.finalizeRecordings(
                 activeRecordings,
                 tmpdir,
@@ -45,22 +76,24 @@ async function withTermtrace(fn, options = {}) {
                 timeout,
             );
             for (const diagnostic of report.secondary_failures) {
-                const error = new Error(`${diagnostic.phase}: ${diagnostic.message}`);
-                error.phase = diagnostic.phase;
-                cleanupErrors.push(error);
+                cleanupErrors.push(
+                    Object.assign(new Error(`${diagnostic.phase}: ${diagnostic.message}`), {
+                        phase: diagnostic.phase,
+                    }),
+                );
             }
             return report;
         })();
         return finalization;
     };
-    const cleanupErrors = [];
+    const cleanupErrors: unknown[] = [];
     let failed = false;
-    let failure;
-    let result;
+    let failure: unknown;
+    let result!: T;
 
     try {
         const tt = new Termtrace(options.binary, tmpdir);
-        const record = (...args) => {
+        const record = (...args: Parameters<TermtraceClient["record"]>) => {
             if (closing) return Promise.reject(new Error("terminal test is finalized"));
             const worker = Promise.resolve()
                 .then(() => tt.record(...args))
@@ -71,7 +104,7 @@ async function withTermtrace(fn, options = {}) {
             pending.add(worker);
             worker.then(
                 () => pending.delete(worker),
-                (error) => {
+                (error: unknown) => {
                     pending.delete(worker);
                     cleanupErrors.push(error);
                 },
@@ -102,7 +135,7 @@ async function withTermtrace(fn, options = {}) {
         const error = failed
             ? failure
             : new AggregateError(cleanupErrors, "Termtrace test cleanup failed");
-        const diagnostics = {
+        const diagnostics: TermtraceTestDiagnostics = {
             evidenceRoot: fs.existsSync(tmpdir) ? tmpdir : null,
             cleanupErrors,
             report,
@@ -122,7 +155,7 @@ async function withTermtrace(fn, options = {}) {
                     configurable: true,
                 });
             }
-        } catch (_) {
+        } catch {
             // Attaching optional diagnostics is best-effort; the original failure is authoritative.
         }
 
@@ -138,41 +171,44 @@ async function withTermtrace(fn, options = {}) {
     return result;
 }
 
-/** Negate only a Termtrace expectation mismatch; infrastructure failures are never success. */
-function assertNot(expectation) {
-    let result;
+/** Infrastructure/query failures propagate unchanged. Only typed mismatches pass negation. */
+export function assertNot(expectation: () => Promise<unknown>): Promise<void>;
+export function assertNot(expectation: () => void): void;
+export function assertNot(expectation: () => unknown): Promise<void> | void {
+    let result: unknown;
     try {
         result = expectation();
     } catch (error) {
         if (error instanceof native.ExpectationMismatchError) return;
         throw error;
     }
-    if (result && typeof result.then === "function") {
-        return result.then(
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        return (result as PromiseLike<unknown>).then(
             () => {
                 native.failNegation();
             },
-            (error) => {
+            (error: unknown) => {
                 if (!(error instanceof native.ExpectationMismatchError)) throw error;
             },
-        );
+        ) as Promise<void>;
     }
     native.failNegation();
 }
-module.exports = { withTermtrace, assertNot };
+
 // Static assignments also expose these names to Node ESM synthetic named imports.
-module.exports.ExpectationMismatchError = native.ExpectationMismatchError;
-module.exports.normalizedSnapshot = native.normalizedSnapshot;
-module.exports.maskedSnapshot = native.maskedSnapshot;
-module.exports.assertSnapshotFile = native.assertSnapshotFile;
-module.exports.assertMaskedSnapshotFile = native.assertMaskedSnapshotFile;
-module.exports.assertScreenText = native.assertScreenText;
-module.exports.assertCursor = native.assertCursor;
-module.exports.assertNoWrappedRows = native.assertNoWrappedRows;
-module.exports.assertNeutralRegion = native.assertNeutralRegion;
-module.exports.assertNoPresentedTransient = native.assertNoPresentedTransient;
-module.exports.assertExists = native.assertExists;
-module.exports.assertNotExists = native.assertNotExists;
-module.exports.assertCount = native.assertCount;
-module.exports.assertMatchText = native.assertMatchText;
-module.exports.assertMatchStyle = native.assertMatchStyle;
+export const ExpectationMismatchError = native.ExpectationMismatchError;
+export type ExpectationMismatchError = native.ExpectationMismatchError;
+export const normalizedSnapshot = native.normalizedSnapshot;
+export const maskedSnapshot = native.maskedSnapshot;
+export const assertSnapshotFile = native.assertSnapshotFile;
+export const assertMaskedSnapshotFile = native.assertMaskedSnapshotFile;
+export const assertScreenText = native.assertScreenText;
+export const assertCursor = native.assertCursor;
+export const assertNoWrappedRows = native.assertNoWrappedRows;
+export const assertNeutralRegion = native.assertNeutralRegion;
+export const assertNoPresentedTransient = native.assertNoPresentedTransient;
+export const assertExists = native.assertExists;
+export const assertNotExists = native.assertNotExists;
+export const assertCount = native.assertCount;
+export const assertMatchText = native.assertMatchText;
+export const assertMatchStyle = native.assertMatchStyle;

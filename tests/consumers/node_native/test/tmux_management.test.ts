@@ -1,16 +1,24 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const { spawnSync } = require("node:child_process");
-const { Tmux } = require("@zigai/termtrace");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import termtrace from "@zigai/termtrace";
+import type {
+    ManagementTermtraceError,
+    TmuxCatalogGaps,
+    TmuxCatalogTracks,
+} from "@zigai/termtrace";
+
+const { Tmux, Registry } = termtrace;
 const binary =
-    process.env.TERMTRACE_BIN || path.resolve(__dirname, "../../../../target/debug/termtrace");
-function command(socket, ...args) {
+    process.env.TERMTRACE_BIN ||
+    path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
+function command(socket: string, ...args: string[]) {
     return spawnSync("/usr/bin/tmux", ["-S", socket, ...args], { encoding: "utf8" });
 }
-async function until(operation, predicate) {
+async function until<T>(operation: () => Promise<T>, predicate: (value: T) => unknown): Promise<T> {
     const deadline = Date.now() + 8000;
     for (;;) {
         try {
@@ -61,7 +69,7 @@ test("native Node private-socket track lifecycle selects Termtrace, never the No
             (value) => value.recorded_panes >= 1n,
         );
         assert.deepEqual(
-            Buffer.from(audit.configured_executable),
+            Buffer.from(audit.configured_executable!),
             Buffer.from(fs.realpathSync(binary)),
         );
         assert.equal(audit.enabled, true);
@@ -92,7 +100,7 @@ test("native Node private-socket track lifecycle selects Termtrace, never the No
         assert.equal(ended.lifecycle, "completed");
         const again = await api.stop("native", true, 10000);
         assert.deepEqual(again.lifecycle_journal, ended.lifecycle_journal);
-        const closed = await api.catalog("native");
+        const closed = (await api.catalog("native")) as TmuxCatalogTracks;
         assert.equal(closed.summary.unfinished_tracks, 0n);
         assert.ok(closed.entries.every((item) => item.completed));
         const bundlePath = Buffer.from(path.join(root, "aggregate-bundle"));
@@ -114,7 +122,7 @@ test("native Node private-socket track lifecycle selects Termtrace, never the No
             path.join(root, "tmux-observed.json"),
             JSON.stringify(
                 {
-                    selected_helper_hex: Buffer.from(audit.configured_executable).toString("hex"),
+                    selected_helper_hex: Buffer.from(audit.configured_executable!).toString("hex"),
                     track_count: closed.entries.length,
                     gap_count: gaps.entries.length,
                     lifecycle: ended.lifecycle,
@@ -173,7 +181,6 @@ test("native Node existing-server track admission failure restores integration o
 });
 
 test("nonUTF8 pane map values and committed aggregate stop have exact non-actor facts", async () => {
-    const { Registry } = require("@zigai/termtrace");
     const root = fs.mkdtempSync(path.join(process.env.TASK05_EVIDENCE || os.tmpdir(), "n-tm-"));
     const socket = path.join(root, "s");
     const state = Buffer.concat([Buffer.from(root + "/state-"), Buffer.from([255])]);
@@ -211,13 +218,13 @@ test("nonUTF8 pane map values and committed aggregate stop have exact non-actor 
             assert.ok(value instanceof Uint8Array);
             assert.ok(Buffer.from(value).includes(255));
         }
-        const gaps = await api.catalog("partial", true);
+        const gaps = (await api.catalog("partial", true)) as TmuxCatalogGaps;
         assert.ok(gaps.entries.some((v) => v.gap.resolved_unix_ns === null));
-        paused = (await new Registry(state, Buffer.from(binary)).resolve("tmux-partial-composite"))
+        paused = (await new Registry(state, Buffer.from(binary)).resolve("tmux-partial-composite"))!
             .recorder_pid;
         assert.equal(typeof paused, "number");
-        process.kill(paused, "SIGSTOP");
-        await assert.rejects(api.stop("partial", true, 30), (error) => {
+        process.kill(paused!, "SIGSTOP");
+        await assert.rejects(api.stop("partial", true, 30), (error: ManagementTermtraceError) => {
             assert.equal(error.scope, "management");
             assert.equal(error.effect, null);
             assert.equal(error.retry, null);
@@ -226,7 +233,7 @@ test("nonUTF8 pane map values and committed aggregate stop have exact non-actor 
             const facts = error.management.facts;
             assert.equal(facts.stop_requested, true);
             assert.equal(facts.phase, "stop_requested");
-            assert.deepEqual(Buffer.from(facts.manifest), Buffer.from(start.manifest));
+            assert.deepEqual(Buffer.from(facts.manifest!), Buffer.from(start.manifest));
             assert.deepEqual(facts.completed_track_stops, []);
             assert.equal(error.kind, "control_timeout");
             return true;

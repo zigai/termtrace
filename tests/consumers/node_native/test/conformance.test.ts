@@ -1,18 +1,20 @@
-"use strict";
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
-const { Termtrace } = require("@zigai/termtrace");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import termtrace from "@zigai/termtrace";
+import type { JsOutputPage, ScreenFrame, TermtraceError } from "@zigai/termtrace";
 
-const repo = path.resolve(__dirname, "../../../..");
+const { Termtrace } = termtrace;
+
+const repo = path.resolve(import.meta.dirname, "../../../..");
 const fixture = JSON.parse(
-    fs.readFileSync(path.join(repo, "fixtures/conformance/sdk/cases/foundation.json")),
+    fs.readFileSync(path.join(repo, "fixtures/conformance/sdk/cases/foundation.json"), "utf8"),
 );
 const binary = process.env.TERMTRACE_BIN || path.join(repo, "target/debug/termtrace");
 
-function processIsGone(pidFile) {
+function processIsGone(pidFile: string) {
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
     return pid > 1 && !fs.existsSync(`/proc/${pid}`);
 }
@@ -26,11 +28,11 @@ test("foundation case matches the shared fixture", async (t) => {
         fixture.rows,
         fixture.cols,
     );
-    let frame;
-    let stale;
-    let page;
+    let frame: ScreenFrame | undefined;
+    let stale: Pick<TermtraceError, "kind" | "code" | "effect" | "retry"> | undefined;
+    let page: JsOutputPage | undefined;
     let failed = false;
-    let primary;
+    let primary: unknown;
     try {
         await rec.screen().waitForText(fixture.text, fixture.timeout_ms);
         frame = await rec.screen().frame();
@@ -39,7 +41,7 @@ test("foundation case matches the shared fixture", async (t) => {
         action.sendText("FORBIDDEN\n");
         await assert.rejects(
             () => action.execute(),
-            (error) => {
+            (error: TermtraceError) => {
                 stale = {
                     kind: error.kind,
                     code: error.code,
@@ -70,19 +72,19 @@ test("foundation case matches the shared fixture", async (t) => {
     }
     if (failed) throw primary;
 
-    assert.deepEqual([frame.rows, frame.cols], [fixture.rows, fixture.cols]);
-    assert.ok(frame.text.includes(fixture.text));
+    assert.deepEqual([frame!.rows, frame!.cols], [fixture.rows, fixture.cols]);
+    assert.ok(frame!.text.includes(fixture.text));
     assert.deepEqual(stale, {
         kind: "stale_state",
         code: "stale_observation",
         effect: { kind: "not_applied" },
         retry: "new_request",
     });
-    const output = Buffer.from(page.bytes);
+    const output = Buffer.from(page!.bytes);
     assert.equal(output.toString("hex"), fixture.output_hex);
     assert.equal(rec.isActive(), false);
 
-    const completion = JSON.parse(fs.readFileSync(path.join(rec.path, "completion.json")));
+    const completion = JSON.parse(fs.readFileSync(path.join(rec.path, "completion.json"), "utf8"));
     assert.equal(completion.output_bytes, output.length);
     assert.equal(completion.failure ?? null, null);
     const kinds = fs

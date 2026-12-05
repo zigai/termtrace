@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "composite": true,
+    "declaration": true,
+    "skipLibCheck": false
+  },
+  "files": ["contracts.ts", "edit.ts", "locator.ts", "original.ts", "testing.ts"]
+}

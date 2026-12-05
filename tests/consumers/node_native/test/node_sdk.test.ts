@@ -1,15 +1,53 @@
-const test = require("node:test");
-const assert = require("node:assert");
-const os = require("node:os");
-const path = require("node:path");
-const fs = require("node:fs");
+import test from "node:test";
+import assert from "node:assert";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 
-const { Termtrace } = require("@zigai/termtrace");
-const { withTermtrace } = require("@zigai/termtrace/testing");
+import termtrace from "@zigai/termtrace";
+import { withTermtrace, type TermtraceTestDiagnostics } from "@zigai/termtrace/testing";
+import type {
+    ActionResult as ActionResultHandle,
+    ActorTermtraceError,
+    ArtifactProvenancePresentationOutput,
+    CursorState,
+    EditFailureError,
+    EditInput,
+    LaunchOptions,
+    LocatorFailure,
+    MatchedCell,
+    MatchRange,
+    MutationFailure,
+    Observation,
+    PointerOutcome,
+    PostconditionSummaryScreen,
+    PresentationPlan,
+    Recording,
+    Screen,
+    ScreenFrame as ScreenFrameHandle,
+    ScreenFrameDataCells,
+    ScreenFrameSourceActor,
+    ScreenMatch,
+    SendStepSpec,
+    Session,
+    SessionStatus,
+    StableScreenCapture,
+    StatePoint,
+    StyleFilter,
+    Termtrace as TermtraceClient,
+    TermtraceError,
+    VideoOptions,
+    VisualProfile,
+    VisualProfileReport,
+} from "@zigai/termtrace";
+
+const { Termtrace } = termtrace;
 
 const TERMTRACE_BIN = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
-    : path.resolve(__dirname, "../../../../target/debug/termtrace");
+    : path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
 
 test("sync and async recording lifecycle", async () => {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-consumer-"));
@@ -300,7 +338,7 @@ test("failures carry typed kind, code, effect, and retry", async () => {
             async () => {
                 await screen.waitForText("ABSENT_PATTERN_123", 200);
             },
-            (error) => {
+            (error: TermtraceError) => {
                 assert.match(error.message, /timed out waiting for pattern/);
                 assert.equal(error.kind, "wait_unsatisfied");
                 assert.deepEqual(error.effect, { kind: "not_applied" });
@@ -314,7 +352,7 @@ test("failures carry typed kind, code, effect, and retry", async () => {
         guarded.sendKey("ctrl+shift+F5");
         await assert.rejects(
             () => guarded.execute(),
-            (error) => {
+            (error: TermtraceError) => {
                 assert.equal(error.kind, "stale_state");
                 assert.equal(error.code, "stale_observation");
                 assert.deepEqual(error.effect, { kind: "not_applied" });
@@ -330,9 +368,11 @@ test("failures carry typed kind, code, effect, and retry", async () => {
 });
 
 test("withTermtrace retains real session evidence after a test failure", async () => {
-    const failure = new Error("deliberate test failure");
-    let evidenceRoot;
-    let recording;
+    const failure: Error & { termtrace?: TermtraceTestDiagnostics } = new Error(
+        "deliberate test failure",
+    );
+    let evidenceRoot: string | undefined;
+    let recording: Recording | undefined;
     try {
         await assert.rejects(
             withTermtrace(
@@ -350,23 +390,32 @@ test("withTermtrace retains real session evidence after a test failure", async (
             ),
             (error) => error === failure,
         );
-        assert.ok(fs.existsSync(evidenceRoot));
-        assert.ok(fs.existsSync(path.join(recording.path, "events.jsonl")));
-        assert.ok(fs.existsSync(path.join(recording.path, "completion.json")));
-        assert.equal(recording.isActive(), false);
-        assert.equal(failure.termtrace.evidenceRoot, evidenceRoot);
+        assert.ok(fs.existsSync(evidenceRoot!));
+        assert.ok(fs.existsSync(path.join(recording!.path, "events.jsonl")));
+        assert.ok(fs.existsSync(path.join(recording!.path, "completion.json")));
+        assert.equal(recording!.isActive(), false);
+        assert.equal(failure.termtrace!.evidenceRoot, evidenceRoot);
     } finally {
         if (recording && recording.isActive()) recording.forceClose();
         if (evidenceRoot) fs.rmSync(evidenceRoot, { recursive: true, force: true });
     }
 });
 
-const { CancelToken, LocatorSpec, ScreenFrame } = require("@zigai/termtrace");
+const { CancelToken, LocatorSpec, ScreenFrame } = termtrace;
 const CAPTURE_QUANTUM_MS = 250;
-const locatorFixtures = path.resolve(__dirname, "../../../../fixtures/conformance/locators");
+const locatorFixtures = path.resolve(
+    import.meta.dirname,
+    "../../../../fixtures/conformance/locators",
+);
 const parity = JSON.parse(fs.readFileSync(path.join(locatorFixtures, "parity.json"), "utf8"));
 
-function paritySpec(description) {
+type LocatorError = ActorTermtraceError & {
+    frame: ScreenFrameHandle | null;
+    state_hash?: string | null;
+    ranges?: MatchRange[];
+};
+
+function paritySpec(description: any) {
     let locator;
     if ("text" in description) locator = LocatorSpec.text(description.text);
     else if ("exact" in description) locator = LocatorSpec.exact(description.exact);
@@ -379,29 +428,30 @@ function paritySpec(description) {
     return locator;
 }
 
-const triples = (ranges) => ranges.map((r) => [r.row, r.start_column, r.end_column]);
+const triples = (ranges: MatchRange[]) => ranges.map((r) => [r.row, r.start_column, r.end_column]);
 
-function checkParityCase(frame, testCase) {
+function checkParityCase(frame: ScreenFrameHandle, testCase: any) {
     const { name, expect } = testCase;
-    let found;
+    let found: ScreenMatch[];
     try {
         const result = frame.query(paritySpec(testCase.spec));
         if (testCase.operation === undefined) found = result.all();
         else if (testCase.operation === "nth") found = [result.nth(testCase.index)];
-        else found = [result[testCase.operation]()];
-    } catch (error) {
+        else found = [result[testCase.operation as "first" | "single"]()];
+    } catch (caught) {
+        const error = caught as LocatorError;
         assert.ok(expect.error, `${name}: ${error.message}`);
         assert.strictEqual(error.kind, expect.error.kind, name);
         for (const field of ["count", "index", "state_hash"]) {
             if (field in expect.error && !(field === "count" && expect.error.kind === "no_match"))
                 assert.strictEqual(
-                    error[field],
+                    (error as unknown as Record<string, unknown>)[field],
                     field === "state_hash" ? expect.error[field] : BigInt(expect.error[field]),
                     `${name}: ${field}`,
                 );
         }
         if (expect.error.ranges)
-            assert.deepStrictEqual(triples(error.ranges), expect.error.ranges, name);
+            assert.deepStrictEqual(triples(error.ranges!), expect.error.ranges, name);
         return;
     }
     assert.ok(expect.matches, `${name}: unexpected success`);
@@ -433,8 +483,9 @@ test("live locator parity, rich frames, and waits", async () => {
             assert.ok(frame.text.includes("END"));
             assert.strictEqual(frame.content.detail, "spans");
             assert.strictEqual(frame.content.rows.length, live.rows);
-            assert.strictEqual(typeof frame.source.observed_monotonic_ns, "bigint");
-            assert.strictEqual(typeof frame.source.boundaries.observed.next_event_seq, "bigint");
+            const source = frame.source as ScreenFrameSourceActor;
+            assert.strictEqual(typeof source.observed_monotonic_ns, "bigint");
+            assert.strictEqual(typeof source.boundaries.observed.next_event_seq, "bigint");
             assert.strictEqual(frame.modes.wraparound, true);
             assert.strictEqual(frame.colors.palette.length, 256);
             assert.strictEqual(frame.content.rows[5].soft_wrapped, true);
@@ -444,7 +495,9 @@ test("live locator parity, rich frames, and waits", async () => {
             const cells = await screen.frame({ detail: "cells", region });
             assert.deepStrictEqual(cells.returnedRegion, region);
             assert.deepStrictEqual(
-                cells.content.rows[0].cells.slice(0, 2).map((c) => c.wide_kind),
+                (cells.content as ScreenFrameDataCells).rows[0].cells
+                    .slice(0, 2)
+                    .map((c) => c.wide_kind),
                 ["wide", "spacer_tail"],
             );
             await assert.rejects(screen.frame({ detail: "cells" }));
@@ -463,6 +516,7 @@ test("live locator parity, rich frames, and waits", async () => {
                 (
                     await screen
                         .getByText("Save")
+                        // @ts-expect-error The declared count is bigint; the runtime also accepts a number.
                         .waitFor({ condition: { count: 2 }, timeoutMs: 5000 })
                 ).matches.length,
                 2,
@@ -501,23 +555,28 @@ test("live locator parity, rich frames, and waits", async () => {
             }
             await assert.rejects(
                 locator.waitFor({ timeoutMs: 0 }),
-                (error) => error.kind === "invalid_query",
+                (error: TermtraceError) => error.kind === "invalid_query",
             );
             await assert.rejects(
                 locator.waitFor({ timeoutMs: 1000, stableForMs: 2000 }),
-                (error) => error.kind === "invalid_query",
+                (error: TermtraceError) => error.kind === "invalid_query",
             );
+            // @ts-expect-error Unknown locator conditions are rejected at runtime.
             await assert.rejects(locator.waitFor({ condition: "present" }), TypeError);
+            // @ts-expect-error Host regexes are rejected at runtime.
             assert.throws(() => screen.getByRegex(/x/), TypeError);
 
             const started = Date.now();
-            await assert.rejects(locator.waitFor({ timeoutMs: 1000, intervalMs: 20 }), (error) => {
-                assert.strictEqual(error.kind, "locator_timeout");
-                assert.deepStrictEqual(error.effect, { kind: "not_applied" });
-                assert.ok(error.frame instanceof ScreenFrame);
-                assert.strictEqual(error.state_hash, error.frame.stateHash);
-                return true;
-            });
+            await assert.rejects(
+                locator.waitFor({ timeoutMs: 1000, intervalMs: 20 }),
+                (error: LocatorError) => {
+                    assert.strictEqual(error.kind, "locator_timeout");
+                    assert.deepStrictEqual(error.effect, { kind: "not_applied" });
+                    assert.ok(error.frame instanceof ScreenFrame);
+                    assert.strictEqual(error.state_hash, error.frame!.stateHash);
+                    return true;
+                },
+            );
             assert.ok(Date.now() - started <= 1000 + CAPTURE_QUANTUM_MS + 500);
 
             const controller = new AbortController();
@@ -529,7 +588,7 @@ test("live locator parity, rich frames, and waits", async () => {
             await new Promise((resolve) => setTimeout(resolve, 300));
             const abortedAt = Date.now();
             controller.abort();
-            await assert.rejects(waiting, (error) => {
+            await assert.rejects(waiting, (error: LocatorError) => {
                 assert.strictEqual(error.kind, "cancelled");
                 assert.ok(error.frame instanceof ScreenFrame);
                 return true;
@@ -543,12 +602,12 @@ test("live locator parity, rich frames, and waits", async () => {
             const preAborted = AbortSignal.abort();
             await assert.rejects(
                 locator.waitFor({ timeoutMs: 30000, signal: preAborted }),
-                (error) => error.kind === "cancelled" && error.frame === null,
+                (error: LocatorError) => error.kind === "cancelled" && error.frame === null,
             );
             const token = new CancelToken();
             const tokenWait = locator.waitFor({ timeoutMs: 30000, intervalMs: 20, cancel: token });
             token.cancel();
-            await assert.rejects(tokenWait, (error) => error.kind === "cancelled");
+            await assert.rejects(tokenWait, (error: TermtraceError) => error.kind === "cancelled");
             assert.strictEqual(token.cancelled, true);
             await assert.rejects(screen.frameAt({ selector: "state_id", state_id: 0n }));
         } finally {
@@ -599,24 +658,23 @@ test("live locator parity, rich frames, and waits", async () => {
     }
 });
 
-const crypto = require("node:crypto");
-const { ActionResult } = require("@zigai/termtrace");
+const { ActionResult } = termtrace;
 
 const INTERACTION = JSON.parse(
     fs.readFileSync(
         path.resolve(
-            __dirname,
+            import.meta.dirname,
             "../../../../fixtures/conformance/actions/interaction-control.json",
         ),
         "utf8",
     ),
 );
 
-function errorFacts(error) {
+function errorFacts(error: TermtraceError) {
     return { kind: error.kind, code: error.code, effect: error.effect, retry: error.retry };
 }
 
-function uuidV5(namespace, name) {
+function uuidV5(namespace: string, name: string) {
     const digest = crypto
         .createHash("sha1")
         .update(Buffer.from(namespace.replace(/-/g, ""), "hex"))
@@ -629,14 +687,18 @@ function uuidV5(namespace, name) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function sendStepId(sendRequestId, index) {
+function sendStepId(sendRequestId: string, index: number) {
     const name = INTERACTION.send_step_name
         .replace("{send}", sendRequestId)
         .replace("{index}", String(index));
     return uuidV5(INTERACTION.send_step_namespace, name);
 }
 
-async function withFixture(commandName, options, body) {
+async function withFixture(
+    commandName: string,
+    options: LaunchOptions | undefined,
+    body: (rec: Recording, tmpdir: string) => Promise<void>,
+) {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-interaction-"));
     const tt = new Termtrace(TERMTRACE_BIN, tmpdir);
     const rec = await tt.launch(INTERACTION[commandName], options);
@@ -649,7 +711,7 @@ async function withFixture(commandName, options, body) {
     }
 }
 
-function count(text, needle) {
+function count(text: string, needle: string) {
     return text.split(needle).length - 1;
 }
 
@@ -660,7 +722,7 @@ test("run seals the request and replays it with the same identity", async () => 
         assert.strictEqual(builder.requestId, chosen);
         assert.throws(
             () => rec.actions().withRequestId("not-a-uuid"),
-            (error) => error.kind === "invalid_operation",
+            (error: TermtraceError) => error.kind === "invalid_operation",
         );
 
         const pending = builder
@@ -675,7 +737,7 @@ test("run seals the request and replays it with the same identity", async () => 
             () => builder.allowIncomplete(),
             () => builder.execute(),
         ]) {
-            assert.throws(change, (error) => {
+            assert.throws(change, (error: TermtraceError) => {
                 assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.sealed);
                 return true;
             });
@@ -687,7 +749,7 @@ test("run seals the request and replays it with the same identity", async () => 
         assert.strictEqual(typeof result.input.bytes_written, "bigint");
         assert.strictEqual(result.matched, true);
         assert.strictEqual(result.stateHash, result.postcondition.state_hash);
-        assert.ok(result.frame.text.includes("GOT:once"));
+        assert.ok(result.frame!.text.includes("GOT:once"));
 
         const retry = await builder.run();
         assert.deepStrictEqual(retry.input, result.input);
@@ -704,7 +766,7 @@ test("legacy execute sends a fresh request each call", async () => {
         const firstId = builder.requestId;
         builder.sendText("one\n").untilScreen("GOT:one", 5000);
         const state = await builder.execute();
-        assert.strictEqual(typeof state.cursorRow, "number");
+        assert.strictEqual(typeof state!.cursorRow, "number");
         const secondId = builder.requestId;
         assert.notStrictEqual(secondId, firstId);
         assert.strictEqual(builder.sealed, false);
@@ -719,10 +781,10 @@ test("legacy execute sends a fresh request each call", async () => {
 test("mutation failures match the shared fixture", async () => {
     await withFixture("echo_command", undefined, async (rec) => {
         const staleBuilder = rec.actions().ifState("0".repeat(64)).sendText("stale\n");
-        await assert.rejects(staleBuilder.run(), (error) => {
+        await assert.rejects(staleBuilder.run(), (error: MutationFailure) => {
             assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.stale);
             assert.strictEqual(error.request_id, staleBuilder.requestId);
-            assert.strictEqual(typeof error.details.boundaries.durable.next_event_seq, "bigint");
+            assert.strictEqual(typeof error.details!.boundaries.durable.next_event_seq, "bigint");
             return true;
         });
 
@@ -730,21 +792,24 @@ test("mutation failures match the shared fixture", async () => {
         await first.run();
         await assert.rejects(
             rec.actions().withRequestId(first.requestId).sendText("other\n").run(),
-            (error) => {
+            (error: MutationFailure) => {
                 assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.collision);
                 return true;
             },
         );
 
-        await assert.rejects(rec.pointer().click(0, 0, { strict: true }), (error) => {
-            assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.strict_pointer);
-            assert.ok(error.request_id);
-            return true;
-        });
+        await assert.rejects(
+            rec.pointer().click(0, 0, { strict: true }),
+            (error: MutationFailure) => {
+                assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.strict_pointer);
+                assert.ok(error.request_id);
+                return true;
+            },
+        );
 
         await assert.rejects(
             rec.actions().sendText("late\n").untilScreen("NEVER", 200).run(),
-            (error) => {
+            (error: MutationFailure) => {
                 assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.incomplete);
                 assert.ok(error.result instanceof ActionResult);
                 assert.strictEqual(error.result.input.atom_count, 1);
@@ -792,7 +857,7 @@ test("send reports derived step identities and partial failures", async () => {
                 ],
                 request_id: failingId,
             }),
-            (error) => {
+            (error: MutationFailure) => {
                 assert.strictEqual(error.step, 1n);
                 assert.strictEqual(error.send_request_id, failingId);
                 assert.strictEqual(error.request_id, sendStepId(failingId, 1));
@@ -808,10 +873,11 @@ test("send reports derived step identities and partial failures", async () => {
 });
 
 test("raw bytes and wide integers stay exact", async () => {
-    let report;
+    let report: any;
     await withFixture("raw_command", undefined, async (rec) => {
         const raw = Buffer.from(INTERACTION.raw_bytes_hex, "hex");
         assert.throws(
+            // @ts-expect-error Byte atoms must be Uint8Array at runtime.
             () => rec.send({ steps: [{ step: "input", atoms: [{ bytes: "not bytes!" }] }] }),
             TypeError,
         );
@@ -922,13 +988,14 @@ test("launch environment is isolated and exact", async () => {
             await rec.stop();
         }
         assert.throws(
+            // @ts-expect-error Environment values must be Uint8Array at runtime.
             () => tt.launch(["/bin/true"], { environment: { set: { TT_SET: "not bytes!" } } }),
             TypeError,
         );
         const secret = Buffer.from(INTERACTION.secret_value);
         const files = fs
             .readdirSync(tmpdir, { recursive: true })
-            .map((name) => path.join(tmpdir, name));
+            .map((name) => path.join(tmpdir, name as string));
         for (const file of files.filter((name) => fs.statSync(name).isFile())) {
             assert.ok(!fs.readFileSync(file).includes(secret), file);
         }
@@ -948,8 +1015,8 @@ test("launch limits end the session", async () => {
                 [`${limit}_ms`]: 400,
             });
             const completion = await rec.waitForCompletion(10000);
-            assert.strictEqual(completion.resource_limit.kind, limit);
-            assert.strictEqual(completion.resource_limit.limit, 400n);
+            assert.strictEqual(completion.resource_limit!.kind, limit);
+            assert.strictEqual(completion.resource_limit!.limit, 400n);
             assert.strictEqual((await rec.status()).kind, "completed");
         } finally {
             fs.rmSync(tmpdir, { recursive: true, force: true });
@@ -983,7 +1050,10 @@ test("abandoning a run promise keeps the admitted action", async () => {
 test("shared atomic-action fixture matches the Rust summary", async () => {
     const fixture = JSON.parse(
         fs.readFileSync(
-            path.resolve(__dirname, "../../../../fixtures/conformance/actions/atomic-action.json"),
+            path.resolve(
+                import.meta.dirname,
+                "../../../../fixtures/conformance/actions/atomic-action.json",
+            ),
             "utf8",
         ),
     );
@@ -1013,13 +1083,15 @@ test("shared atomic-action fixture matches the Rust summary", async () => {
             const result = await builder.run();
             const retry = await builder.run();
             const stable = await rec.screen().captureStable({ stableForMs: 20, timeoutMs: 2000 });
-            const { frame } = result;
+            const frame = result.frame!;
             summary = {
                 state_hash_valid: frame.stateHash.length === 64,
                 atom_count: result.input.atom_count,
                 matched:
                     result.matched &&
-                    ["matched", "matched_unsettled"].includes(result.postcondition.quality) &&
+                    ["matched", "matched_unsettled"].includes(
+                        (result.postcondition as PostconditionSummaryScreen).quality,
+                    ) &&
                     frame.text.includes(fixture.expected_text),
                 presented: frame.presented,
                 retry_exact: retry.toJson() === result.toJson(),
@@ -1051,7 +1123,7 @@ test("shared atomic-action fixture matches the Rust summary", async () => {
 });
 
 test("nested frame JSON keeps exact integer tokens through Rust", async () => {
-    let encoded;
+    let encoded: string | undefined;
     await withFixture("echo_command", undefined, async (rec) => {
         const result = await rec
             .actions()
@@ -1061,19 +1133,22 @@ test("nested frame JSON keeps exact integer tokens through Rust", async () => {
         encoded = result.toJson();
     });
     for (const value of [INTERACTION.wide_decimal, INTERACTION.u64_max]) {
-        const changed = encoded.replace(
+        const changed: string = encoded!.replace(
             /"observed_monotonic_ns":\d+/,
             '"observed_monotonic_ns":' + value,
         );
         const decoded = ActionResult.fromJson(changed);
-        assert.strictEqual(decoded.frame.source.observed_monotonic_ns, BigInt(value));
+        assert.strictEqual(
+            (decoded.frame!.source as ScreenFrameSourceActor).observed_monotonic_ns,
+            BigInt(value),
+        );
         assert.strictEqual(decoded.toJson(), changed);
     }
     for (const value of ["-1", "1.5", "18446744073709551616", '"1"']) {
         assert.throws(
             () =>
                 ActionResult.fromJson(
-                    encoded.replace(
+                    encoded!.replace(
                         /"observed_monotonic_ns":\d+/,
                         '"observed_monotonic_ns":' + value,
                     ),
@@ -1087,11 +1162,14 @@ test("a rejected stop keeps the recording attached", async () => {
     await withFixture("echo_command", undefined, async (rec) => {
         const used = crypto.randomUUID();
         await rec.mark("before-stop", { requestId: used });
-        await assert.rejects(rec.requestStop({ requestId: used, waitMs: 5000 }), (error) => {
-            assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.collision);
-            assert.strictEqual(error.request_id, used);
-            return true;
-        });
+        await assert.rejects(
+            rec.requestStop({ requestId: used, waitMs: 5000 }),
+            (error: MutationFailure) => {
+                assert.deepStrictEqual(errorFacts(error), INTERACTION.errors.collision);
+                assert.strictEqual(error.request_id, used);
+                return true;
+            },
+        );
         assert.strictEqual(rec.isActive(), true);
         assert.strictEqual((await rec.status()).kind, "live");
         const after = await rec.actions().sendText("after\n").untilScreen("GOT:after", 5000).run();
@@ -1104,11 +1182,14 @@ test("a rejected stop keeps the recording attached", async () => {
 
 const VISUAL_PROFILES = JSON.parse(
     fs.readFileSync(
-        path.resolve(__dirname, "../../../../fixtures/conformance/sdk/visual-profiles.json"),
+        path.resolve(
+            import.meta.dirname,
+            "../../../../fixtures/conformance/sdk/visual-profiles.json",
+        ),
         "utf8",
     ),
 );
-const SEMANTIC_PROFILE = { version: 1, semantic: { preset: "bundled-v1" } };
+const SEMANTIC_PROFILE: VisualProfile = { version: 1, semantic: { preset: "bundled-v1" } };
 
 test("visual profile vectors agree with the shared contract", async (t) => {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-visual-profile-"));
@@ -1121,10 +1202,10 @@ test("visual profile vectors agree with the shared contract", async (t) => {
         assert.deepStrictEqual(report.profile, vector.normalized, vector.name);
         assert.strictEqual(report.profile_hash, vector.profile_hash, vector.name);
         if (vector.native) {
-            assert.strictEqual(report.native.dpi, 96);
-            assert.deepStrictEqual(report.native.discovered_font_families, ["JetBrains Mono"]);
+            assert.strictEqual(report.native!.dpi, 96);
+            assert.deepStrictEqual(report.native!.discovered_font_families, ["JetBrains Mono"]);
             assert.deepStrictEqual(
-                [report.native.geometry.required_cols, report.native.geometry.required_rows],
+                [report.native!.geometry.required_cols, report.native!.geometry.required_rows],
                 [40, 10],
             );
         } else {
@@ -1132,7 +1213,7 @@ test("visual profile vectors agree with the shared contract", async (t) => {
         }
         if ("semantic" in vector.normalized) {
             assert.deepStrictEqual(
-                [report.semantic.cell_width, report.semantic.cell_height],
+                [report.semantic!.cell_width, report.semantic!.cell_height],
                 [12, 24],
             );
         } else {
@@ -1141,7 +1222,7 @@ test("visual profile vectors agree with the shared contract", async (t) => {
     }
 
     for (const vector of VISUAL_PROFILES.invalid) {
-        await assert.rejects(tt.preflightVisualProfile(vector.profile), (error) => {
+        await assert.rejects(tt.preflightVisualProfile(vector.profile), (error: TermtraceError) => {
             assert.strictEqual(error.kind, "invalid_operation", vector.name);
             assert.strictEqual(error.code, "invalid_visual_profile", vector.name);
             return true;
@@ -1151,7 +1232,7 @@ test("visual profile vectors agree with the shared contract", async (t) => {
     for (const vector of VISUAL_PROFILES.malformed) {
         assert.throws(
             () => tt.preflightVisualProfile(vector.profile),
-            (error) => error.message.includes(vector.message),
+            (error: Error) => error.message.includes(vector.message),
             vector.name,
         );
     }
@@ -1181,7 +1262,7 @@ test("a semantic visual profile records without native tools", async (t) => {
 
     await assert.rejects(
         tt.preflightVisualProfile(VISUAL_PROFILES.positive[1].profile),
-        (error) => {
+        (error: TermtraceError) => {
             assert.strictEqual(error.code, "native_profile_unavailable");
             return true;
         },
@@ -1203,14 +1284,14 @@ test("native visual profile failures stop before the application starts", async 
                 native: { font_family: "Termtrace Missing Family 7c1d" },
             },
         }),
-        (error) => {
+        (error: TermtraceError) => {
             assert.deepStrictEqual([error.kind, error.code], ["engine", "font_unavailable"]);
             return true;
         },
     );
     await assert.rejects(
         tt.launch(command, { visual_profile: VISUAL_PROFILES.invalid[2].profile }),
-        (error) => {
+        (error: TermtraceError) => {
             assert.strictEqual(error.code, "invalid_visual_profile");
             return true;
         },
@@ -1219,18 +1300,11 @@ test("native visual profile failures stop before the application starts", async 
     assert.ok(!fs.existsSync(root) || fs.readdirSync(root).length === 0);
 });
 
-const {
-    Edit,
-    normalizeEdit,
-    outputFramesForSourceFrame,
-    scope,
-    select,
-    sourceForOutputFrame,
-} = require("@zigai/termtrace");
-const { execFileSync } = require("node:child_process");
+const { Edit, normalizeEdit, outputFramesForSourceFrame, scope, select, sourceForOutputFrame } =
+    termtrace;
 
 const SDK_FIXTURES = fs.realpathSync(
-    path.resolve(__dirname, "../../../../fixtures/conformance/sdk"),
+    path.resolve(import.meta.dirname, "../../../../fixtures/conformance/sdk"),
 );
 const EDITING = JSON.parse(fs.readFileSync(path.join(SDK_FIXTURES, "editing.json"), "utf8"));
 const EDIT_ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "node-editing-")));
@@ -1238,7 +1312,7 @@ const EDIT_TERMTRACE = new Termtrace(TERMTRACE_BIN, path.join(EDIT_ROOT, "eviden
 const U64_MAX = (1n << 64n) - 1n;
 test.after(() => fs.rmSync(EDIT_ROOT, { recursive: true, force: true }));
 
-function fixtureEdit(options = {}) {
+function fixtureEdit(options: { resource_base?: string | null; subtitle?: string } = {}) {
     const { resource_base: base = SDK_FIXTURES, subtitle = "editing-captions.ass" } = options;
     const defaultStyle = {
         font_size: 20,
@@ -1294,7 +1368,7 @@ function fixtureEdit(options = {}) {
         .callout(16, 16, 200, 100, { label: "note" });
 }
 
-let editSession;
+let editSession: Promise<string> | undefined;
 function recordEditSession() {
     editSession ??= (async () => {
         const { grid } = EDITING.session;
@@ -1313,7 +1387,7 @@ function recordEditSession() {
             [100, "repeat"],
             [100, "repeat"],
             [500, "outro"],
-        ]) {
+        ] as const) {
             await new Promise((resolve) => setTimeout(resolve, delay));
             await rec.mark(label);
         }
@@ -1324,18 +1398,18 @@ function recordEditSession() {
     return editSession;
 }
 
-function planSemantic(session, edit) {
+function planSemantic(session: string, edit: EditInput) {
     return EDIT_TERMTRACE.videoPlan(session, edit, { renderer: "semantic", fps: EDITING.fps });
 }
 
-function withoutSubtitlePaths(plan) {
+function withoutSubtitlePaths(plan: PresentationPlan) {
     return {
         ...plan,
         subtitles: plan.subtitles.map((subtitle) => ({ ...subtitle, source_path: null })),
     };
 }
 
-function editFile(directory, edit, files = {}) {
+function editFile(directory: string, edit: unknown, files: Record<string, string> = {}) {
     fs.mkdirSync(directory, { recursive: true });
     for (const [name, contents] of Object.entries(files)) {
         fs.writeFileSync(path.join(directory, name), contents);
@@ -1345,11 +1419,16 @@ function editFile(directory, edit, files = {}) {
     return file;
 }
 
-function assertEditFailure(error, code, facts, name) {
+function assertEditFailure(
+    error: EditFailureError,
+    code: string,
+    facts: Record<string, unknown>,
+    name: string,
+) {
     assert.strictEqual(error.kind, "invalid_operation", name);
     assert.strictEqual(error.code, code, name);
     for (const [key, value] of Object.entries(facts)) {
-        const actual = error.details[key];
+        const actual = (error.details as unknown as Record<string, unknown>)[key];
         assert.deepStrictEqual(
             typeof actual === "bigint" ? Number(actual) : actual,
             value,
@@ -1378,7 +1457,7 @@ test("fixture edit built in TypeScript matches the Rust normalization and file p
 
     for (let frame = 0n; frame < fromBuilder.output_frame_count; frame += 1n) {
         const found = sourceForOutputFrame(fromBuilder, frame);
-        const spans = outputFramesForSourceFrame(fromBuilder, found.source_frame);
+        const spans = outputFramesForSourceFrame(fromBuilder, found!.source_frame);
         assert.ok(
             spans.some(([start, end]) => start <= frame && frame < end),
             `frame ${frame}`,
@@ -1394,8 +1473,9 @@ test("fixture edit built in TypeScript matches the Rust normalization and file p
 
 test("relative subtitles need an explicit resource base", async () => {
     const { code, facts } = EDITING.relative_without_base;
-    await assert.rejects(fixtureEdit({ resource_base: null }).normalize(), (error) =>
-        assertEditFailure(error, code, facts, "relative"),
+    await assert.rejects(
+        fixtureEdit({ resource_base: null }).normalize(),
+        (error: EditFailureError) => assertEditFailure(error, code, facts, "relative"),
     );
 
     const absolute = fixtureEdit({
@@ -1432,6 +1512,7 @@ test("selectors keep exact 64-bit values and reject inexact numbers", async () =
 
     assert.throws(() => select.event(2 ** 60), TypeError);
     assert.throws(() => select.event(1.5), TypeError);
+    // @ts-expect-error Selector values must be bigint or number at runtime.
     assert.throws(() => select.event("1"), TypeError);
     assert.throws(() => select.event(-1n), RangeError);
     assert.throws(() => select.event(U64_MAX + 1n), RangeError);
@@ -1448,7 +1529,7 @@ test("selectors keep exact 64-bit values and reject inexact numbers", async () =
 test("speeds produce the documented frame counts", async () => {
     const session = await recordEditSession();
     const { speeds } = EDITING;
-    const edit = ([numerator, denominator]) =>
+    const edit = ([numerator, denominator]: [number, number]) =>
         new Edit()
             .clip(select.atNs(speeds.from_ns), select.atNs(speeds.to_ns), {
                 speed: { numerator, denominator },
@@ -1465,7 +1546,7 @@ test("speeds produce the documented frame counts", async () => {
     }
 
     for (const speed of speeds.invalid) {
-        await assert.rejects(edit(speed).normalize(), (error) =>
+        await assert.rejects(edit(speed).normalize(), (error: EditFailureError) =>
             assertEditFailure(
                 error,
                 "invalid_speed",
@@ -1480,7 +1561,7 @@ test("shared negative edits fail with the same codes and facts", async () => {
     const session = await recordEditSession();
     for (const { name, edit, files, code, facts } of EDITING.negative) {
         const file = editFile(path.join(EDIT_ROOT, "negative", name), edit, files);
-        await assert.rejects(planSemantic(session, file), (error) =>
+        await assert.rejects(planSemantic(session, file), (error: EditFailureError) =>
             assertEditFailure(error, code, facts, name),
         );
     }
@@ -1491,7 +1572,7 @@ test("semantic preview and every format render from TypeScript", async () => {
     const edit = fixtureEdit();
     const output = path.join(EDIT_ROOT, "renders");
     fs.mkdirSync(output);
-    const options = { renderer: "semantic", fps: EDITING.fps };
+    const options: VideoOptions = { renderer: "semantic", fps: EDITING.fps };
 
     const preview = await EDIT_TERMTRACE.videoPreview(
         session,
@@ -1499,7 +1580,7 @@ test("semantic preview and every format render from TypeScript", async () => {
         path.join(output, "preview"),
         options,
     );
-    assert.ok(fs.statSync(preview.contact_sheet).isFile());
+    assert.ok(fs.statSync(preview.contact_sheet as string).isFile());
     assert.strictEqual(preview.plan.edit_plan_hash, EDITING.edit_plan_hash);
 
     const completion = JSON.parse(fs.readFileSync(path.join(session, "completion.json"), "utf8"));
@@ -1531,15 +1612,18 @@ test("semantic preview and every format render from TypeScript", async () => {
         );
         assert.strictEqual(probed.trim(), codec);
         const manifest = JSON.parse(
-            fs.readFileSync(path.join(render.sidecar, "manifest.json"), "utf8"),
+            fs.readFileSync(path.join(render.sidecar as string, "manifest.json"), "utf8"),
         );
         if (extension === "mp4") {
             assert.strictEqual(render.artifact, null);
             assert.strictEqual(manifest.source_truth_layer, "semantic_rendering");
         } else {
-            assert.strictEqual(render.artifact.provenance.source_kind, "semantic_rendering");
             assert.strictEqual(
-                render.artifact.source.session_manifest_hash,
+                (render.artifact!.provenance as ArtifactProvenancePresentationOutput).source_kind,
+                "semantic_rendering",
+            );
+            assert.strictEqual(
+                render.artifact!.source.session_manifest_hash,
                 completion.session_manifest_hash,
             );
         }
@@ -1563,18 +1647,21 @@ test("semantic preview and every format render from TypeScript", async () => {
     assert.strictEqual(fs.readFileSync(plain).subarray(0, 6).toString(), "GIF89a");
 });
 
-const TERMINAL_PROGRAMS = path.resolve(__dirname, "../../../../fixtures/programs/terminal");
+const TERMINAL_PROGRAMS = path.resolve(
+    import.meta.dirname,
+    "../../../../fixtures/programs/terminal",
+);
 const INPUT_REPORTER = [path.join(TERMINAL_PROGRAMS, "input-reporter.py")];
 const LINE_COMMAND = [path.join(TERMINAL_PROGRAMS, "line-command.sh")];
 
-function reported(text, event) {
+function reported(text: string, event: string) {
     const escaped = event.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return [...text.matchAll(new RegExp(`^${escaped} T=(\\d+)`, "gm"))].map((match) =>
         Number(match[1]),
     );
 }
 
-async function withClient(body) {
+async function withClient(body: (tt: TermtraceClient, tmpdir: string) => Promise<void>) {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "node-behavior-"));
     try {
         await body(new Termtrace(TERMTRACE_BIN, path.join(tmpdir, "sessions")), tmpdir);
@@ -1583,7 +1670,7 @@ async function withClient(body) {
     }
 }
 
-async function withReporter(tt, body) {
+async function withReporter(tt: TermtraceClient, body: (rec: Recording) => Promise<void>) {
     const rec = await tt.launch(INPUT_REPORTER, { rows: 40, cols: 80 });
     try {
         await rec.screen().waitForText("REPORTER_READY", 5000);
@@ -1593,7 +1680,7 @@ async function withReporter(tt, body) {
     }
 }
 
-async function waitForCompleted(session) {
+async function waitForCompleted(session: Session) {
     const deadline = Date.now() + 10000;
     for (;;) {
         const status = await session.status().catch(() => null);
@@ -1669,7 +1756,7 @@ test("a detached session keeps running and is controlled through its target", as
                 .sendKey("Enter")
                 .untilScreen("LINE_VALUE=detached-input", 5000)
                 .execute();
-            assert.ok(outcome.text.includes("LINE_VALUE=detached-input"));
+            assert.ok(outcome!.text.includes("LINE_VALUE=detached-input"));
             assert.strictEqual((await waitForCompleted(byPath)).completion.exit_code, 0);
 
             await assert.rejects(tt.attachTarget("name:unregistered-demo"));
@@ -1690,8 +1777,8 @@ test("paste, focus, and scroll reach an application that reports them", async ()
                 .paste("pasted words")
                 .untilScreen("PASTE=", 5000)
                 .execute();
-            assert.strictEqual(reported(pasted.text, "PASTE=pasted words").length, 1);
-            assert.deepStrictEqual(reported(pasted.text, "KEY=70"), []);
+            assert.strictEqual(reported(pasted!.text, "PASTE=pasted words").length, 1);
+            assert.deepStrictEqual(reported(pasted!.text, "KEY=70"), []);
 
             const pointer = rec.pointer();
             assert.strictEqual((await pointer.focus(false, { strict: true })).kind, "applied");
@@ -1723,12 +1810,12 @@ test("paced text arrives one character at a time", async () => {
     await withClient(async (tt) => {
         await withReporter(tt, async (rec) => {
             await rec.actions().sendText("abc").untilScreen("KEY=63", 5000).execute();
-            const { text } = await rec
+            const { text } = (await rec
                 .actions()
                 .pace(200)
                 .sendText("xyz")
                 .untilScreen("KEY=7a", 5000)
-                .execute();
+                .execute())!;
             const burst = ["61", "62", "63"].map((key) => reported(text, `KEY=${key}`)[0]);
             const paced = ["78", "79", "7a"].map((key) => reported(text, `KEY=${key}`)[0]);
             assert.ok(Math.max(...burst) - Math.min(...burst) < 100, String(burst));
@@ -1836,8 +1923,11 @@ test("frame writes a PNG and rejects invalid settings", async () => {
         assert.deepStrictEqual(outcome.settings.background, { kind: "color", value: "#102030" });
 
         const shorthand = await tt.frame(source, path.join(tmpdir, "framed", "shorthand.png"), {
+            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             background: "#161b22",
+            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             shadow: "soft",
+            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             canvas: "16:9",
         });
         assert.deepStrictEqual(shorthand.settings.background, { kind: "color", value: "#161b22" });
@@ -1847,6 +1937,7 @@ test("frame writes a PNG and rejects invalid settings", async () => {
             value: { width: 16, height: 9 },
         });
         const transparent = await tt.frame(source, path.join(tmpdir, "framed", "clear.png"), {
+            // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
             background: "transparent",
         });
         assert.deepStrictEqual(transparent.settings.background, { kind: "transparent" });
@@ -1866,13 +1957,14 @@ test("frame writes a PNG and rejects invalid settings", async () => {
             /recording screen grid/,
         );
         assert.throws(
+            // @ts-expect-error Unknown frame settings are rejected at runtime.
             () => tt.frame(source, path.join(tmpdir, "unknown-setting.png"), { unknown: true }),
             /unknown field/,
         );
     });
 });
 
-async function recordFrameSession(tt, body) {
+async function recordFrameSession(tt: TermtraceClient, body: string) {
     const script = `printf 'header\\nline one\\nline two\\n${body}\\nfooter\\n'; sleep 0.3`;
     const rec = await tt.record(["/bin/sh", "-c", script], 10, 40);
     await rec.screen().waitForText("footer", 5000);
@@ -1959,7 +2051,7 @@ test("frame and compare accept sessions and reject mixed inputs", async () => {
     });
 });
 
-async function recordVideoSession(tt, body) {
+async function recordVideoSession(tt: TermtraceClient, body: string) {
     const script = `printf 'header\\n'; sleep 0.2; printf 'line one\\n'; sleep 0.2; printf '${body}\\n'; sleep 0.2`;
     const rec = await tt.record(["/bin/sh", "-c", script], 10, 40);
     await rec.screen().waitForText("header", 5000);
@@ -2025,7 +2117,13 @@ test("compare video renders frames and rejects invalid settings", async () => {
             },
         );
         assert.strictEqual(gif.fps, 15);
-        assert.strictEqual(fs.readFileSync(gif.output).subarray(0, 6).toString(), "GIF89a");
+        assert.strictEqual(
+            fs
+                .readFileSync(gif.output as string)
+                .subarray(0, 6)
+                .toString(),
+            "GIF89a",
+        );
 
         const png = path.join(tmpdir, "capture.png");
         fs.writeFileSync(
@@ -2058,7 +2156,12 @@ test("frame video frames one session and rejects invalid settings", async () => 
         const video = await tt.frameVideo(
             session,
             out,
-            { background: "#161b22", shadow: "none" },
+            {
+                // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
+                background: "#161b22",
+                // @ts-expect-error The runtime accepts a shorthand string that FrameSettings does not declare.
+                shadow: "none",
+            },
             { from: "start", to: "end", hold_end_ms: 200n },
         );
         assert.strictEqual(video.input_kind, "session");
@@ -2093,3 +2196,221 @@ test("frame video frames one session and rejects invalid settings", async () => 
         );
     });
 });
+
+// Compile-time API checks: tsc verifies these; the test runner never calls them.
+async function consumer(tt: TermtraceClient): Promise<void> {
+    const options: LaunchOptions = {
+        environment: { base: "clear", set: { X: new Uint8Array([1, 255]) }, copy: ["HOME"] },
+        output_byte_budget: 1024n,
+        max_duration_ms: 100n,
+    };
+    const recording = await tt.launch(["/bin/sh"], options);
+    const builder = recording
+        .actions()
+        .withRequestId("019fddda-17c8-7000-87da-8785e71ab5e0")
+        .sendBytes(new Uint8Array([0]));
+    const id: string = builder.requestId;
+    const result: ActionResultHandle = await builder
+        .untilScreenWhere({ predicate: "contains", text: "OK" }, 500)
+        .run();
+    const written: bigint = result.input.bytes_written;
+    const hash: string | null | undefined = result.postcondition.state_hash;
+    const pointer: PointerOutcome = await recording
+        .pointer()
+        .drag(0, 0, 4, 0, { steps: 3, strict: true });
+    if (pointer.kind === "applied") {
+        const raw: Uint8Array = pointer.bytes;
+        void raw;
+    }
+    const steps: SendStepSpec[] = [
+        { step: "input", atoms: [{ bytes: new Uint8Array([27]) }, { key: "enter" }] },
+        { step: "pointer", column: 1, row: 0, operation: { kind: "scroll", lines: -1 } },
+    ];
+    const sent = await recording.send({
+        steps,
+        request_id: id,
+        until: { condition: "idle", stable_for_ms: 50n },
+    });
+    const lastId: string = sent.last.request_id;
+    const status: SessionStatus = await recording.status();
+    if (status.kind === "live") {
+        const seq: bigint = status.boundaries.durable.next_event_seq;
+        void seq;
+    }
+    try {
+        await recording.mark("x");
+    } catch (error) {
+        const failure = error as MutationFailure;
+        const failed: string = failure.request_id;
+        const incomplete: ActionResultHandle | undefined = failure.result;
+        void failed;
+        void incomplete;
+    }
+    const stopped = await recording.requestStop({ waitMs: 1000 });
+    if (stopped.kind === "completed") {
+        const limit: bigint | undefined = stopped.completion.resource_limit?.limit;
+        void limit;
+    }
+    void written;
+    void hash;
+    void lastId;
+
+    // @ts-expect-error Byte fields are Uint8Array, never text.
+    const textBytes: SendStepSpec = { step: "input", atoms: [{ bytes: "text" }] };
+    // @ts-expect-error Output byte budgets are u64 and therefore bigint.
+    const narrow: LaunchOptions = { output_byte_budget: 1024 };
+    // @ts-expect-error Pointer buttons are a closed set.
+    await recording.pointer().click(0, 0, { button: "side" });
+    // @ts-expect-error Wide result fields are bigint.
+    const lossy: number = result.input.bytes_written;
+    // @ts-expect-error Mutations take no AbortSignal.
+    await builder.run({ signal: new AbortController().signal });
+    const profile: VisualProfile = {
+        version: 1,
+        native: {
+            font_family: "Example Mono",
+            font_size_points: "13.5",
+            padding_points: { x: 0, y: 4 },
+            dpi: 144,
+        },
+        semantic: { preset: "bundled-v1" },
+    };
+    const report: VisualProfileReport = await tt.preflightVisualProfile(profile, 80, 24);
+    const profileHash: string = report.profile_hash;
+    const dpi: number | undefined = report.native?.dpi;
+    await tt.launch(["/bin/true"], { visual_profile: profile });
+    // @ts-expect-error Font sizes are exact decimal strings, never floats.
+    const floatSize: VisualProfile = { version: 1, native: { font_size_points: 13.5 } };
+    // @ts-expect-error The only semantic preset is bundled-v1.
+    const customPreset: VisualProfile = { version: 1, semantic: { preset: "custom" } };
+    void textBytes;
+    void narrow;
+    void lossy;
+    void profileHash;
+    void dpi;
+    void floatSize;
+    void customPreset;
+
+    const reporter = await tt.launch(["/bin/sh"], { cwd: "/srv/app", startup_timeout_ms: 500n });
+    const pasted: ActionResultHandle = await reporter
+        .actions()
+        .paste("words")
+        .pace(20)
+        .sendText("ab")
+        .run();
+    const scrolled: PointerOutcome = await reporter
+        .pointer()
+        .scroll(0, 0, { lines: -2, strict: true });
+    const focused: PointerOutcome = await reporter.pointer().focus(false, { strict: true });
+    const idleText: string = (await reporter.screen().waitForIdle(500)).text;
+    const target = await tt.attachTarget("name:example");
+    const cachedEntries: bigint = (await target.analysis().cacheStatus()).entries;
+    reporter.detach();
+    await reporter.discardCompleted();
+    // @ts-expect-error Readiness deadlines are u64 milliseconds and therefore bigint.
+    const numericDeadline: LaunchOptions = { startup_timeout_ms: 500 };
+    // @ts-expect-error Wheel ticks are a signed count, never text.
+    await reporter.pointer().scroll(0, 0, { lines: "2" });
+    // @ts-expect-error Focus takes the new focus state, not options alone.
+    await reporter.pointer().focus({ strict: true });
+    // @ts-expect-error Cache entry counts are u64 and therefore bigint.
+    const lossyEntries: number = (await target.analysis().cacheStatus()).entries;
+    void pasted;
+    void scrolled;
+    void focused;
+    void idleText;
+    void cachedEntries;
+    void numericDeadline;
+    void lossyEntries;
+}
+void consumer;
+
+async function screenConsumer(screen: Screen, signal: AbortSignal): Promise<void> {
+    const frame = await screen.frame({
+        detail: "cells",
+        region: { top: 0, left: 0, bottom: 2, right: 10 },
+    });
+    const height: number = frame.rows;
+    const content = frame.content;
+    if (content.detail === "cells") {
+        const cell = content.rows[0].cells[0];
+        const wide: "narrow" | "wide" | "spacer_tail" | "spacer_head" = cell.wide_kind;
+        void wide;
+    }
+    const cursor: CursorState = frame.cursor;
+    const row: number | null | undefined = cursor.row;
+    const source = frame.source;
+    if (source.source === "actor") {
+        const observed: bigint = source.observed_monotonic_ns;
+        void observed;
+    }
+    const style: StyleFilter = {
+        bold: true,
+        resolved_foreground: null,
+        foreground: { kind: "palette", value: 1 },
+    };
+    const spec = LocatorSpec.text("Save")
+        .withStyle(style)
+        .inRegion({ top: 0, left: 0, bottom: 1, right: 20 });
+    const strict = await screen.locator(spec).single();
+    const cells: MatchedCell[] = strict.cells;
+    const width: number = cells[0].width;
+    const waited = await screen
+        .getByText("Loading")
+        .waitFor({ condition: "absent", timeoutMs: 5000, signal });
+    const counted = await screen
+        .getByRegex("(?i)save")
+        .waitFor({ condition: { count: 2n }, cancel: new CancelToken() });
+    const offline = ScreenFrame.fromJson("{}").query(LocatorSpec.exact("READY")).count();
+    const point: StatePoint = { selector: "state_id", state_id: 9007199254740993n };
+    const resolved = await screen.frameAt(point, { includeHidden: true });
+    const observation: Observation = await screen.observe({ point });
+    const stateId: bigint | null | undefined = observation.state_id;
+    const capture: StableScreenCapture = await screen.captureStable({
+        stableForMs: 50,
+        reaction: { timeout_ms: 100n },
+    });
+    const zstd: Uint8Array | null = capture.semantic_state_zstd ?? null;
+    const outcome = await screen.waitFor(
+        { predicate: "row_contains", row: 0, text: "READY" },
+        { timeoutMs: 1000 },
+    );
+    const satisfied: boolean = outcome.satisfied;
+    try {
+        await screen.getByText("x").waitFor({ timeoutMs: 1 });
+    } catch (error) {
+        const failure = error as LocatorFailure;
+        if (failure.kind === "locator_timeout" || failure.kind === "cancelled") {
+            const identity: string | null | undefined = failure.frame_hash;
+            void identity;
+        }
+    }
+    // @ts-expect-error Host regexes are not accepted; patterns are Rust regex syntax strings.
+    screen.getByRegex(/save/i);
+    // @ts-expect-error u64 state identifiers are bigint, never Number.
+    const lossy: StatePoint = { selector: "state_id", state_id: 1 };
+    // @ts-expect-error Unknown conditions are rejected.
+    await screen.getByText("x").waitFor({ condition: "present" });
+    // @ts-expect-error Durations are explicit milliseconds.
+    await screen.getByText("x").waitFor({ timeout: "1s" });
+    // @ts-expect-error Only resolved colors accept null.
+    const nullBold: StyleFilter = { bold: null };
+    // @ts-expect-error Structured rows live under content, not the legacy numeric height.
+    frame.rows.map((r: unknown) => r);
+    void [
+        height,
+        row,
+        strict,
+        width,
+        waited,
+        counted,
+        offline,
+        resolved,
+        stateId,
+        zstd,
+        satisfied,
+        lossy,
+        nullBold,
+    ];
+}
+void screenConsumer;

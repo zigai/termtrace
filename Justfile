@@ -65,9 +65,10 @@ bindings-build: build-python build-node build-go
 build-python:
     uv run --project crates/bindings-python --only-dev --with maturin maturin develop --manifest-path crates/bindings-python/Cargo.toml
 
-# Build the native Node.js binding
+# Build the native Node.js binding and compile its TypeScript modules
 build-node:
     bunx @napi-rs/cli build --cwd crates/bindings-node
+    npm --prefix crates/bindings-node run compile
 
 # Build the Go SDK
 build-go:
@@ -81,19 +82,20 @@ test-python:
 # Test native Node.js/TypeScript bindings and consumer suite
 test-node:
     cargo build --locked --bin termtrace
-    node --test crates/bindings-node/test/*.test.js
+    node --test crates/bindings-node/test/*.test.ts
     TERMTRACE_BIN={{ justfile_directory() }}/target/debug/termtrace npm --prefix tests/consumers/node_native test
 
 # Test the Node.js bindings and consumer suite on the oldest supported Node
 test-floor:
     cargo build --locked --bin termtrace
-    npm exec --allow-scripts=node --package=node@22.19.0 -- node --test crates/bindings-node/test/*.test.js
-    cd tests/consumers/node_native && TERMTRACE_BIN={{ justfile_directory() }}/target/debug/termtrace npm exec --allow-scripts=node --package=node@22.19.0 -- node --test test/*.test.js
+    npm exec --allow-scripts=node --package=node@22.19.0 -- node --test crates/bindings-node/test/*.test.ts
+    cd tests/consumers/node_native && TERMTRACE_BIN={{ justfile_directory() }}/target/debug/termtrace npm exec --allow-scripts=node --package=node@22.19.0 -- node --test test/*.test.ts
 
 # Update Node.js dependencies to their newest versions
 update:
     cd crates/bindings-node && npx npm-check-updates@23.1.1 -u --reject @types/node
     cd tests/consumers/node_native && npx npm-check-updates@23.1.1 -u --reject @types/node
+    npm --prefix crates/bindings-node install
     npm --prefix tests/consumers/node_native install
 
 # Test the Go SDK consumer suite against the debug CLI
@@ -107,10 +109,13 @@ test-go-shard *args:
     cargo build --locked --bin termtrace
     cd tests/consumers/go_native && TERMTRACE_BIN={{ justfile_directory() }}/target/debug/termtrace go test -count=1 "-$1" "$2" ./...
 
-# Type-check and lint the native Python bindings and the Go SDK
+# Type-check and lint the native Python and Node.js bindings and the Go SDK
 bindings-lint:
     uv run --project crates/bindings-python --only-dev ruff check crates/bindings-python/python/termtrace
     uv run --project crates/bindings-python --only-dev mypy crates/bindings-python/python/termtrace
+    npm --prefix crates/bindings-node run typecheck
+    npm --prefix tests/consumers/node_native run typecheck
+    oxlint --deny-warnings crates/bindings-node tests/consumers/node_native
     cd go && golangci-lint run
     cd tests/consumers/go_native && golangci-lint run
 
@@ -208,7 +213,8 @@ coverage:
         uv run --group dev coverage report
     )
     bunx @napi-rs/cli build --cwd crates/bindings-node
-    npm --prefix tests/consumers/node_native run coverage
+    npm --prefix crates/bindings-node run compile
+    (cd tests/consumers/node_native && node --test --experimental-test-coverage test/*.test.ts)
     cargo llvm-cov report --package '*'
 
 # Replay native Ghostty VT seeds; pass libFuzzer arguments to explore (requires cargo-fuzz and nightly-2026-08-20 with rust-src)
@@ -328,7 +334,7 @@ prepush:
     fi
 
 # Remove generated output, caches, and dependencies
-clean: (remove "node_modules" "vendor/ghostty/zig-out" "vendor/ghostty/.zig-cache" ".venv" "dist" "build" ".pytest_cache" ".pyrefly" ".ruff_cache" ".coverage" "htmlcov" ".coverage.*" "coverage.xml" "coverage" ".tools" ".zig-cache" "zig-cache" "zig-out" "fuzz/target" "fuzz/coverage" "tests/consumers/rust/target" "crates/bindings-python/.venv" "crates/bindings-python/dist" "crates/bindings-python/build" "crates/bindings-python/.pytest_cache" "crates/bindings-python/.pyrefly" "crates/bindings-python/.ruff_cache" "crates/bindings-python/.mypy_cache" "crates/bindings-python/.coverage" "crates/bindings-python/htmlcov" "crates/bindings-python/python/termtrace/*.so" "crates/bindings-node/node_modules" "crates/bindings-node/dist" "crates/bindings-node/coverage" "crates/bindings-node/*.node" "tests/consumers/python_native/.venv" "tests/consumers/python_native/.pytest_cache" "tests/consumers/node_native/node_modules" "tests/consumers/node_native/dist" "tests/consumers/node_native/coverage" "benchmarks/.venv" "benchmarks/.pytest_cache" "mutants.out" "mutants.out.old" "**/__pycache__" "crates/bindings-node/**/*.tsbuildinfo" "tests/consumers/node_native/**/*.tsbuildinfo" "target/llvm-cov-target" "benchmarks/.coverage" "benchmarks/.coverage.*" "tests/consumers/python_native/.coverage" "tests/consumers/python_native/.coverage.*")
+clean: (remove "node_modules" "vendor/ghostty/zig-out" "vendor/ghostty/.zig-cache" ".venv" "dist" "build" ".pytest_cache" ".pyrefly" ".ruff_cache" ".coverage" "htmlcov" ".coverage.*" "coverage.xml" "coverage" ".tools" ".zig-cache" "zig-cache" "zig-out" "fuzz/target" "fuzz/coverage" "tests/consumers/rust/target" "crates/bindings-python/.venv" "crates/bindings-python/dist" "crates/bindings-python/build" "crates/bindings-python/.pytest_cache" "crates/bindings-python/.pyrefly" "crates/bindings-python/.ruff_cache" "crates/bindings-python/.mypy_cache" "crates/bindings-python/.coverage" "crates/bindings-python/htmlcov" "crates/bindings-python/python/termtrace/*.so" "crates/bindings-node/node_modules" "crates/bindings-node/dist" "crates/bindings-node/coverage" "crates/bindings-node/*.node" "crates/bindings-node/contracts.js" "crates/bindings-node/contracts.d.ts" "crates/bindings-node/edit.js" "crates/bindings-node/edit.d.ts" "crates/bindings-node/locator.js" "crates/bindings-node/locator.d.ts" "crates/bindings-node/original.js" "crates/bindings-node/original.d.ts" "crates/bindings-node/testing.js" "crates/bindings-node/testing.d.ts" "tests/consumers/python_native/.venv" "tests/consumers/python_native/.pytest_cache" "tests/consumers/node_native/node_modules" "tests/consumers/node_native/dist" "tests/consumers/node_native/coverage" "benchmarks/.venv" "benchmarks/.pytest_cache" "mutants.out" "mutants.out.old" "**/__pycache__" "crates/bindings-node/**/*.tsbuildinfo" "tests/consumers/node_native/**/*.tsbuildinfo" "target/llvm-cov-target" "benchmarks/.coverage" "benchmarks/.coverage.*" "tests/consumers/python_native/.coverage" "tests/consumers/python_native/.coverage.*")
     @cargo clean
 
 # Check the same files and tools without writing
@@ -356,6 +362,7 @@ lock:
     @cargo update --workspace
     @cd "fuzz" && cargo update --workspace
     @cd "tests/consumers/rust" && cargo update --workspace
+    @cd "crates/bindings-node" && npm install --package-lock-only --ignore-scripts
     @cd "tests/consumers/node_native" && npm install --package-lock-only --ignore-scripts
     @cd "go" && go mod tidy
 
@@ -368,6 +375,7 @@ lockcheck:
     cargo metadata --locked --format-version 1 > /dev/null
     cd "fuzz" && cargo metadata --locked --format-version 1 > /dev/null
     cd "tests/consumers/rust" && cargo metadata --locked --format-version 1 > /dev/null
+    cd "crates/bindings-node" && npm ci --dry-run --ignore-scripts
     cd "tests/consumers/node_native" && npm ci --dry-run --ignore-scripts
     cd "go" && go mod tidy -diff
 

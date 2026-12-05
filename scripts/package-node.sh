@@ -10,6 +10,7 @@ readonly stage="$(mktemp -d "$root/target/npm-package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
 pack_main() {
+    npm --prefix "$package_dir" run compile
     node -e 'for (const file of require(process.argv[1]).files) console.log(file)' "$package_dir/package.json" | while read -r file; do
         install -m 0644 "$package_dir/$file" "$stage/$file"
     done

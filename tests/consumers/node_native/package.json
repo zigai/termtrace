@@ -2,18 +2,17 @@
   "name": "consumer-node-native",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.js",
-    "coverage": "vitest run --coverage"
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc"
   },
   "dependencies": {
     "@zigai/termtrace": "file:../../../crates/bindings-node"
   },
   "devDependencies": {
     "@types/node": "~22.19.21",
-    "typescript": "7.0.2",
-    "vitest": "5.1.0",
-    "@vitest/coverage-v8": "5.1.0"
+    "typescript": "7.0.2"
   },
   "engines": {
     "node": ">=22.19.0"

@@ -1,24 +1,44 @@
 // Scenario suites run through the Node facade against the real recorder.
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
-const { Termtrace, scenarioCiFailed, writeScenarioJunit } = require("@zigai/termtrace");
+import termtrace from "@zigai/termtrace";
+import type { ScenarioSuiteReport } from "@zigai/termtrace";
+
+const { Termtrace, scenarioCiFailed, writeScenarioJunit } = termtrace;
 
 const binary = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
-    : path.resolve(__dirname, "../../../../target/debug/termtrace");
+    : path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
 
-function root(t) {
+function root(t: TestContext) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "node-scenarios-"));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     return directory;
 }
 
-function writeScenario(file, name, script, steps, { env = {}, matrix, timeoutMs = 5000 } = {}) {
-    const document = {
+interface XmlNode {
+    tag: string | null;
+    attributes: Record<string, string>;
+    children: XmlNode[];
+    text: string;
+}
+
+function writeScenario(
+    file: string,
+    name: string,
+    script: string,
+    steps: object[],
+    {
+        env = {},
+        matrix,
+        timeoutMs = 5000,
+    }: { env?: Record<string, string>; matrix?: Record<string, string[]>; timeoutMs?: number } = {},
+) {
+    const document: Record<string, unknown> = {
         version: 2,
         name,
         launch: {
@@ -34,14 +54,14 @@ function writeScenario(file, name, script, steps, { env = {}, matrix, timeoutMs 
     return file;
 }
 
-function readyScenario(file, name, delay = "0") {
+function readyScenario(file: string, name: string, delay = "0") {
     return writeScenario(file, name, `sleep ${delay}; printf READY; read line`, [
         { waitScreen: { contains: "READY" } },
         { stop: {} },
     ]);
 }
 
-function matrixScenario(directory) {
+function matrixScenario(directory: string) {
     const created = path.join(directory, "created");
     fs.mkdirSync(created);
     const document = writeScenario(
@@ -57,24 +77,25 @@ function matrixScenario(directory) {
     return { document, created };
 }
 
-function client(directory) {
+function client(directory: string) {
     return new Termtrace(binary, path.join(directory, "sessions"));
 }
 
-function attemptTotal(report) {
+function attemptTotal(report: ScenarioSuiteReport) {
     return report.cases.flatMap((c) => c.attempts).reduce((sum, a) => sum + a.duration_ms, 0n);
 }
 
 // Minimal parser for the attribute-and-text XML subset JUnit uses here.
-function parseXml(text) {
-    const decode = (value) =>
+function parseXml(text: string): XmlNode {
+    const decode = (value: string) =>
         value.replace(
             /&(lt|gt|quot|apos|amp|#\d+);/g,
-            (_, e) =>
-                ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" })[e] ??
-                String.fromCodePoint(Number(e.slice(1))),
+            (_, e: string) =>
+                ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" } as Record<string, string>)[
+                    e
+                ] ?? String.fromCodePoint(Number(e.slice(1))),
         );
-    const rootNode = { tag: null, attributes: {}, children: [], text: "" };
+    const rootNode: XmlNode = { tag: null, attributes: {}, children: [], text: "" };
     const stack = [rootNode];
     const token = /<\?[^>]*\?>|<(\/?)([\w-]+)((?:\s+[\w-]+="[^"]*")*)\s*(\/?)>|([^<]+)/gy;
     let match;
@@ -93,7 +114,7 @@ function parseXml(text) {
             stack.pop();
             continue;
         }
-        const node = { tag, attributes: {}, children: [], text: "" };
+        const node: XmlNode = { tag, attributes: {}, children: [], text: "" };
         for (const [, key, value] of attributes.matchAll(/([\w-]+)="([^"]*)"/g))
             node.attributes[key] = decode(value);
         top.children.push(node);
@@ -154,7 +175,8 @@ test("a matrix document expands to one labelled case per combination", async (t)
         "small-light",
     ]);
     const names = report.cases.map((c) => c.attempts[0].report.name);
-    const identities = report.cases.map((c) => c.scenario);
+    // Scenario identities here are UTF-8 paths, returned as strings.
+    const identities = report.cases.map((c) => c.scenario as string);
     for (const size of ["small", "large"]) {
         for (const theme of ["dark", "light"]) {
             const parts = [`size=${size}`, `theme=${theme}`];
@@ -181,7 +203,7 @@ test("shards partition the expanded cases", async (t) => {
         jobs: 4,
     });
 
-    const shards = [];
+    const shards: ScenarioSuiteReport[] = [];
     for (const shardIndex of [0, 1]) {
         shards.push(
             await tt.runScenarios([document], {
@@ -259,8 +281,8 @@ test("a snapshot update writes a baseline that later runs compare", async (t) =>
     const changed = await tt.runScenarios([document], { failureRoot });
     const attempt = changed.cases[0].attempts[0].report;
     assert.equal(changed.status, "failed");
-    assert.equal(attempt.failure.step_kind, "match_screen_snapshot");
-    assert.ok(fs.statSync(attempt.failure_artifacts).isDirectory());
+    assert.equal(attempt.failure!.step_kind, "match_screen_snapshot");
+    assert.ok(fs.statSync(attempt.failure_artifacts as string).isDirectory());
     assert.deepEqual(fs.readFileSync(baselines[0]), baseline);
 });
 
@@ -292,7 +314,7 @@ test("reruns keep failed attempts and report recovered cases as flaky", async (t
         recovered.attempts[0].report.canonical_session,
         recovered.attempts[1].report.canonical_session,
     );
-    assert.ok(fs.statSync(recovered.attempts[0].report.failure_artifacts).isDirectory());
+    assert.ok(fs.statSync(recovered.attempts[0].report.failure_artifacts as string).isDirectory());
     assert.equal(fs.readFileSync(counter, "utf8"), "2\n");
     assert.equal(scenarioCiFailed(permissive), false);
 
@@ -314,7 +336,7 @@ test("reruns keep failed attempts and report recovered cases as flaky", async (t
     assert.equal(exhausted.cases[0].attempts.length, 1);
 });
 
-async function mixedReport(directory) {
+async function mixedReport(directory: string) {
     const passing = readyScenario(path.join(directory, "a-passing.json"), "shows ready");
     const failing = writeScenario(
         path.join(directory, "b-failing.json"),

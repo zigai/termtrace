@@ -32,6 +32,12 @@ dist/
 # JavaScript and TypeScript package outputs
 node_modules/
 *.tsbuildinfo
+/crates/bindings-node/*.js
+!/crates/bindings-node/index.js
+/crates/bindings-node/*.d.ts
+!/crates/bindings-node/index.d.ts
+!/crates/bindings-node/types.d.ts
+!/crates/bindings-node/dts-header.d.ts
 
 # Coverage, profiling, and crash outputs
 /coverage/

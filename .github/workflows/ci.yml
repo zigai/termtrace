@@ -176,6 +176,11 @@ jobs:
         with:
           version: v2.15.0
           install-only: true
+      - name: Install Node.js dependencies and linter
+        run: |
+          npm ci --prefix crates/bindings-node
+          npm ci --prefix tests/consumers/node_native
+          npm install --global oxlint@1.96.0
       - run: just lockcheck audit bindings-lint
 
   test:
@@ -276,6 +281,7 @@ jobs:
           ghostty-key: ${{ needs.ghostty.outputs.key }}
           rust-cache: node
           ghostty-on-path: "true"
+      - run: npm ci --prefix crates/bindings-node
       - run: npm ci --prefix tests/consumers/node_native
       - run: just build-node test-node
 

@@ -30,9 +30,12 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
       - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+      # The package's devEngines pin the Node.js and npm versions that may install and build it.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version-file: crates/bindings-node/package.json
+      - run: npm install --global "$(node -p 'require("./crates/bindings-node/package.json").packageManager')"
+      - run: npm ci --prefix crates/bindings-node
       - run: sudo apt-get update && sudo apt-get install --yes ffmpeg bison libevent-dev libncurses-dev pkg-config
       # Termtrace needs tmux 3.6 or newer; Ubuntu 24.04 ships 3.4.
       - name: Install tmux 3.6a

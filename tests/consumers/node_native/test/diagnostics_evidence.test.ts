@@ -1,18 +1,39 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
-const crypto = require("node:crypto");
-const { spawnSync } = require("node:child_process");
-const { Termtrace, Instrumentation, Registry } = require("@zigai/termtrace");
-const repo = path.resolve(__dirname, "../../../..");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
+import termtrace from "@zigai/termtrace";
+import type {
+    ApplicationAcknowledgement,
+    EnvironmentSpec,
+    EventApplication,
+    JsonValue,
+    ManagementTermtraceError,
+    RegistryEntry,
+    RestartConfiguration,
+    RestartFailureFacts,
+    SaveOutcome,
+    StatePoint,
+    Termtrace as TermtraceClient,
+    TimelineEntry,
+    TimelineItemSemanticState,
+    TimelinePage,
+    TmuxGapCatalogEntry,
+    VerificationReport,
+} from "@zigai/termtrace";
+
+const { Termtrace, Instrumentation, Registry, Edit, select } = termtrace;
+type SemanticStateEntry = TimelineEntry & { item: TimelineItemSemanticState };
+const repo = path.resolve(import.meta.dirname, "../../../..");
 const binary = process.env.TERMTRACE_BIN || path.join(repo, "target/debug/termtrace");
 const fixture = JSON.parse(
     fs.readFileSync(path.join(repo, "fixtures/conformance/sdk/diagnostics-evidence.json"), "utf8"),
 );
-const bytes = (value) => Buffer.from(value);
-function hashes(root) {
+const bytes = (value: string) => Buffer.from(value);
+function hashes(root: string | Buffer): Record<string, string> {
     return Object.fromEntries(
         fs
             .readdirSync(root, { withFileTypes: true })
@@ -32,7 +53,7 @@ function hashes(root) {
             ]),
     );
 }
-function normalize(value) {
+function normalize<T extends object>(value: T) {
     return { ...value, resolution: "canonical_replay" };
 }
 async function completed() {
@@ -51,7 +72,7 @@ async function completed() {
         const emitter = rec.instrumentation();
         const ack = await emitter.event("fixture", fixture.application_attributes);
         const span = await emitter.startSpan("complete");
-        const ended = await emitter.endSpan("complete", span.span_id);
+        const ended = await emitter.endSpan("complete", span.span_id!);
         incomplete = await emitter.startSpan("incomplete", span.span_id);
         assert.equal(ended.span_id, span.span_id);
         assert.equal(ack.process_instance_id, emitter.processInstanceId);
@@ -61,14 +82,15 @@ async function completed() {
             /safe-integer/,
         );
         assert.throws(
+            // @ts-expect-error Symbols are not JSON attribute values.
             () => emitter.event("unsafe-symbol", { inode: Symbol("invalid") }),
             TypeError,
         );
-        const cyclic = {};
+        const cyclic: { [key: string]: JsonValue } = {};
         cyclic.self = cyclic;
-        const cyclicArray = [];
+        const cyclicArray: JsonValue[] = [];
         cyclicArray.push(cyclicArray);
-        let deep = null;
+        let deep: JsonValue = null;
         for (let i = 0; i < 130; ++i) deep = [deep];
         for (const invalid of [
             cyclic,
@@ -96,8 +118,10 @@ test("native typed analysis, all save formats/state selectors, source/profile/ta
     const observation = normalize(await attached.screen().observe());
     assert.deepEqual(normalize(await attached.screen().observe()), observation);
     const page = await diag.timeline(0n, 1000, false, true);
-    const states = page.entries.filter((entry) => entry.item.kind === "semantic_state");
-    const last = states.at(-1);
+    const states = page.entries.filter(
+        (entry): entry is SemanticStateEntry => entry.item.kind === "semantic_state",
+    );
+    const last = states.at(-1)!;
     assert.equal(typeof last.item.state_id, "bigint");
     assert.equal(
         (await diag.diff({ selector: "state_id", state_id: 0n }, { selector: "latest_presented" }))
@@ -121,18 +145,18 @@ test("native typed analysis, all save formats/state selectors, source/profile/ta
     assert.equal(saved.manifest.files.length, fixture.save_formats.length);
     assert.ok(saved.manifest.semantic_image_resources.length);
     assert.equal(
-        saved.manifest.files.find((file) => file.path === "screen.png").truth_layer,
+        saved.manifest.files.find((file) => file.path === "screen.png")!.truth_layer,
         "semantic_rendering",
     );
     assert.equal(saved.manifest.sensitivity, "terminal_screen_may_contain_secrets");
     const published = hashes(path.join(root, "all-formats"));
     await assert.rejects(evidence.save(bytes(path.join(root, "all-formats")), ["txt"]));
     assert.deepEqual(hashes(path.join(root, "all-formats")), published);
-    const points = [
+    const points: StatePoint[] = [
         { selector: "latest_presented" },
         { selector: "state_id", state_id: last.item.state_id },
         { selector: "state_hash", state_hash: last.item.state_hash },
-        { selector: "event_seq", event_seq: last.event_seq },
+        { selector: "event_seq", event_seq: last.event_seq! },
         { selector: "monotonic_ns", monotonic_ns: last.monotonic_ns },
         { selector: "marker", label: "cut" },
     ];
@@ -165,19 +189,21 @@ test("native typed analysis, all save formats/state selectors, source/profile/ta
         await assert.rejects(evidence.verifyBundle(destination, profile));
     }
     assert.throws(
+        // @ts-expect-error Misspelled bundle profiles are rejected at runtime.
         () => evidence.bundle(bytes(path.join(root, "bad-profile")), "forensik"),
         TypeError,
     );
+    // @ts-expect-error Misspelled verification levels are rejected at runtime.
     assert.throws(() => evidence.verify("signatur"), TypeError);
     await assert.rejects(diag.timeline(0n, 0));
     await assert.rejects(diag.timeline(0n, 100, false, false, 1n));
     await assert.rejects(diag.timeline(0n, 100, false, false, 2n, 1n));
     assert.deepEqual(hashes(rec.path), before);
     const app = (await rec.events().page(null, 1000, false, ["application"])).events.map(
-        (entry) => entry.event.data,
+        (entry) => (entry.event as EventApplication).data,
     );
     assert.deepEqual(
-        app.find((item) => item.name === "fixture").attributes,
+        app.find((item) => item.name === "fixture")!.attributes,
         fixture.application_attributes,
     );
     assert.ok(!app.some((item) => item.name.startsWith("unsafe")));
@@ -187,7 +213,7 @@ test("native typed analysis, all save formats/state selectors, source/profile/ta
     assert.ok(!app.some((item) => item.span_id === incomplete.span_id && item.kind === "span_end"));
     assert.ok(
         (await rec.events().page(null, 1000, true, ["application"])).events.every(
-            (entry) => !("attributes" in entry.metadata),
+            (entry) => !("attributes" in entry.metadata!),
         ),
     );
     await assert.rejects(new Instrumentation(bytes(rec.path)).event("after-completion"));
@@ -303,7 +329,7 @@ test("registry exact numeric u128, optional absence/corruption and real GC sourc
         .readFileSync(file, "utf8")
         .replace(/("registered_unix_ns"\s*:\s*)\d+/, "$1" + fixture.u128_max);
     fs.writeFileSync(file, text);
-    assert.equal((await registry.resolve("named")).registered_unix_ns, BigInt(fixture.u128_max));
+    assert.equal((await registry.resolve("named"))!.registered_unix_ns, BigInt(fixture.u128_max));
     assert.equal((await registry.list(true))[0].registered_unix_ns, BigInt(fixture.u128_max));
     fs.writeFileSync(file, "{");
     await assert.rejects(registry.resolve("named"));
@@ -326,12 +352,12 @@ test("native restart report and failed readiness preserve immutable predecessor 
         registry = client.registry(bytes(state));
     const predecessor = await registry.register("demo", bytes(rec.path)),
         before = hashes(rec.path);
-    const environment = { base: "clear", set: { FIXTURE_NEW: bytes("yes") } };
+    const environment: EnvironmentSpec = { base: "clear", set: { FIXTURE_NEW: bytes("yes") } };
     await assert.rejects(
         registry.restart("demo", { command: [bytes("/bin/true")] }, environment, 5000),
         /recoverable orphan/,
     );
-    assert.equal((await registry.resolve("demo")).session_id, predecessor.session_id);
+    assert.equal((await registry.resolve("demo"))!.session_id, predecessor.session_id);
     const successor = await registry.restart(
         "demo",
         { command: [bytes("/bin/true")], cols: 66, allow_environment_change: true },
@@ -340,12 +366,12 @@ test("native restart report and failed readiness preserve immutable predecessor 
     );
     assert.equal(successor.ready, true);
     assert.equal(successor.predecessor.session_id, predecessor.session_id);
-    assert.equal((await registry.resolve("demo")).session_id, successor.successor.session_id);
+    assert.equal((await registry.resolve("demo"))!.session_id, successor.successor.session_id);
     assert.equal(typeof successor.successor.registered_unix_ns, "bigint");
     await registry.register("failure", bytes(rec.path));
     const failed = new Registry(bytes(state), bytes("/bin/false"));
     await assert.rejects(failed.restart("failure", null, null, 500), /recoverable orphan/);
-    assert.equal((await registry.resolve("failure")).session_id, predecessor.session_id);
+    assert.equal((await registry.resolve("failure"))!.session_id, predecessor.session_id);
     assert.deepEqual(hashes(rec.path), before);
 });
 
@@ -366,10 +392,11 @@ test("explicit hidden-state selection and typed system/catalog surfaces", async 
         if (rec.isActive()) await rec.stop();
     }
     const hidden = (await rec.analysis().timeline(0n, 1000, true)).entries.find(
-        (entry) => entry.item.kind === "semantic_state" && !entry.item.presented,
+        (entry): entry is SemanticStateEntry =>
+            entry.item.kind === "semantic_state" && !entry.item.presented,
     );
     assert.ok(hidden);
-    const point = { selector: "state_id", state_id: hidden.item.state_id };
+    const point: StatePoint = { selector: "state_id", state_id: hidden.item.state_id };
     await assert.rejects(
         rec.evidence().save(bytes(path.join(root, "not-published")), ["txt"], point),
     );
@@ -386,7 +413,7 @@ test("explicit hidden-state selection and typed system/catalog surfaces", async 
     for (const schema of schemas) assert.equal(typeof (await system.schema(schema)), "object");
     await assert.rejects(system.schema("no-such-schema"));
     assert.equal(
-        (await system.capabilities()).capabilities.find((item) => item.id === "receipt-signing")
+        (await system.capabilities()).capabilities.find((item) => item.id === "receipt-signing")!
             .status,
         "ready",
     );
@@ -402,28 +429,31 @@ test("live restart failure retains predecessor completion and exact orphan facts
     try {
         await rec.output().waitFor(bytes("LIVE"), 5000);
         const old = await registry.register("live", bytes(rec.path));
-        await assert.rejects(registry.restart("live", null, null, 5000), (error) => {
-            assert.equal(error.scope, "management");
-            assert.equal(error.effect, null);
-            assert.equal(error.retry, null);
-            assert.equal(error.guidance, "inspect_no_automatic_retry");
-            assert.equal(error.request_id, undefined);
-            assert.equal(error.kind, "recorder_startup");
-            assert.equal(error.code, "recorder_startup");
-            assert.equal(error.management.operation, "registry_restart");
-            const facts = error.management.facts;
-            assert.equal(facts.phase, "successor_launched");
-            assert.deepEqual(Buffer.from(facts.predecessor_path), bytes(rec.path));
-            assert.equal(facts.predecessor_completion.session_id, old.session_id);
-            assert.ok(facts.predecessor_completion.event_count > 0n);
-            assert.equal(typeof facts.predecessor_completion.event_count, "bigint");
-            assert.equal(facts.successor.launched, true);
-            assert.equal(facts.successor.readiness, "exited");
-            for (const key of ["session", "stdout_log", "stderr_log"])
-                assert.ok(facts.successor[key] instanceof Uint8Array);
-            return true;
-        });
-        assert.equal((await registry.resolve("live")).session_id, old.session_id);
+        await assert.rejects(
+            registry.restart("live", null, null, 5000),
+            (error: ManagementTermtraceError) => {
+                assert.equal(error.scope, "management");
+                assert.equal(error.effect, null);
+                assert.equal(error.retry, null);
+                assert.equal(error.guidance, "inspect_no_automatic_retry");
+                assert.equal((error as { request_id?: unknown }).request_id, undefined);
+                assert.equal(error.kind, "recorder_startup");
+                assert.equal(error.code, "recorder_startup");
+                assert.equal(error.management.operation, "registry_restart");
+                const facts = error.management.facts;
+                assert.equal(facts.phase, "successor_launched");
+                assert.deepEqual(Buffer.from(facts.predecessor_path!), bytes(rec.path));
+                assert.equal(facts.predecessor_completion!.session_id, old.session_id);
+                assert.ok(facts.predecessor_completion!.event_count > 0n);
+                assert.equal(typeof facts.predecessor_completion!.event_count, "bigint");
+                assert.equal(facts.successor!.launched, true);
+                assert.equal(facts.successor!.readiness, "exited");
+                for (const key of ["session", "stdout_log", "stderr_log"] as const)
+                    assert.ok(facts.successor![key] instanceof Uint8Array);
+                return true;
+            },
+        );
+        assert.equal((await registry.resolve("live"))!.session_id, old.session_id);
         const completed = await client
             .registry(bytes(path.join(root, "completed")))
             .register("done", bytes(rec.path));
@@ -444,13 +474,13 @@ test("restart alias CAS failure exposes the ready orphan and preserves another a
     const entered = path.join(root, "entered"),
         release = path.join(root, "release"),
         helper = path.join(root, "helper");
-    const q = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
+    const q = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
     fs.writeFileSync(
         helper,
         `#!/bin/sh\n: > ${q(entered)}\nwhile [ ! -e ${q(release)} ]; do sleep 0.01; done\nexec ${q(binary)} "$@"\n`,
         { mode: 0o700 },
     );
-    let outcome;
+    let outcome: Promise<{ value?: unknown; error?: ManagementTermtraceError }> | undefined;
     try {
         await rec.output().waitFor(bytes("LIVE"), 5000);
         const old = await plain.register("race", bytes(rec.path));
@@ -479,16 +509,16 @@ test("restart alias CAS failure exposes the ready orphan and preserves another a
         assert.equal(error.effect, null);
         assert.equal(error.retry, null);
         assert.equal(error.kind, "engine");
-        const facts = error.management.facts;
+        const facts = error.management.facts as RestartFailureFacts;
         assert.equal(facts.phase, "alias_retarget");
-        assert.equal(facts.predecessor_completion.session_id, old.session_id);
-        assert.ok(["live", "completed"].includes(facts.successor.readiness));
+        assert.equal(facts.predecessor_completion!.session_id, old.session_id);
+        assert.ok(["live", "completed"].includes(facts.successor!.readiness!));
         assert.ok(
             fs.existsSync(
-                path.join(Buffer.from(facts.successor.session).toString("utf8"), "session.json"),
+                path.join(Buffer.from(facts.successor!.session).toString("utf8"), "session.json"),
             ),
         );
-        assert.equal((await plain.resolve("race")).session_id, winner.session_id);
+        assert.equal((await plain.resolve("race"))!.session_id, winner.session_id);
     } finally {
         fs.writeFileSync(release, "");
         if (outcome) await outcome;
@@ -515,7 +545,7 @@ test("nonUTF8 source debug/forensic bundles retain exact verification paths and 
     assert.equal(native.valid, true);
     assert.deepEqual(Buffer.from(native.session), source);
     const profiles = [];
-    for (const profile of ["debug", "forensic"]) {
+    for (const profile of ["debug", "forensic"] as const) {
         const destination = Buffer.concat([
             bytes(root + "/bundle-"),
             Buffer.from([254]),
@@ -552,7 +582,7 @@ test("nonUTF8 source debug/forensic bundles retain exact verification paths and 
     );
 });
 
-function ffmpegWithoutVp9(directory) {
+function ffmpegWithoutVp9(directory: string): string {
     fs.mkdirSync(directory);
     const real = spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout.trim();
     const wrapper = path.join(directory, "ffmpeg");
@@ -565,7 +595,6 @@ function ffmpegWithoutVp9(directory) {
 }
 
 test("delivery codec availability follows the ffmpeg on PATH", async (t) => {
-    const { Edit, select } = require("@zigai/termtrace");
     const root = fs.mkdtempSync(
         path.join(process.env.TASK05_EVIDENCE || os.tmpdir(), "node-codecs-"),
     );
@@ -612,5 +641,83 @@ test("delivery codec availability follows the ffmpeg on PATH", async (t) => {
     const gif = await client.videoRender(rec.path, edit, path.join(root, "allowed.gif"), {
         renderer: "semantic",
     });
-    assert.ok(fs.statSync(gif.output).isFile());
+    assert.ok(fs.statSync(gif.output as string).isFile());
 });
+
+// Compile-time API checks: tsc verifies these; the test runner never calls them.
+function nested(
+    saved: SaveOutcome,
+    verified: VerificationReport,
+    registered: RegistryEntry,
+    ack: ApplicationAcknowledgement,
+    timeline: TimelinePage,
+): bigint {
+    const directory: string | Uint8Array = saved.directory;
+    const trusted: boolean = verified.signature_signer_trusted;
+    const timestamp: bigint = registered.registered_unix_ns;
+    const seq: bigint = ack.boundaries.durable.next_event_seq;
+    timeline.entries.forEach((entry) => {
+        if (entry.item.kind === "semantic_state") {
+            const id: bigint = entry.item.state_id;
+            void id;
+        }
+    });
+    void directory;
+    void trusted;
+    // @ts-expect-error nested byte counts are exact, never JS numbers
+    const rounded: number = saved.manifest.files[0].byte_count;
+    // @ts-expect-error wide timestamps cannot be narrowed by report declarations
+    const unsafe: number = timestamp;
+    void rounded;
+    void unsafe;
+    return timestamp + seq;
+}
+async function surfaces(client: TermtraceClient): Promise<void> {
+    await client.evidence(new Uint8Array([47])).save(new Uint8Array([47]), ["png", "deep-json"], {
+        selector: "monotonic_ns",
+        monotonic_ns: 9007199254740993n,
+    });
+    await client.evidence(new Uint8Array([47])).verify("signature", new Uint8Array([47]));
+    await client.registry().restart("demo", {
+        command: [new Uint8Array([47])],
+        output_byte_budget: 18446744073709551615n,
+    });
+    await client.tmux().record({
+        name: "demo",
+        ghostty_profile: "off",
+        new_server: true,
+        retain_bytes: 18446744073709551615n,
+    });
+    // @ts-expect-error profiles are a closed policy, not bundle-supplied trust
+    await client.evidence(new Uint8Array([47])).bundle(new Uint8Array([47]), "automatic");
+    // @ts-expect-error verification levels cannot silently downgrade
+    await client.evidence(new Uint8Array([47])).verify("sig");
+    // @ts-expect-error wide restart budgets require bigint
+    await client.registry().restart("demo", { output_byte_budget: 10 });
+    const instrumentation = client.instrumentation(new Uint8Array([47]));
+    // @ts-expect-error application attributes remain ordinary bounded JSON, not byte buffers
+    await instrumentation.event("event", { value: new Uint8Array([1]) });
+    // @ts-expect-error tmux coverage retains the underlying policy union
+    await client.tmux().record({ coverage: "secret" });
+}
+void nested;
+void surfaces;
+
+function nullableWide(registered: RegistryEntry, gap: TmuxGapCatalogEntry): void {
+    const empty: RegistryEntry["recorder_process_start_ticks"] = null;
+    const unresolved: typeof gap.gap.resolved_unix_ns = null;
+    const options: RestartConfiguration = {
+        output_byte_budget: null,
+        max_duration_ms: null,
+    };
+    // @ts-expect-error nullable counters require both absence and null guards
+    const ticks: bigint = registered.recorder_process_start_ticks + 1n;
+    // @ts-expect-error unresolved gap timestamps require a null guard
+    const end: bigint = gap.gap.resolved_unix_ns + 1n;
+    void empty;
+    void unresolved;
+    void options;
+    void ticks;
+    void end;
+}
+void nullableWide;

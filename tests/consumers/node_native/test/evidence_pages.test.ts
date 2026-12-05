@@ -1,10 +1,13 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
-const { Termtrace, Events, Output } = require("@zigai/termtrace");
-const root = path.resolve(__dirname, "../../../..");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import termtrace from "@zigai/termtrace";
+import type { ByteOutputPage, EventPageCursor, ProjectedEventPage } from "@zigai/termtrace";
+
+const { Termtrace, Events, Output } = termtrace;
+const root = path.resolve(import.meta.dirname, "../../../..");
 const fixture = JSON.parse(
     fs.readFileSync(path.join(root, "fixtures/conformance/sdk/evidence-pages.json"), "utf8"),
 );
@@ -67,7 +70,7 @@ test("public native pages retain exact bytes, follow positions and completion re
         assert.deepEqual(eof.cursor, second.cursor);
         assert.equal(eof.bytes.length, 0);
         assert.equal((await events.follow()).kind, "completed");
-        let cursor,
+        let cursor: EventPageCursor | undefined,
             more = true;
         const all = [];
         while (more) {
@@ -83,12 +86,15 @@ test("public native pages retain exact bytes, follow positions and completion re
         assert.ok(all.some((event) => event.event?.type === "marker"));
         const session = await client.attach(recording.path);
         for (const invalid of [-1n, 0.5, Infinity]) {
+            // @ts-expect-error Offsets are exact bigints; fractional and infinite numbers are rejected.
             assert.throws(() => session.readOutput(invalid), TypeError);
+            // @ts-expect-error Offsets are exact bigints; fractional and infinite numbers are rejected.
             assert.throws(() => session.readEvents(invalid), TypeError);
         }
         for (const limit of [0, 4194305]) await assert.rejects(output.page(null, limit));
         assert.throws(() => output.page({ ...first.cursor, byte_offset: -1n }, 2), TypeError);
         await assert.rejects(events.page(null, 1, false, ["invented"]));
+        // @ts-expect-error Misspelled verification levels are rejected at runtime.
         assert.throws(() => client.verifySession(recording.path, "signatur"), TypeError);
         fs.writeFileSync(
             path.join(evidence, "observed.json"),
@@ -106,3 +112,34 @@ test("public native pages retain exact bytes, follow positions and completion re
         if (recording.isActive()) await recording.stop();
     }
 });
+
+// Compile-time API checks: tsc verifies these; the test runner never calls them.
+function typeChecks(): void {
+    const events = new Events(new Uint8Array([47, 116, 109, 112]));
+    const output = new Output(new Uint8Array([47, 116, 109, 112]));
+    function bytes(page: ByteOutputPage): bigint {
+        const exact: Uint8Array = page.bytes;
+        void exact;
+        return page.cursor.byte_offset;
+    }
+    function sequence(page: ProjectedEventPage): bigint {
+        const event = page.events[0].event;
+        if (event?.type === "output") {
+            const exact: Uint8Array = event.data;
+            void exact;
+        }
+        return page.cursor.next_event_seq;
+    }
+    void output.page().then(bytes);
+    void events.page(null, 100, false, ["output"]).then(sequence);
+    void events.follow(9007199254740993n);
+    void output.waitFor(new Uint8Array([0, 255]), 1250);
+    // @ts-expect-error wide offsets are not numbers
+    void output.page({ byte_offset: 1 });
+    // @ts-expect-error follow positions are exact bigints
+    void events.follow(1);
+    // @ts-expect-error byte waits require native byte buffers
+    void output.waitFor("READY");
+    void events.page(null, 100, false, ["output"]);
+}
+void typeChecks;

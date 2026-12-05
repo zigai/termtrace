@@ -1,11 +1,30 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
-const { ScreenFrame, LocatorSpec, Termtrace } = require("@zigai/termtrace");
-const t = require("@zigai/termtrace/testing");
-const repo = path.resolve(__dirname, "../../../..");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import termtrace from "@zigai/termtrace";
+import type {
+    EvidencePolicy,
+    FinalizationReport,
+    MutationFailure,
+    QueryResult,
+    Recording,
+    ScreenFrame as Frame,
+    ScreenMatch,
+    SnapshotProfile,
+    TermtraceError,
+} from "@zigai/termtrace";
+import * as t from "@zigai/termtrace/testing";
+import { assertScreenText, normalizedSnapshot, withTermtrace } from "@zigai/termtrace/testing";
+import type { TermtraceTestDiagnostics, WithTermtraceContext } from "@zigai/termtrace/testing";
+
+const { ScreenFrame, LocatorSpec, Termtrace, finalizeRecordings } = termtrace;
+
+type Diagnosed = { termtrace: TermtraceTestDiagnostics };
+
+const repo = path.resolve(import.meta.dirname, "../../../..");
 const binary = process.env.TERMTRACE_BIN ?? path.join(repo, "target/debug/termtrace");
 const source = fs.readFileSync(
     path.join(repo, "fixtures/conformance/locators/parity-frame.json"),
@@ -27,7 +46,11 @@ test("all immutable assertion families and normalized/masked bytes match the sha
         selected = found.first();
     for (const [profile, expected] of Object.entries(corpus.normalized)) {
         assert.equal(
-            t.normalizedSnapshot(f, { profile, includeCursor: true, includeModes: true }),
+            t.normalizedSnapshot(f, {
+                profile: profile as SnapshotProfile,
+                includeCursor: true,
+                includeModes: true,
+            }),
             expected,
         );
     }
@@ -57,7 +80,10 @@ test("all immutable assertion families and normalized/masked bytes match the sha
         assert.throws(call, (error) => {
             assert.ok(error instanceof t.ExpectationMismatchError);
             const fields = Object.fromEntries(
-                Object.keys(corpus.mismatches[name]).map((key) => [key, error[key]]),
+                Object.keys(corpus.mismatches[name]).map((key) => [
+                    key,
+                    (error as unknown as Record<string, unknown>)[key],
+                ]),
             );
             assert.deepEqual(fields, corpus.mismatches[name]);
             return true;
@@ -98,7 +124,7 @@ test("snapshots never update implicitly; invalid masks and filesystem errors can
         const invalid = { mask_regions: [{ top: 1, left: 0, right: 1, bottom: 2 }] };
         assert.throws(
             () => t.assertMaskedSnapshotFile(frame, file, invalid, true),
-            (e) => e.kind === "invalid_query",
+            (e: TermtraceError) => e.kind === "invalid_query",
         );
         assert.equal(fs.readFileSync(file, "utf8"), original);
         const masked = path.join(root, "masked.json");
@@ -107,16 +133,16 @@ test("snapshots never update implicitly; invalid masks and filesystem errors can
         const none = source.slice(0, source.indexOf('"data":')) + '"data":{"detail":"none"}}';
         assert.throws(
             () => t.assertNot(() => t.assertScreenText(ScreenFrame.fromJson(none), "Save")),
-            (e) => e.kind === "insufficient_frame_detail",
+            (e: TermtraceError) => e.kind === "insufficient_frame_detail",
         );
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
 
-for (const policy of ["on_failure", "always", "manual"]) {
+for (const policy of ["on_failure", "always", "manual"] as EvidencePolicy[]) {
     test(`real action, presentation, assertion and ${policy} retention with exactly-once report`, async () => {
-        let root, rec, report;
+        let root!: string, rec!: Recording, report!: FinalizationReport;
         await t.withTermtrace(
             async (ctx) => {
                 root = ctx.evidenceRoot;
@@ -127,7 +153,7 @@ for (const policy of ["on_failure", "always", "manual"]) {
                     .sendText("go\n")
                     .untilScreen("INPUT:<go>", 5000)
                     .run();
-                t.assertScreenText(result.frame, "INPUT:<go>");
+                t.assertScreenText(result.frame!, "INPUT:<go>");
                 report = await ctx.finalize();
                 assert.equal(await ctx.finalize("error"), report);
                 assert.equal(ctx.report, report);
@@ -159,7 +185,7 @@ for (const [name, failure] of [
     ["primitive", "PRIMARY"],
 ]) {
     test(`real retained evidence preserves ${name} identity`, async () => {
-        let rec, root;
+        let rec!: Recording, root!: string;
         try {
             await t.withTermtrace(
                 async (ctx) => {
@@ -184,7 +210,7 @@ for (const [name, failure] of [
 }
 
 test("cleanup failure fails a passing body, retains paths and continues siblings", async () => {
-    let second;
+    let second!: Recording;
     await assert.rejects(
         t.withTermtrace(
             async (ctx) => {
@@ -196,11 +222,11 @@ test("cleanup failure fails a passing body, retains paths and continues siblings
             },
             { binary, finalizationTimeoutMs: 100 },
         ),
-        (error) => {
+        (error: AggregateError & Diagnosed) => {
             assert.ok(error instanceof AggregateError);
-            assert.ok(error.termtrace.report.secondary_failures.length > 0);
-            assert.ok(error.termtrace.report.retained);
-            for (const file of error.termtrace.report.verified_artifacts)
+            assert.ok(error.termtrace.report!.secondary_failures.length > 0);
+            assert.ok(error.termtrace.report!.retained);
+            for (const file of error.termtrace.report!.verified_artifacts)
                 assert.ok(fs.existsSync(file));
             return true;
         },
@@ -210,7 +236,7 @@ test("cleanup failure fails a passing body, retains paths and continues siblings
 });
 
 test("a late unawaited launch is owned until teardown", async () => {
-    let worker;
+    let worker!: Promise<Recording>;
     await t.withTermtrace(
         async (ctx) => {
             worker = ctx.record(command);
@@ -239,12 +265,13 @@ test("async negation propagates operational rejections and matches only typed mi
 });
 
 test("invalid explicit outcome cannot prevent automatic finalization", async () => {
-    let rec;
+    let rec!: Recording;
     await assert.rejects(
         t.withTermtrace(
             async (ctx) => {
                 rec = await ctx.record(command);
                 await rec.screen().waitForText("READY", 5000);
+                // @ts-expect-error The runtime rejects outcomes outside the declared union.
                 ctx.finalize("invalid");
             },
             { binary },
@@ -256,7 +283,6 @@ test("invalid explicit outcome cannot prevent automatic finalization", async () 
 });
 
 test("native finalize transport also returns its first report on duplicate calls", async () => {
-    const { finalizeRecordings } = require("@zigai/termtrace");
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "task04-native-finalize-"));
     const rec = await new Termtrace(binary, root).record(command);
     await rec.screen().waitForText("READY", 5000);
@@ -278,7 +304,7 @@ test("native finalize transport also returns its first report on duplicate calls
 });
 
 test("partial launch failure keeps its original error and finalizes prior sessions", async () => {
-    let rec, original;
+    let rec!: Recording, original: unknown;
     await assert.rejects(
         t.withTermtrace(
             async (ctx) => {
@@ -299,7 +325,7 @@ test("partial launch failure keeps its original error and finalizes prior sessio
             },
             { binary },
         ),
-        (error) => error === original && error.termtrace.report.retained,
+        (error: Diagnosed) => error === original && error.termtrace.report!.retained,
     );
     assert.equal(rec.isActive(), false);
     assert.ok(fs.existsSync(path.join(rec.path, "completion.json")));
@@ -307,11 +333,11 @@ test("partial launch failure keeps its original error and finalizes prior sessio
 
 test("partial deletion reports surviving paths, never deleted canonical evidence", async () => {
     assert.notEqual(
-        process.getuid(),
+        process.getuid!(),
         0,
         "permission failure conformance requires an unprivileged verifier",
     );
-    let rec, locked, root;
+    let rec!: Recording, locked: string | undefined, root!: string;
     try {
         await assert.rejects(
             t.withTermtrace(
@@ -326,11 +352,11 @@ test("partial deletion reports surviving paths, never deleted canonical evidence
                 },
                 { binary },
             ),
-            (error) => {
+            (error: Diagnosed) => {
                 assert.equal(fs.existsSync(rec.path), false);
-                assert.equal(error.termtrace.report.retained, fs.existsSync(root));
-                assert.equal(error.termtrace.report.evidence_directory, root);
-                for (const file of error.termtrace.report.verified_artifacts)
+                assert.equal(error.termtrace.report!.retained, fs.existsSync(root));
+                assert.equal(error.termtrace.report!.evidence_directory, root);
+                for (const file of error.termtrace.report!.verified_artifacts)
                     assert.ok(fs.existsSync(file));
                 return true;
             },
@@ -341,7 +367,7 @@ test("partial deletion reports surviving paths, never deleted canonical evidence
 });
 
 test("artifact preparation failure cannot leak owned sessions or stop sibling cleanup", async () => {
-    let first, second;
+    let first!: Recording, second!: Recording;
     await assert.rejects(
         t.withTermtrace(
             async (ctx) => {
@@ -356,8 +382,10 @@ test("artifact preparation failure cannot leak owned sessions or stop sibling cl
             },
             { binary },
         ),
-        (error) =>
-            error.termtrace.report.secondary_failures.some((e) => e.phase === "artifact_directory"),
+        (error: Diagnosed) =>
+            error.termtrace.report!.secondary_failures.some(
+                (e) => e.phase === "artifact_directory",
+            ),
     );
     for (const rec of [first, second]) {
         assert.equal(rec.isActive(), false);
@@ -366,7 +394,7 @@ test("artifact preparation failure cannot leak owned sessions or stop sibling cl
 });
 
 test("direct client recordings remain caller-owned and are never discarded", async () => {
-    let owned, foreign, report;
+    let owned!: Recording, foreign!: Recording, report!: FinalizationReport;
     try {
         await t.withTermtrace(
             async (ctx) => {
@@ -398,7 +426,10 @@ for (const operation of ["stop", "completion"]) {
             'printf "%s" "$PPID" > "$1"; printf "%s" $$ > "$1.child"; printf READY; while IFS= read -r line; do :; done',
             "owned-lifecycle",
         ];
-        let rec, sibling, worker, ctx;
+        let rec!: Recording,
+            sibling!: Recording,
+            worker!: Promise<unknown>,
+            ctx!: WithTermtraceContext;
         const started = performance.now();
         try {
             await assert.rejects(
@@ -435,7 +466,7 @@ for (const operation of ["stop", "completion"]) {
             await Promise.allSettled([worker]);
             assert.equal(rec.isActive(), false);
             assert.equal(sibling.isActive(), false);
-            assert.ok(ctx.report.retained);
+            assert.ok(ctx.report!.retained);
             assert.ok(fs.existsSync(path.join(sibling.path, "completion.json")));
             for (const name of ["actor", "actor.child", "sibling", "sibling.child"]) {
                 const pid = Number(fs.readFileSync(path.join(pidRoot, name), "utf8"));
@@ -455,15 +486,15 @@ for (const operation of ["stop", "completion"]) {
 for (const [name, child, fatal] of [
     ["spawn_failed", ["/termtrace-task04-no-such-child"], true],
     ["exit7", ["/bin/sh", "-c", "exit 7"], false],
-]) {
+] as const) {
     test(`recorder completion ${name} is classified truthfully`, async () => {
-        let ctx;
+        let ctx!: WithTermtraceContext;
         const promise = t.withTermtrace(
             async (context) => {
                 ctx = context;
-                const rec = await ctx.record(child, 3, 20);
+                const rec = await ctx.record([...child], 3, 20);
                 const completion = await rec.waitForCompletion(5000);
-                if (fatal) assert.equal(completion.failure.code, "spawn_failed");
+                if (fatal) assert.equal(completion.failure!.code, "spawn_failed");
                 else {
                     assert.equal(completion.exit_code, 7);
                     assert.equal(completion.failure, null);
@@ -474,17 +505,17 @@ for (const [name, child, fatal] of [
         if (fatal) {
             await assert.rejects(
                 promise,
-                (error) =>
+                (error: AggregateError & Diagnosed) =>
                     error instanceof AggregateError &&
-                    error.termtrace.report.secondary_failures.some(
+                    error.termtrace.report!.secondary_failures.some(
                         (f) => f.phase === "session_failure" && f.message.includes("spawn_failed"),
                     ),
             );
-            assert.ok(ctx.report.retained);
+            assert.ok(ctx.report!.retained);
         } else {
             await promise;
-            assert.equal(ctx.report.retained, false);
-            assert.deepEqual(ctx.report.secondary_failures, []);
+            assert.equal(ctx.report!.retained, false);
+            assert.deepEqual(ctx.report!.secondary_failures, []);
         }
     });
 }
@@ -498,22 +529,25 @@ test("acknowledged stop wait zero keeps Applied and restores the original handle
     ]);
     try {
         await rec.screen().waitForText("READY", 5000);
-        await assert.rejects(rec.waitForCompletion(0), (error) => {
+        await assert.rejects(rec.waitForCompletion(0), (error: TermtraceError) => {
             assert.equal(error.kind, "engine");
             assert.deepEqual(error.effect, { kind: "not_applied" });
             assert.equal(error.retry, "new_request");
             return true;
         });
-        const requestId = require("node:crypto").randomUUID();
-        await assert.rejects(rec.requestStop({ requestId, waitMs: 0 }), (error) => {
-            assert.equal(error.kind, "engine");
-            assert.equal(error.code, "engine");
-            assert.deepEqual(error.effect, { kind: "applied" });
-            assert.equal(error.retry, "do_not_retry");
-            assert.equal(error.request_id, requestId);
-            assert.equal(error.details, null);
-            return true;
-        });
+        const requestId = crypto.randomUUID();
+        await assert.rejects(
+            rec.requestStop({ requestId, waitMs: 0 }),
+            (error: MutationFailure) => {
+                assert.equal(error.kind, "engine");
+                assert.equal(error.code, "engine");
+                assert.deepEqual(error.effect, { kind: "applied" });
+                assert.equal(error.retry, "do_not_retry");
+                assert.equal(error.request_id, requestId);
+                assert.equal(error.details, null);
+                return true;
+            },
+        );
         assert.equal(rec.isActive(), true, "completion failure restores the original handle");
         const completion = await rec.waitForCompletion(5000);
         assert.equal(completion.failure, null);
@@ -523,3 +557,76 @@ test("acknowledged stop wait zero keeps Applied and restores the original handle
         if (rec.isActive()) rec.forceClose();
     }
 });
+
+test("ESM named imports: action -> presented observation -> shared assertion", async () => {
+    await withTermtrace(
+        async ({ record }) => {
+            const rec = await record(
+                [
+                    "/bin/sh",
+                    "-c",
+                    'printf READY; while IFS= read -r line; do printf "INPUT:<%s>" "$line"; done',
+                ],
+                30,
+                96,
+            );
+            await rec.screen().waitForText("READY", 5000);
+            const action = await rec
+                .actions()
+                .sendText("esm\n")
+                .untilScreen("INPUT:<esm>", 5000)
+                .run();
+            assertScreenText(action.frame!, "INPUT:<esm>");
+            assert.deepEqual(JSON.parse(normalizedSnapshot(action.frame!)).geometry, {
+                cols: 96,
+                rows: 30,
+            });
+        },
+        { binary },
+    );
+});
+
+// Compile-time API checks: tsc verifies these; the test runner never calls them.
+async function consumer(frame: Frame, query: QueryResult, selected: ScreenMatch): Promise<void> {
+    t.assertScreenText(frame, "READY");
+    t.assertCount(query, 1);
+    t.assertExists(query);
+    t.assertNotExists(query);
+    t.assertCursor(frame, frame.cursor);
+    t.assertNoWrappedRows(frame);
+    t.assertNoPresentedTransient(frame);
+    t.assertNeutralRegion(frame, { top: 0, left: 0, right: 1, bottom: 1 });
+    t.assertMatchText(selected, "READY");
+    t.assertMatchStyle(selected, { bold: true });
+    t.assertSnapshotFile(frame, "/tmp/snapshot", { profile: "spans", update: false });
+    t.assertMaskedSnapshotFile(frame, "/tmp/masked", { profile: "cells", mask_regions: [] }, true);
+    const text: string = t.normalizedSnapshot(frame, { profile: "text" });
+    const masked: string = t.maskedSnapshot(frame, { mask_regions: [] });
+    t.assertNot(() => t.assertScreenText(frame, "ABSENT"));
+    const report: FinalizationReport = await t.withTermtrace(
+        async (ctx) => {
+            const rec = await ctx.record(["/bin/sh"]);
+            const result = await rec.actions().sendText("x").run();
+            if (result.frame) t.assertScreenText(result.frame, "x");
+            return ctx.finalize("passed");
+        },
+        { evidencePolicy: "manual", finalizationTimeoutMs: 2500 },
+    );
+    const failure = new t.ExpectationMismatchError("mismatch");
+    const truncated: boolean = failure.truncated;
+    // @ts-expect-error Exact captured frames, not strings or arbitrary summaries.
+    t.assertScreenText("READY", "READY");
+    // @ts-expect-error Snapshot profiles use the generated Rust vocabulary.
+    t.maskedSnapshot(frame, { profile: "unknown" });
+    // @ts-expect-error Wide cursor facts stay optional integers, not strings.
+    t.assertCursor(frame, { ...frame.cursor, row: "0" });
+    // @ts-expect-error Query assertions require captured QueryResult, never a lazy locator/string.
+    t.assertCount("READY", 1);
+    // @ts-expect-error Updates require boolean opt-in.
+    t.assertSnapshotFile(frame, "/tmp/baseline", { update: "yes" });
+    void text;
+    void masked;
+    void report;
+    void truncated;
+}
+void consumer;

@@ -17,12 +17,16 @@
     "dtsHeaderFile": "dts-header.d.ts"
   },
   "scripts": {
-    "build": "napi build --release",
-    "build:debug": "napi build",
-    "test": "node --test test/*.test.js"
+    "build": "napi build --release && tsc",
+    "build:debug": "napi build && tsc",
+    "compile": "tsc",
+    "typecheck": "tsc && tsc -p test",
+    "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
-    "@napi-rs/cli": "^3.10.12"
+    "@napi-rs/cli": "^3.10.12",
+    "@types/node": "~22.19.21",
+    "typescript": "7.0.2"
   },
   "license": "MIT",
   "engines": {
@@ -37,7 +41,9 @@
     "edit.js",
     "edit.d.ts",
     "locator.js",
+    "locator.d.ts",
     "original.js",
+    "original.d.ts",
     "testing.js",
     "testing.d.ts"
   ],

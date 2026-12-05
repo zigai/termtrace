@@ -1,12 +1,23 @@
-"use strict";
+import type * as Native from "./index";
+
+type NativeRecordOriginal = (
+    this: Native.Termtrace,
+    command: string[],
+    options: Native.OriginalLaunchOptions,
+    cancel: Native.CancelToken,
+) => Promise<Native.OriginalRecording>;
 
 // AbortSignal startup cancellation for original recordings.
-function install(binding) {
-    const { Termtrace, OriginalRecording, CancelToken } = binding;
-    const nativeRecordOriginal = Termtrace.prototype.recordOriginal;
+export function install(binding: typeof Native): void {
+    const { Termtrace, CancelToken } = binding;
+    const nativeRecordOriginal = Termtrace.prototype.recordOriginal as NativeRecordOriginal;
 
-    Termtrace.prototype.recordOriginal = async function recordOriginal(command, options) {
-        const { signal, cancel, ...launch } = options ?? {};
+    Termtrace.prototype.recordOriginal = async function recordOriginal(
+        this: Native.Termtrace,
+        command: string[],
+        options?: Native.RecordOriginalOptions | null,
+    ) {
+        const { signal, cancel, ...launch }: Native.RecordOriginalOptions = options ?? {};
         if (signal !== undefined && !(signal instanceof AbortSignal)) {
             throw new TypeError("signal must be an AbortSignal");
         }
@@ -30,5 +41,3 @@ function install(binding) {
         }
     };
 }
-
-module.exports = { install };

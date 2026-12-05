@@ -1,25 +1,31 @@
 // Native Ghostty replay screenshots and videos of completed sessions.
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
 
-const { Termtrace, Edit, select } = require("@zigai/termtrace");
+import termtrace from "@zigai/termtrace";
+import type {
+    ArtifactProvenancePresentationOutput,
+    PresentationSourceNative,
+} from "@zigai/termtrace";
+
+const { Termtrace, Edit, select } = termtrace;
 
 const binary = process.env.TERMTRACE_BIN
     ? path.resolve(process.env.TERMTRACE_BIN)
-    : path.resolve(__dirname, "../../../../target/debug/termtrace");
+    : path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
 const SCRIPT = "printf FIRST; sleep 0.5; printf ' SECOND'; IFS= read -r line";
 
-function root(t) {
+function root(t: TestContext) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "node-native-replay-"));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     return directory;
 }
 
-function pngSize(file) {
+function pngSize(file: string) {
     const header = fs.readFileSync(file).subarray(0, 24);
     assert.deepEqual(
         header.subarray(0, 8),
@@ -28,7 +34,7 @@ function pngSize(file) {
     return [header.readUInt32BE(16), header.readUInt32BE(20)];
 }
 
-async function completed(directory) {
+async function completed(directory: string) {
     const client = new Termtrace(binary, path.join(directory, "sessions"));
     const rec = await client.launch(["/bin/sh", "-c", SCRIPT], { cols: 30, rows: 6 });
     try {
@@ -59,23 +65,27 @@ test("a screenshot captures the selected state as native pixels", async (t) => {
     for (const [capture, state] of [
         [selected, first],
         [latest, second],
-    ]) {
-        const manifest = JSON.parse(
-            fs.readFileSync(path.join(capture.directory, "manifest.json"), "utf8"),
-        );
+    ] as const) {
+        // Captures under a UTF-8 temporary directory come back as strings.
+        const directory = capture.directory as string;
+        const screenshot = capture.screenshot as string;
+        const manifest = JSON.parse(fs.readFileSync(path.join(directory, "manifest.json"), "utf8"));
         assert.equal(capture.video ?? null, null);
         assert.equal(manifest.capture_kind, "screenshot");
         assert.equal(manifest.guarantee_level, "native_capture_environment");
         assert.match(manifest.ghostty_version, /^Ghostty/);
         assert.equal(manifest.selected_state_hash, state);
         assert.deepEqual([manifest.geometry_report.cols, manifest.geometry_report.rows], [30, 6]);
-        assert.deepEqual(pngSize(capture.screenshot), [manifest.width, manifest.height]);
+        assert.deepEqual(pngSize(screenshot), [manifest.width, manifest.height]);
         const image = manifest.members.find(
-            (member) => member.relationship === "native_final_frame",
+            (member: { relationship: string }) => member.relationship === "native_final_frame",
         );
-        assert.equal(path.join(capture.directory, image.path), capture.screenshot);
+        assert.equal(path.join(directory, image.path), screenshot);
     }
-    assert.notDeepEqual(fs.readFileSync(selected.screenshot), fs.readFileSync(latest.screenshot));
+    assert.notDeepEqual(
+        fs.readFileSync(selected.screenshot as string),
+        fs.readFileSync(latest.screenshot as string),
+    );
 });
 
 test("a screenshot never replaces an existing destination", async (t) => {
@@ -111,7 +121,10 @@ test("the native renderer replays the session into a native video", async (t) =>
         sidecar: true,
     });
 
-    assert.equal(render.artifact.provenance.source_kind, "native_replay");
+    assert.equal(
+        (render.artifact!.provenance as ArtifactProvenancePresentationOutput).source_kind,
+        "native_replay",
+    );
     assert.equal(render.plan.source.kind, "native");
     const probed = JSON.parse(
         execFileSync(
@@ -134,7 +147,13 @@ test("the native renderer replays the session into a native video", async (t) =>
     assert.equal(probed.streams[0].codec_name, "vp9");
     assert.ok(Number(probed.streams[0].nb_read_frames) > 0);
     const capture = JSON.parse(
-        fs.readFileSync(path.join(path.dirname(render.plan.source.video), "manifest.json"), "utf8"),
+        fs.readFileSync(
+            path.join(
+                path.dirname((render.plan.source as PresentationSourceNative).video),
+                "manifest.json",
+            ),
+            "utf8",
+        ),
     );
     assert.equal(capture.capture_kind, "video");
     assert.equal(capture.guarantee_level, "native_capture_environment");

@@ -1,15 +1,18 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
-const crypto = require("node:crypto");
-const { Termtrace, Events } = require("@zigai/termtrace");
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import termtrace from "@zigai/termtrace";
+
+const { Termtrace, Events } = termtrace;
 const binary =
-    process.env.TERMTRACE_BIN || path.resolve(__dirname, "../../../../target/debug/termtrace");
-const join = (base, name) =>
+    process.env.TERMTRACE_BIN ||
+    path.resolve(import.meta.dirname, "../../../../target/debug/termtrace");
+const join = (base: string | Uint8Array, name: string | Uint8Array) =>
     Buffer.concat([Buffer.from(base), Buffer.from("/"), Buffer.from(name)]);
-function copyTree(source, destination) {
+function copyTree(source: Buffer, destination: Buffer): void {
     fs.mkdirSync(destination, { mode: 0o700 });
     for (const entry of fs.readdirSync(source, { encoding: "buffer", withFileTypes: true })) {
         const from = join(source, entry.name),
@@ -18,8 +21,8 @@ function copyTree(source, destination) {
         else fs.copyFileSync(from, to);
     }
 }
-function hashes(root, prefix = Buffer.alloc(0)) {
-    const result = {};
+function hashes(root: Buffer, prefix = Buffer.alloc(0)): Record<string, string> {
+    const result: Record<string, string> = {};
     for (const entry of fs.readdirSync(root, { encoding: "buffer", withFileTypes: true })) {
         const relative = Buffer.concat([prefix, entry.name]);
         const member = join(root, entry.name);
@@ -33,7 +36,7 @@ function hashes(root, prefix = Buffer.alloc(0)) {
     }
     return result;
 }
-function assertPath(value, expected) {
+function assertPath(value: string | { base64: string }, expected: Buffer): void {
     const bytes =
         typeof value === "string" ? Buffer.from(value) : Buffer.from(value.base64, "base64");
     assert.deepEqual(bytes, expected);
