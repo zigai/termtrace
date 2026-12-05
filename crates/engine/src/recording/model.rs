@@ -6,12 +6,14 @@ use super::{
 };
 use crate::analysis::profile::ResolvedGhosttyProfile;
 use crate::Result;
+use nix::{errno::Errno, unistd::write as fd_write};
 use portable_pty::{Child, MasterPty, PtySize};
 use std::{
     ffi::OsString,
     io::{Read, Write},
+    os::fd::OwnedFd,
     path::PathBuf,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::Instant,
 };
 use termtrace_evidence::event_log::DurabilityPolicy;
@@ -145,6 +147,8 @@ pub(super) enum RuntimeMessage {
     },
     OutputClosed,
     ReadFailed(String),
+    /// PTY output waits in the inbox's output queue.
+    OutputQueued,
     Input(Vec<u8>),
     InputFailed(String),
     TerminalInputClosed,
@@ -154,8 +158,8 @@ pub(super) enum RuntimeMessage {
     /// A child of the recorder changed state; the recorded child may be reapable.
     ChildStateChanged,
     Control {
-        request: ControlRequest,
-        response: mpsc::SyncSender<ControlResponse>,
+        request: Box<ControlRequest>,
+        response: ResponseSender,
     },
     ControlDisconnected(uuid::Uuid),
     ControlServerFailed(String),
@@ -166,6 +170,57 @@ pub(super) enum RuntimeMessage {
         request_id: uuid::Uuid,
         dispatch: Dispatch,
     },
+}
+
+/// The requester stopped waiting for its response.
+#[derive(Debug)]
+pub(in crate::recording) struct ResponseUndelivered;
+
+/// Reply path for one control request, waking the control server once a response is queued.
+pub(in crate::recording) struct ResponseSender {
+    response: mpsc::SyncSender<ControlResponse>,
+    wake: Option<Arc<OwnedFd>>,
+}
+
+impl ResponseSender {
+    pub(in crate::recording) const fn new(
+        response: mpsc::SyncSender<ControlResponse>,
+        wake: Arc<OwnedFd>,
+    ) -> Self {
+        return Self {
+            response,
+            wake: Some(wake),
+        };
+    }
+
+    pub(in crate::recording) fn send(
+        &self,
+        response: ControlResponse,
+    ) -> Result<(), ResponseUndelivered> {
+        self.response
+            .send(response)
+            .map_err(|_undelivered| return ResponseUndelivered)?;
+
+        if let Some(wake) = &self.wake {
+            // A full nonblocking pipe already holds a pending wake-up.
+            match fd_write(wake.as_ref(), b"x") {
+                Ok(_) | Err(Errno::EAGAIN | Errno::EPIPE) => {}
+                Err(error) => tracing::warn!(%error, "could not wake the control server"),
+            }
+        }
+
+        return Ok(());
+    }
+}
+
+#[cfg(test)]
+impl From<mpsc::SyncSender<ControlResponse>> for ResponseSender {
+    fn from(response: mpsc::SyncSender<ControlResponse>) -> Self {
+        return Self {
+            response,
+            wake: None,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

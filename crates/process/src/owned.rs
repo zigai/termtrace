@@ -10,6 +10,7 @@ use crate::{poll::poll, ProcessIdentity, SupervisedChild};
 use std::{
     ffi::OsStr,
     io,
+    os::unix::process::parent_id,
     path::Path,
     process::{Command, ExitStatus},
     sync::atomic::{AtomicBool, Ordering},
@@ -61,9 +62,9 @@ pub fn supervise(
     command: &mut Command,
     cancelled: &AtomicBool,
 ) -> io::Result<Option<ExitStatus>> {
-    if !owner.is_running() {
+    let Some(owner) = OwnerWatch::start(owner) else {
         return Ok(None);
-    }
+    };
 
     let mut child = SupervisedChild::spawn(command)?;
     let outcome = poll(OWNER_POLL_INTERVAL, || {
@@ -82,9 +83,44 @@ pub fn supervise(
     return outcome;
 }
 
+#[derive(Clone, Copy)]
+enum OwnerWatch {
+    // A process reparents its children as it exits, before it becomes a zombie, so an
+    // unchanged parent PID proves the owner runs without reading `/proc` every poll.
+    Parent(u32),
+    Identity(ProcessIdentity),
+}
+
+impl OwnerWatch {
+    fn start(owner: ProcessIdentity) -> Option<Self> {
+        if !owner.is_running() {
+            return None;
+        }
+
+        // Read after the identity check: a parent that still has the owner's PID then
+        // cannot be a later process reusing it.
+        if parent_id() == owner.pid {
+            return Some(Self::Parent(owner.pid));
+        }
+        return Some(Self::Identity(owner));
+    }
+
+    fn is_running(self) -> bool {
+        return match self {
+            Self::Parent(pid) => parent_id() == pid,
+            Self::Identity(owner) => owner.is_running(),
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::poll_until;
+    use std::{convert::Infallible, env, fs, time::Instant};
+    use tempfile::TempDir;
+
+    const OWNED_PID_FILE: &str = "OWNED_TEST_PID_FILE";
 
     #[test]
     fn helper_invocation_names_the_calling_process() {
@@ -130,5 +166,52 @@ mod tests {
         )
         .expect("supervise");
         assert_eq!(status.and_then(|status| return status.code()), Some(3));
+    }
+
+    #[test]
+    fn supervision_stops_when_the_parent_owner_exits() {
+        if let Some(pid_file) = env::var_os(OWNED_PID_FILE) {
+            // The re-executed helper: its parent shell is the owner.
+            let owner = ProcessIdentity::of(parent_id()).expect("owner identity");
+            let status = supervise(
+                owner,
+                Command::new("/bin/sh")
+                    .args(["-c", "echo $$ > \"$0\"; exec sleep 60"])
+                    .arg(pid_file),
+                &AtomicBool::new(false),
+            )
+            .expect("supervise");
+            assert_eq!(status, None);
+            return;
+        }
+
+        let temporary = TempDir::new().expect("temporary directory");
+        let pid_file = temporary.path().join("pid");
+        let helper = env::current_exe().expect("test executable");
+        let script = "\"$0\" --exact owned::tests::supervision_stops_when_the_parent_owner_exits \
+                      >/dev/null 2>&1 & while [ ! -s \"$1\" ]; do sleep 0.01; done";
+
+        let owner = Command::new("/bin/sh")
+            .args([OsStr::new("-c"), OsStr::new(script), helper.as_os_str()])
+            .arg(&pid_file)
+            .env(OWNED_PID_FILE, &pid_file)
+            .status()
+            .expect("owner shell");
+        assert!(owner.success());
+
+        let supervised = fs::read_to_string(&pid_file)
+            .expect("supervised pid")
+            .trim()
+            .parse::<u32>()
+            .expect("numeric pid");
+
+        let gone = poll_until(
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(5),
+            || {
+                return Ok::<_, Infallible>(ProcessIdentity::of(supervised).is_err().then_some(()));
+            },
+        );
+        assert_eq!(gone, Ok(Some(())), "supervised command outlived its owner");
     }
 }

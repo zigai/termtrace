@@ -2,6 +2,7 @@
 
 use super::{
     actor::SessionActor,
+    inbox::RuntimeInbox,
     model::RuntimeMessage,
     process::host_signal,
     termination::{DESCENDANT_DRAIN_TIMEOUT, HOST_SIGNAL_GRACE_PERIOD},
@@ -10,7 +11,8 @@ use crate::Error;
 use std::{
     io::Write as _,
     mem::take,
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::mpsc::RecvTimeoutError,
+    thread,
     time::{Duration, Instant},
 };
 use termtrace_evidence::{artifact::write_secure, event_log::CanonicalBoundary};
@@ -19,6 +21,8 @@ use termtrace_model::protocol::{
     mutation::MutationEffect,
 };
 use termtrace_model::{execution::event::Event, value::ByteString};
+
+const DISCONNECTED_CHILD_POLL: Duration = Duration::from_millis(20);
 
 #[derive(serde::Serialize)]
 struct RecordingHealth {
@@ -38,7 +42,7 @@ struct RecordingHealth {
 /// No further agent mutations are admitted after the original recording error.
 pub(super) fn preserve_terminal(
     actor: &mut SessionActor<'_>,
-    receiver: &Receiver<RuntimeMessage>,
+    receiver: &RuntimeInbox,
     error: &Error,
 ) {
     tracing::error!(%error, "recording degraded; preserving the interactive application");
@@ -92,7 +96,12 @@ pub(super) fn preserve_terminal(
     let mut signal_deadline = actor.termination.signal_kill_deadline();
 
     loop {
-        let message = match receiver.recv_timeout(Duration::from_millis(20)) {
+        let deadline = if child_exited {
+            Some(*exited_at.get_or_insert_with(Instant::now) + DESCENDANT_DRAIN_TIMEOUT)
+        } else {
+            signal_deadline
+        };
+        let message = match receiver.recv(deadline) {
             Ok(RuntimeMessage::TerminalInputClosed) => {
                 Ok(RuntimeMessage::HostSignal(ProcessSignal::Hangup))
             }
@@ -156,7 +165,12 @@ pub(super) fn preserve_terminal(
             Ok(RuntimeMessage::OutputClosed | RuntimeMessage::ReadFailed(_)) => {
                 output_closed = true;
             }
-            Err(RecvTimeoutError::Disconnected) => output_closed = true,
+            Err(RecvTimeoutError::Disconnected) => {
+                output_closed = true;
+
+                // Nothing can wake a closed inbox, so poll for the child's exit instead.
+                thread::sleep(DISCONNECTED_CHILD_POLL);
+            }
             Ok(
                 RuntimeMessage::InputFailed(_)
                 | RuntimeMessage::ControlDisconnected(_)
@@ -165,6 +179,7 @@ pub(super) fn preserve_terminal(
                 | RuntimeMessage::ControlServerStopped
                 | RuntimeMessage::ChildStateChanged
                 | RuntimeMessage::TerminalInputClosed
+                | RuntimeMessage::OutputQueued
                 | RuntimeMessage::OuterResizeReply { .. },
             )
             | Err(RecvTimeoutError::Timeout) => {}

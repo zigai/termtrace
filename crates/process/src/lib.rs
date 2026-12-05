@@ -17,4 +17,4 @@ pub use group::ProcessGroup;
 pub use identity::{ProcessIdentity, ProcessImage};
 pub use lock::ExclusiveLock;
 pub use path::{executables_on_path, find_executable, is_executable};
-pub use poll::poll_until;
+pub use poll::{poll_until, poll_until_backoff};

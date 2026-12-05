@@ -146,9 +146,13 @@ pub(super) fn evaluate_action_postcondition(
             let reacted = waiting.matching_state.is_some()
                 || &state_hash != baseline
                 || output_bytes > waiting.action.baseline_output_bytes;
+
+            let (_, skipped) = waiting
+                .verdict
+                .evaluate(live.presented_position, || return true);
             match &waiting.matching_state {
                 _ if !reacted => {}
-                Some((prior_hash, _)) if prior_hash == &state_hash => {}
+                Some((prior_hash, _)) if prior_hash == &state_hash && !skipped => {}
                 _ => waiting.matching_state = Some((state_hash.clone(), now)),
             }
 
@@ -214,35 +218,23 @@ pub(super) fn evaluate_action_postcondition(
             stable_for_ns,
         } => {
             let state_hash = presented_state_hash(live)?;
-            let (found, matched) = waiting.action.text_baseline.as_ref().map_or_else(
-                || {
-                    let (match_text, row_starts) = screen_match_text(&live.presented);
-                    let found = predicate
-                        .text_matches(&match_text)
-                        .and_then(|matches| return matches.last().cloned())
-                        .and_then(|matched| {
-                            let (_, row) = row_starts
-                                .iter()
-                                .rev()
-                                .find(|(start, _)| return *start <= matched.start)?;
+            let text_baseline = waiting.action.text_baseline.as_ref();
+            let (matched, skipped) = waiting.verdict.evaluate(live.presented_position, || {
+                if let Some(baseline) = text_baseline {
+                    return baseline.new_match(&live.presented, predicate).is_some();
+                }
 
-                            return Some(TextMatch {
-                                row: *row,
-                                text: match_text.get(matched)?.to_owned(),
-                            });
-                        });
-                    let matched = predicate.matches(&live.presented, &match_text, &state_hash);
-                    return (found, matched);
-                },
-                |baseline| {
-                    let found = baseline.new_match(&live.presented, predicate);
-                    let matched = found.is_some();
-                    return (found, matched);
-                },
-            );
+                let match_text = if predicate.needs_viewport_text() {
+                    screen_match_text(&live.presented).0
+                } else {
+                    String::new()
+                };
+
+                return predicate.matches(&live.presented, &match_text, &state_hash);
+            });
             match &waiting.matching_state {
                 _ if !matched => waiting.matching_state = None,
-                Some((prior, _)) if prior == &state_hash => {}
+                Some((prior, _)) if prior == &state_hash && !skipped => {}
                 _ => waiting.matching_state = Some((state_hash.clone(), now)),
             }
 
@@ -257,6 +249,30 @@ pub(super) fn evaluate_action_postcondition(
             }
 
             let accepted = settled || (matched && child_completed);
+            let found = if accepted {
+                text_baseline.map_or_else(
+                    || {
+                        let (match_text, row_starts) = screen_match_text(&live.presented);
+                        return predicate
+                            .text_matches(&match_text)
+                            .and_then(|matches| return matches.last().cloned())
+                            .and_then(|matched| {
+                                let (_, row) = row_starts
+                                    .iter()
+                                    .rev()
+                                    .find(|(start, _)| return *start <= matched.start)?;
+
+                                return Some(TextMatch {
+                                    row: *row,
+                                    text: match_text.get(matched)?.to_owned(),
+                                });
+                            });
+                    },
+                    |baseline| return baseline.new_match(&live.presented, predicate),
+                )
+            } else {
+                None
+            };
             let quality = if accepted && *stable_for_ns > 0 {
                 ScreenPostconditionQuality::Matched
             } else if accepted {
@@ -294,13 +310,8 @@ pub(super) fn evaluate_action_postcondition(
             Ok(Some(ActionPostconditionResult::Screen {
                 matched: accepted,
                 quality,
-                matched_row: found
-                    .as_ref()
-                    .filter(|_| return accepted)
-                    .map(|found| return found.row),
-                matched_text: found
-                    .filter(|_| return accepted)
-                    .map(|found| return found.text),
+                matched_row: found.as_ref().map(|found| return found.row),
+                matched_text: found.map(|found| return found.text),
                 state_hash,
                 frame,
             }))

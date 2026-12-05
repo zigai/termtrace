@@ -1,11 +1,11 @@
 use super::{
     action, actor_boundaries, admitted_postcondition, control_error_code, control_error_message,
-    control_error_response, control_rejected, deliver_response, is_lowercase_blake3_hex, mpsc,
+    control_error_response, control_rejected, deliver_response, is_lowercase_blake3_hex,
     mutation_failure_effect, presented_state_hash, reaction_window, screen_frame_error,
     terminal_error, validate_screen_region, AdmittedAction, ControlCommand, ControlErrorDetails,
-    ControlRequest, ControlResponse, ControlResult, Duration, Error, InputSequenceExecution,
-    Instant, MutationEffect, PendingInputSequence, Result, ScreenWaiter, SessionActor,
-    WaiterReaction, CONTROL_PROTOCOL_VERSION, MAX_SCREEN_WAITERS,
+    ControlRequest, ControlResponse, ControlResult, Duration, Error, FrameVerdict,
+    InputSequenceExecution, Instant, MutationEffect, PendingInputSequence, ResponseSender, Result,
+    ScreenWaiter, SessionActor, WaiterReaction, CONTROL_PROTOCOL_VERSION, MAX_SCREEN_WAITERS,
 };
 use termtrace_model::protocol::control::{is_text_match, typed_text, TextMatchBaseline};
 
@@ -13,7 +13,7 @@ impl SessionActor<'_> {
     pub(in crate::recording) fn handle_control_request(
         &mut self,
         request: ControlRequest,
-        response_sender: mpsc::SyncSender<ControlResponse>,
+        response_sender: ResponseSender,
     ) -> Result<()> {
         let read_only = !request.command.is_mutation();
 
@@ -142,6 +142,7 @@ impl SessionActor<'_> {
                 deadline: Instant::now() + Duration::from_nanos(*timeout_ns),
                 matching_state: None,
                 reaction: None,
+                verdict: FrameVerdict::default(),
                 projection: *projection,
                 response: response_sender,
             });
@@ -205,6 +206,7 @@ impl SessionActor<'_> {
                 deadline: now + Duration::from_nanos(*timeout_ns),
                 matching_state: None,
                 reaction,
+                verdict: FrameVerdict::default(),
                 projection: *projection,
                 response: response_sender,
             });
@@ -224,12 +226,19 @@ impl SessionActor<'_> {
         }
 
         let event_start_seq = self.event_log.next_seq();
-        let current_state_hash = presented_state_hash(&self.live)?;
         let guard = request.expected_presented_state_hash.as_deref();
-        let stale = guard.is_some_and(|hash| {
-            return is_lowercase_blake3_hex(hash) && hash != current_state_hash;
-        });
         let invalid_guard = guard.is_some_and(|hash| return !is_lowercase_blake3_hex(hash));
+        let current_state_hash = if (guard.is_some() && !invalid_guard)
+            || matches!(request.command, ControlCommand::Act { .. })
+        {
+            Some(self.fresh_presented_state_hash()?)
+        } else {
+            None
+        };
+
+        let stale = guard
+            .zip(current_state_hash.as_deref())
+            .is_some_and(|(hash, current)| return !invalid_guard && hash != current);
 
         if !invalid_guard && !stale {
             if stopping {
@@ -287,10 +296,17 @@ impl SessionActor<'_> {
                         )
                         .map_err(Error::ScreenFrame)?;
 
+                        let baseline_state_hash = current_state_hash.clone().ok_or_else(|| {
+                            return terminal_error(
+                                "admit action",
+                                "missing presented-state baseline",
+                            );
+                        })?;
+
                         return Ok(AdmittedAction {
                             postcondition,
                             projection: *projection,
-                            baseline_state_hash: current_state_hash.clone(),
+                            baseline_state_hash,
                             baseline_output_bytes: self.progress.output_bytes,
                             text_baseline,
                         });
@@ -333,7 +349,10 @@ impl SessionActor<'_> {
                             Error::ScreenFrame(error) => screen_frame_error(
                                 request.request_id,
                                 error,
-                                current_state_hash,
+                                match current_state_hash {
+                                    Some(hash) => hash,
+                                    None => self.fresh_presented_state_hash()?,
+                                },
                                 &self.event_log,
                                 "action_admission",
                                 MutationEffect::NotApplied,
@@ -393,7 +412,8 @@ impl SessionActor<'_> {
             Err(Error::ControlRejected {
                 code: "stale_observation".to_owned(),
                 message: format!(
-                    "presented state changed; current state hash is {current_state_hash}"
+                    "presented state changed; current state hash is {}",
+                    current_state_hash.as_deref().unwrap_or_default()
                 ),
             })
         } else if read_only {
@@ -413,41 +433,65 @@ impl SessionActor<'_> {
             _ => MutationEffect::NotApplied,
         };
 
-        let response = match (&outcome, stale) {
-            (Err(Error::ControlRejected { code, message }), true) => ControlResponse {
-                version: CONTROL_PROTOCOL_VERSION,
-                request_id: request.request_id,
-                result: ControlResult::Error {
-                    code: code.clone(),
-                    message: message.clone(),
-                    effect,
-                    details: Some(ControlErrorDetails {
-                        current_presented_state_hash: current_state_hash,
-                        boundaries: actor_boundaries(&self.event_log),
-                        scope: "actor_processed_presented_output".to_owned(),
-                        input_sequence: None,
-                        screen_frame: None,
-                    }),
+        let (response, failure) = match (outcome, stale) {
+            (Err(Error::ControlRejected { code, message }), true) => (
+                ControlResponse {
+                    version: CONTROL_PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    result: ControlResult::Error {
+                        code,
+                        message,
+                        effect,
+                        details: Some(ControlErrorDetails {
+                            current_presented_state_hash: current_state_hash.unwrap_or_default(),
+                            boundaries: actor_boundaries(&self.event_log),
+                            scope: "actor_processed_presented_output".to_owned(),
+                            input_sequence: None,
+                            screen_frame: None,
+                        }),
+                    },
                 },
-            },
-            (Ok(data), _) => ControlResponse {
-                version: CONTROL_PROTOCOL_VERSION,
-                request_id: request.request_id,
-                result: ControlResult::Ok { data: data.clone() },
-            },
-            (Err(Error::ScreenFrame(error)), _) => screen_frame_error(
-                request.request_id,
-                error,
-                current_state_hash,
-                &self.event_log,
-                "screen_frame_projection",
-                effect,
+                None,
             ),
-            (Err(error), _) => control_error_response(
-                request.request_id,
-                control_error_code(error),
-                control_error_message(error),
-                effect,
+            (Ok(data), _) => (
+                ControlResponse {
+                    version: CONTROL_PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    result: ControlResult::Ok { data },
+                },
+                None,
+            ),
+            (Err(Error::ScreenFrame(error)), _) => {
+                let current_state_hash = match current_state_hash {
+                    Some(hash) => hash,
+                    None => self.fresh_presented_state_hash()?,
+                };
+
+                (
+                    screen_frame_error(
+                        request.request_id,
+                        &error,
+                        current_state_hash,
+                        &self.event_log,
+                        "screen_frame_projection",
+                        effect,
+                    ),
+                    None,
+                )
+            }
+            (Err(error), _) => (
+                control_error_response(
+                    request.request_id,
+                    control_error_code(&error),
+                    control_error_message(&error),
+                    effect,
+                ),
+                match error {
+                    Error::ControlRejected { .. }
+                    | Error::GhosttyVt { .. }
+                    | Error::InvalidTerminalText { .. } => None,
+                    error => Some(error),
+                },
             ),
         };
 
@@ -467,17 +511,6 @@ impl SessionActor<'_> {
             tracing::warn!(request_id = %request.request_id, "control response receiver disconnected");
         }
 
-        match outcome {
-            Ok(_)
-            | Err(
-                Error::ControlRejected { .. }
-                | Error::GhosttyVt { .. }
-                | Error::InvalidTerminalText { .. }
-                | Error::ScreenFrame(_),
-            ) => {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
+        return failure.map_or(Ok(()), Err);
     }
 }

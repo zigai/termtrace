@@ -480,14 +480,16 @@ impl SessionActor<'_> {
                     ));
                 }
 
-                let semantic_state = self.live.semantic.snapshot()?;
-                if semantic_state.modes.synchronized_output {
+                if self.live.semantic.synchronized_output()? {
                     return Err(control_rejected(
                         "presentation_transaction_active",
                         "text activation is unavailable during synchronized output",
                     ));
                 }
 
+                // Outside synchronized output the refreshed presented state is the VT state.
+                self.live.ensure_presented()?;
+                let modes = &self.live.presented.modes;
                 let state_hash = presented_state_hash(&self.live)?;
                 let matches = find_text_regions(&self.live.presented, text);
                 let visible = matches
@@ -533,10 +535,9 @@ impl SessionActor<'_> {
                     .start_column
                     .saturating_add(region.end_column.saturating_sub(region.start_column + 1) / 2);
 
-                let terminal_modes_hash =
-                    mode_hash(&semantic_state.modes, "serialize activation modes")?;
+                let terminal_modes_hash = mode_hash(modes, "serialize activation modes")?;
 
-                let reporting_enabled = semantic_state.modes.values.iter().any(|mode| {
+                let reporting_enabled = modes.values.iter().any(|mode| {
                     return !mode.ansi
                         && matches!(mode.number, 9 | 1000 | 1002 | 1003)
                         && mode.enabled;

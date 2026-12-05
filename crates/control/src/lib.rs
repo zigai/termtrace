@@ -13,6 +13,6 @@ pub use phase::{
     send_or_completed, PhaseObservation, Reached,
 };
 pub use transport::{
-    control_endpoint_is_reachable, exchange, request, send_request, send_request_response,
-    wait_for_screen, ExchangeTiming,
+    control_endpoint_is_reachable, exchange, exchange_socket, request, send_request,
+    send_request_response, wait_for_screen, ExchangeTiming,
 };

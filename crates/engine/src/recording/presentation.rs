@@ -2,11 +2,14 @@
 
 use super::{input::apply_query_response, model::TerminalGeometry};
 use crate::{Error, Result};
-use std::{cell::RefCell, io::Write, mem::take};
+use std::{cell::RefCell, io::Write, mem::take, sync::Arc};
 use termtrace_evidence::event_log::EventLogWriter;
 use termtrace_model::{
     execution::event::Event,
-    terminal::{screen::row_graphemes, state::SemanticState},
+    terminal::{
+        screen::row_graphemes,
+        state::{RowState, SemanticState},
+    },
     value::ByteString,
 };
 use termtrace_terminal::{GhosttyVt, RenderHold};
@@ -124,7 +127,13 @@ impl LiveTerminal {
         // Dirty flags refer to the last Ghostty snapshot, which may not be the
         // last presented or hashed snapshot (for example during synchronized output).
         for (index, cached) in row_hashes.iter_mut().enumerate() {
-            if self.presented.grid.get(index) != presented.grid.get(index) {
+            let unchanged = match (self.presented.grid.get(index), presented.grid.get(index)) {
+                (Some(old), Some(new)) => same_row_content(old, new),
+                (None, None) => true,
+                _ => false,
+            };
+
+            if !unchanged {
                 *cached = None;
             }
         }
@@ -132,6 +141,14 @@ impl LiveTerminal {
         self.presented = presented;
         *self.cached_state_hash.get_mut() = None;
     }
+}
+
+// Ghostty's `dirty` flag is per-snapshot bookkeeping and does not affect the row hash.
+fn same_row_content(old: &RowState, new: &RowState) -> bool {
+    return old.row == new.row
+        && old.soft_wrapped == new.soft_wrapped
+        && old.wrap_continuation == new.wrap_continuation
+        && (Arc::ptr_eq(&old.cells, &new.cells) || old.cells == new.cells);
 }
 
 pub(super) fn process_semantic_output(

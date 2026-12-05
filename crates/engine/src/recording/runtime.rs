@@ -3,6 +3,7 @@
 use super::{
     actor::SessionActor,
     control::{apply_signal, PendingInputSequence, ScreenWaiter},
+    inbox::runtime_inbox,
     input::{apply, apply_resize},
     model::{RuntimeMessage, TerminalGeometry},
     outer_resize::{OuterResize, ResizeAuthority},
@@ -18,10 +19,7 @@ use std::{
     io,
     mem::{replace, take},
     path::PathBuf,
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc,
-    },
+    sync::{mpsc::RecvTimeoutError, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +27,7 @@ use termtrace_model::execution::session::RecordingFailurePolicy;
 use termtrace_model::{
     execution::event::{Event, InputDescriptor, InputKind, InputSource, LifecycleKind},
     execution::session::{ResourceLimitKind, ResourceLimitOutcome},
-    protocol::control::ProcessSignal,
+    protocol::control::{ControlCommand, ControlRequest, ProcessSignal},
     value::ByteString,
 };
 use uuid::Uuid;
@@ -55,7 +53,7 @@ pub(super) fn run(
     startup_error: Option<Error>,
     resize_authority: &ResizeAuthority,
 ) -> Result<RuntimeOutcome> {
-    let (sender, receiver) = mpsc::sync_channel::<RuntimeMessage>(64);
+    let (sender, output, receiver) = runtime_inbox(64);
     let reader = replace(&mut actor.spawned.reader, Box::new(io::empty()));
     let master_fd = actor.spawned.master.as_raw_fd();
     actor.outer_resize = match OuterResize::start(resize_authority, &sender) {
@@ -69,6 +67,7 @@ pub(super) fn run(
         reader,
         master_fd,
         &sender,
+        output,
         receiver,
         forward_stdin,
         initial_geometry,
@@ -93,20 +92,12 @@ pub(super) fn run(
         let started_at = Instant::now();
         let mut last_activity_at = Instant::now();
         let mut control_server_stopped = false;
+        // Reap once up front; later exits announce themselves through SIGCHLD.
+        let mut child_may_have_exited = true;
 
         loop {
             let deadline = actor.next_deadline(started_at, last_activity_at);
-            let received = deadline.map_or_else(
-                || {
-                    return receiver
-                        .recv()
-                        .map_err(|_disconnected| return RecvTimeoutError::Disconnected);
-                },
-                |deadline| {
-                    return receiver
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()));
-                },
-            );
+            let received = receiver.recv(deadline);
 
             actor.event_log.observe_durable();
 
@@ -116,6 +107,13 @@ pub(super) fn run(
                 Ok(RuntimeMessage::ControlServerStopped) => control_server_stopped = true,
                 Ok(message) => {
                     received_output = matches!(&message, RuntimeMessage::Output { .. });
+                    // SIGCHLD reports every exit; reaping only then avoids a wait per message.
+                    child_may_have_exited |= matches!(
+                        &message,
+                        RuntimeMessage::ChildStateChanged
+                            | RuntimeMessage::OutputClosed
+                            | RuntimeMessage::ReadFailed(_)
+                    );
 
                     if matches!(
                         &message,
@@ -144,11 +142,13 @@ pub(super) fn run(
                         ));
                     };
                     thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    child_may_have_exited = true;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => child_may_have_exited = true,
             }
 
             if !actor.termination.child_exited()
+                && replace(&mut child_may_have_exited, false)
                 && let Some(status) = actor
                     .spawned
                     .child
@@ -163,7 +163,8 @@ pub(super) fn run(
 
             let child_exited = actor.termination.child_exited();
             let output_closed = actor.termination.output_closed();
-            actor.advance_input_sequence(child_exited, output_closed)?;
+            let output_burst = actor.progress.output_pending();
+            actor.advance_input_sequence(child_exited, output_closed, output_burst)?;
             actor.expire_outer_resize(false)?;
             actor.event_log.flush_due()?;
             actor.evaluate_screen_waiters(child_exited, output_closed)?;
@@ -392,6 +393,10 @@ impl SessionActor<'_> {
     }
 
     fn mirror_bytes(&mut self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+
         if self.progress.mirror_open
             && let Err(source) = self
                 .output
@@ -454,9 +459,6 @@ impl SessionActor<'_> {
                     data
                 };
                 self.mirror_bytes(&mirrored)?;
-                if !self.screen_waiters.is_empty() || self.pending_input_sequence.is_some() {
-                    self.live.ensure_presented()?;
-                }
             }
             RuntimeMessage::OutputClosed => {
                 self.live.ensure_presented()?;
@@ -535,8 +537,11 @@ impl SessionActor<'_> {
                 )?;
             }
             RuntimeMessage::Control { request, response } => {
-                self.live.ensure_presented()?;
-                self.handle_control_request(request, response)?;
+                if inspects_presented_screen(&request) {
+                    self.live.ensure_presented()?;
+                }
+
+                self.handle_control_request(*request, response)?;
             }
             RuntimeMessage::ControlDisconnected(request_id) => {
                 if self
@@ -556,9 +561,26 @@ impl SessionActor<'_> {
             RuntimeMessage::ControlServerFailed(reason) => {
                 return Err(terminal_error("serve control socket", reason));
             }
-            RuntimeMessage::ChildStateChanged | RuntimeMessage::ControlServerStopped => {}
+            RuntimeMessage::ChildStateChanged
+            | RuntimeMessage::ControlServerStopped
+            | RuntimeMessage::OutputQueued => {}
         }
 
         return Ok(());
     }
+}
+
+// Other commands reach the presented state only on error paths, which refresh it themselves.
+const fn inspects_presented_screen(request: &ControlRequest) -> bool {
+    return request.expected_presented_state_hash.is_some()
+        || matches!(
+            request.command,
+            ControlCommand::Snapshot
+                | ControlCommand::ScreenFrame { .. }
+                | ControlCommand::WaitScreen { .. }
+                | ControlCommand::CaptureStable { .. }
+                | ControlCommand::MatchBaseline
+                | ControlCommand::Activate { .. }
+                | ControlCommand::Act { .. }
+        );
 }

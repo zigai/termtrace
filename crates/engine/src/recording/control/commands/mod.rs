@@ -6,7 +6,7 @@ use super::super::{
         apply, apply_resize, interpolate_cell, mode_hash, mouse_button_name, prepare_bytes,
         prepare_key, prepare_paste, InputSequenceExecution,
     },
-    model::TerminalGeometry,
+    model::{ResponseSender, TerminalGeometry},
     presentation::{find_text_regions, LiveTerminal},
     support::{
         actor_boundaries, control_error_response, control_rejected, deliver_response,
@@ -15,14 +15,12 @@ use super::super::{
     termination::Fact,
 };
 use super::screen::{
-    presented_state_hash, reaction_window, ScreenWaiter, WaiterReaction, MAX_SCREEN_WAITERS,
+    presented_state_hash, reaction_window, FrameVerdict, ScreenWaiter, WaiterReaction,
+    MAX_SCREEN_WAITERS,
 };
 use crate::{Error, Result};
 use nix::errno::Errno;
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use termtrace_evidence::event_log::EventLogWriter;
 use termtrace_model::terminal::screen::viewport_text;
 use termtrace_model::{

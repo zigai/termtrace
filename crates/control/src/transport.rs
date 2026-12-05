@@ -1,7 +1,7 @@
 //! Blocking client transport for the versioned live-session control protocol.
 
 use crate::{
-    phase::{observe_evidence, read_manifest},
+    phase::{observe_evidence, read_json_file},
     Error, Result,
 };
 use nix::{
@@ -14,18 +14,19 @@ use nix::{
     },
     unistd::getuid,
 };
+use serde::Deserialize;
 use std::{
     io::{Error as IoError, ErrorKind, Read as _, Write as _},
     net::Shutdown,
     os::{
-        fd::{AsFd as _, AsRawFd as _},
+        fd::{AsFd as _, AsRawFd as _, BorrowedFd},
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use termtrace_model::{
-    execution::session::SessionPhase,
+    execution::{layout::SessionLayout, session::SessionPhase},
     protocol::control::{
         is_control_frame, ControlCommand, ControlPayload, ControlRequest, ControlResponse,
         ControlResult, ScreenPredicate, CONTROL_PROTOCOL_VERSION, DEFAULT_CONTROL_RESPONSE_TIMEOUT,
@@ -36,14 +37,20 @@ use termtrace_model::{
 };
 
 const POLL_SLICE: Duration = Duration::from_secs(60);
+const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+struct ControlEndpoint {
+    control_socket: String,
+}
 
 /// Connect to the recorder's abstract control socket and authenticate its owner.
 pub(crate) fn connect_recorder(
     session: &Path,
     timing: &ExchangeTiming,
 ) -> Result<(UnixStream, UnixCredentials)> {
-    let manifest = match read_manifest(session) {
-        Ok(manifest) => manifest,
+    let endpoint: ControlEndpoint = match read_json_file(&SessionLayout::new(session).manifest()) {
+        Ok(endpoint) => endpoint,
         Err(Error::Filesystem { source, .. }) if source.kind() == ErrorKind::NotFound => {
             return Err(unavailable(
                 session,
@@ -53,6 +60,15 @@ pub(crate) fn connect_recorder(
         Err(error) => return Err(error),
     };
 
+    return connect_socket(session, &endpoint.control_socket, timing);
+}
+
+/// Connect to the abstract control socket `control_socket` and authenticate its owner.
+pub(crate) fn connect_socket(
+    session: &Path,
+    control_socket: &str,
+    timing: &ExchangeTiming,
+) -> Result<(UnixStream, UnixCredentials)> {
     let _ = timing.remaining(session, "connect", MutationEffect::NotApplied)?;
 
     let fd = socket(
@@ -63,56 +79,36 @@ pub(crate) fn connect_recorder(
     )
     .map_err(|error| return unavailable(session, IoError::from_raw_os_error(error as i32)))?;
 
-    let unix_addr =
-        UnixAddr::new_abstract(manifest.control_socket.as_bytes()).map_err(|error| {
-            return Error::InvalidProtocol {
-                reason: format!("invalid abstract control socket name: {error}"),
-            };
-        })?;
+    let unix_addr = UnixAddr::new_abstract(control_socket.as_bytes()).map_err(|error| {
+        return Error::InvalidProtocol {
+            reason: format!("invalid abstract control socket name: {error}"),
+        };
+    })?;
 
     match connect(fd.as_raw_fd(), &unix_addr) {
         Ok(()) => {}
         Err(Errno::EINPROGRESS) => {
-            let mut descriptors = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
             let timeout = timing.remaining(session, "connect", MutationEffect::NotApplied)?;
-            let deadline = Instant::now().checked_add(timeout);
 
-            loop {
-                let Some(remaining) = remaining_until(deadline) else {
-                    return Err(transport_error(
-                        session,
-                        "connect",
-                        timeout,
-                        MutationEffect::NotApplied,
-                        IoError::new(ErrorKind::TimedOut, "control connect timed out"),
-                    ));
-                };
-                let poll_timeout =
-                    PollTimeout::try_from(remaining.min(POLL_SLICE)).unwrap_or(PollTimeout::NONE);
+            wait_ready(
+                session,
+                fd.as_fd(),
+                PollFlags::POLLOUT,
+                Wait {
+                    step: "connect",
+                    timeout,
+                    deadline: Instant::now().checked_add(timeout),
+                    effect: MutationEffect::NotApplied,
+                    timed_out: "control connect timed out",
+                },
+            )?;
 
-                match poll(&mut descriptors, poll_timeout) {
-                    Ok(0) => {}
-                    Ok(_) => {
-                        let so_error = getsockopt(&fd, SocketError).map_err(|error| {
-                            return unavailable(session, IoError::from_raw_os_error(error as i32));
-                        })?;
+            let so_error = getsockopt(&fd, SocketError).map_err(|error| {
+                return unavailable(session, IoError::from_raw_os_error(error as i32));
+            })?;
 
-                        if so_error == 0 {
-                            break;
-                        }
-                        return Err(unavailable(session, IoError::from_raw_os_error(so_error)));
-                    }
-                    Err(Errno::EINTR) => {}
-                    Err(error) => {
-                        return Err(transport_error(
-                            session,
-                            "connect",
-                            remaining,
-                            MutationEffect::NotApplied,
-                            IoError::from_raw_os_error(error as i32),
-                        ));
-                    }
-                }
+            if so_error != 0 {
+                return Err(unavailable(session, IoError::from_raw_os_error(so_error)));
             }
         }
         Err(error) => {
@@ -347,6 +343,25 @@ pub fn exchange(
     return exchange_stream(session_directory, stream, request, &timing);
 }
 
+/// Exchange one request/response pair over the session's abstract control socket named
+/// `control_socket`, as published in its manifest, without reading the manifest again.
+///
+/// # Errors
+///
+/// Returns an error for connection, timeout, framing, schema, or correlation
+/// failures. Actor rejections are returned in the response envelope.
+pub fn exchange_socket(
+    session_directory: &Path,
+    control_socket: &str,
+    request: &ControlRequest,
+    timing: ExchangeTiming,
+) -> Result<ControlResponse> {
+    let timing = ExchangeTiming::Deadline(timing.into_deadline()?);
+    let (stream, _) = connect_socket(session_directory, control_socket, &timing)?;
+
+    return exchange_stream(session_directory, stream, request, &timing);
+}
+
 fn exchange_stream(
     session_directory: &Path,
     mut stream: UnixStream,
@@ -379,33 +394,43 @@ fn exchange_stream(
         MutationEffect::NotApplied,
     )?;
 
-    stream.set_nonblocking(false).map_err(|source| {
-        return transport_error(
-            session_directory,
-            "configure deadlines",
-            timeout,
-            MutationEffect::NotApplied,
-            source,
-        );
-    })?;
-    stream.set_write_timeout(Some(timeout)).map_err(|source| {
-        return transport_error(
-            session_directory,
-            "configure deadlines",
-            timeout,
-            MutationEffect::NotApplied,
-            source,
-        );
-    })?;
-    stream.write_all(&request_frame).map_err(|source| {
-        return transport_error(
-            session_directory,
-            "write request",
-            timeout,
-            unanswered,
-            source,
-        );
-    })?;
+    let write = Wait {
+        step: "write request",
+        timeout,
+        deadline: Instant::now().checked_add(timeout),
+        effect: unanswered,
+        timed_out: "control write timed out",
+    };
+
+    let mut pending = request_frame.as_slice();
+    while !pending.is_empty() {
+        match stream.write(pending) {
+            Ok(0) => {
+                return Err(transport_error(
+                    session_directory,
+                    "write request",
+                    timeout,
+                    unanswered,
+                    IoError::from(ErrorKind::WriteZero),
+                ));
+            }
+            Ok(count) => pending = pending.get(count..).unwrap_or_default(),
+            Err(source) if source.kind() == ErrorKind::Interrupted => {}
+            Err(source) if source.kind() == ErrorKind::WouldBlock => {
+                wait_ready(session_directory, stream.as_fd(), PollFlags::POLLOUT, write)?;
+            }
+            Err(source) => {
+                return Err(transport_error(
+                    session_directory,
+                    "write request",
+                    timeout,
+                    unanswered,
+                    source,
+                ));
+            }
+        }
+    }
+
     stream.shutdown(Shutdown::Write).map_err(|source| {
         return transport_error(
             session_directory,
@@ -415,42 +440,25 @@ fn exchange_stream(
             source,
         );
     })?;
-    stream.set_nonblocking(true).map_err(|source| {
-        return transport_error(
-            session_directory,
-            "configure response deadline",
-            timeout,
-            unanswered,
-            source,
-        );
-    })?;
 
     let timeout = timing.remaining(session_directory, "read response", unanswered)?;
-    let deadline = Instant::now().checked_add(timeout);
+    let read = Wait {
+        step: "read response",
+        timeout,
+        deadline: Instant::now().checked_add(timeout),
+        effect: unanswered,
+        timed_out: "control read timed out",
+    };
+
     let mut encoded = Vec::new();
-    let mut chunk = [0_u8; 8192];
+    let mut chunk = vec![0_u8; RESPONSE_CHUNK_BYTES];
 
-    loop {
-        let Some(remaining) = remaining_until(deadline) else {
-            return Err(transport_error(
-                session_directory,
-                "read response",
-                timeout,
-                unanswered,
-                IoError::new(ErrorKind::TimedOut, "control read timed out"),
-            ));
-        };
-        let poll_timeout =
-            PollTimeout::try_from(remaining.min(POLL_SLICE)).unwrap_or(PollTimeout::NONE);
+    'response: loop {
+        wait_ready(session_directory, stream.as_fd(), PollFlags::POLLIN, read)?;
 
-        let mut descriptors = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
-
-        match poll(&mut descriptors, poll_timeout) {
-            Ok(0) => {}
-            Ok(_) => match stream.read(&mut chunk) {
-                Ok(0) => {
-                    break;
-                }
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break 'response,
                 Ok(count) => {
                     let bytes = chunk.get(..count).ok_or_else(|| {
                         return Error::InvalidResponse {
@@ -466,37 +474,26 @@ fn exchange_stream(
                             };
                         })?;
                         encoded.extend_from_slice(line);
-                        break;
+                        break 'response;
                     }
 
                     encoded.extend_from_slice(bytes);
                     if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > MAX_CONTROL_MESSAGE_BYTES
                     {
-                        break;
+                        break 'response;
                     }
                 }
-                Err(source)
-                    if source.kind() == ErrorKind::Interrupted
-                        || source.kind() == ErrorKind::WouldBlock => {}
+                Err(source) if source.kind() == ErrorKind::Interrupted => {}
+                Err(source) if source.kind() == ErrorKind::WouldBlock => break,
                 Err(source) => {
                     return Err(transport_error(
                         session_directory,
                         "read response",
-                        remaining,
+                        timeout,
                         unanswered,
                         source,
                     ));
                 }
-            },
-            Err(Errno::EINTR) => {}
-            Err(error) => {
-                return Err(transport_error(
-                    session_directory,
-                    "read response",
-                    remaining,
-                    unanswered,
-                    IoError::from_raw_os_error(error as i32),
-                ));
             }
         }
     }
@@ -517,6 +514,46 @@ fn exchange_stream(
         });
     }
     return Ok(response);
+}
+
+#[derive(Clone, Copy)]
+struct Wait {
+    step: &'static str,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    effect: MutationEffect,
+    timed_out: &'static str,
+}
+
+fn wait_ready(session: &Path, fd: BorrowedFd<'_>, events: PollFlags, wait: Wait) -> Result<()> {
+    let mut descriptors = [PollFd::new(fd, events)];
+    loop {
+        let Some(remaining) = remaining_until(wait.deadline) else {
+            return Err(transport_error(
+                session,
+                wait.step,
+                wait.timeout,
+                wait.effect,
+                IoError::new(ErrorKind::TimedOut, wait.timed_out),
+            ));
+        };
+        let poll_timeout =
+            PollTimeout::try_from(remaining.min(POLL_SLICE)).unwrap_or(PollTimeout::NONE);
+
+        match poll(&mut descriptors, poll_timeout) {
+            Ok(0) | Err(Errno::EINTR) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                return Err(transport_error(
+                    session,
+                    wait.step,
+                    remaining,
+                    wait.effect,
+                    IoError::from_raw_os_error(error as i32),
+                ));
+            }
+        }
+    }
 }
 
 // Poll waits in bounded slices; the exchange deadline decides when waiting ends.
@@ -618,11 +655,18 @@ mod tests {
         return encoded;
     }
 
+    // The client end is nonblocking, as `connect_socket` creates it.
+    fn socket_pair() -> (UnixStream, UnixStream) {
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        client.set_nonblocking(true).expect("nonblocking client");
+        return (client, server);
+    }
+
     fn exchange_with_peer(
         request: &ControlRequest,
         reply: Vec<u8>,
     ) -> (Result<ControlResponse>, Vec<u8>) {
-        let (client, mut server) = UnixStream::pair().expect("socket pair");
+        let (client, mut server) = socket_pair();
         let peer = thread::spawn(move || {
             let mut received = Vec::new();
             server.read_to_end(&mut received).expect("read request");
@@ -717,7 +761,7 @@ mod tests {
     fn response_larger_than_the_frame_limit_is_rejected_while_the_peer_stays_connected() {
         let request = ControlRequest::new(ControlCommand::Stop);
         let limit = usize::try_from(MAX_CONTROL_MESSAGE_BYTES).expect("limit fits usize");
-        let (client, mut server) = UnixStream::pair().expect("socket pair");
+        let (client, mut server) = socket_pair();
         let (release, released) = mpsc::channel::<()>();
         let peer = thread::spawn(move || {
             let mut received = Vec::new();
@@ -789,6 +833,47 @@ mod tests {
         );
     }
 
+    fn mark_larger_than_the_socket_buffer() -> ControlRequest {
+        return ControlRequest::new(ControlCommand::Mark {
+            label: "l".repeat(1024 * 1024),
+        });
+    }
+
+    #[test]
+    fn request_larger_than_the_socket_buffer_is_written_whole() {
+        let request = mark_larger_than_the_socket_buffer();
+        let expected = rejection(CONTROL_PROTOCOL_VERSION, request.request_id, "busy");
+        let (result, received) = exchange_with_peer(&request, line(&expected));
+        assert_eq!(result.expect("response"), expected);
+        let mut frame = serde_json::to_vec(&request).expect("encode request");
+        frame.push(b'\n');
+        assert!(received == frame, "peer received a different request frame");
+    }
+
+    #[test]
+    fn request_write_obeys_the_supplied_deadline_when_the_peer_does_not_read() {
+        let (client, server) = socket_pair();
+        let error = exchange_stream(
+            Path::new("/session"),
+            client,
+            &mark_larger_than_the_socket_buffer(),
+            &ExchangeTiming::deadline(Duration::from_millis(250)).expect("deadline"),
+        )
+        .expect_err("unread request must time out");
+        assert!(
+            matches!(
+                error,
+                Error::Timeout {
+                    step: "write request",
+                    effect: MutationEffect::Unknown,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        drop(server);
+    }
+
     #[test]
     fn request_larger_than_the_frame_limit_is_rejected_before_writing() {
         let limit = usize::try_from(MAX_CONTROL_MESSAGE_BYTES).expect("limit fits usize");
@@ -808,7 +893,7 @@ mod tests {
 
     #[test]
     fn peer_closed_before_reading_fails_the_request_write() {
-        let (client, server) = UnixStream::pair().expect("socket pair");
+        let (client, server) = socket_pair();
         drop(server);
 
         let request = ControlRequest::new(ControlCommand::Ping);
@@ -834,7 +919,7 @@ mod tests {
 
     #[test]
     fn stop_request_obeys_the_supplied_deadline() {
-        let (client, server) = UnixStream::pair().expect("socket pair");
+        let (client, server) = socket_pair();
         let request = ControlRequest::new(ControlCommand::Stop);
         let error = exchange_stream(
             Path::new("/session"),
@@ -857,7 +942,7 @@ mod tests {
 
     #[test]
     fn slow_peer_sending_chunks_obeys_the_total_deadline() {
-        let (client, mut server) = UnixStream::pair().expect("socket pair");
+        let (client, mut server) = socket_pair();
         let request = ControlRequest::new(ControlCommand::Stop);
         let total_timeout = Duration::from_millis(50);
 
@@ -896,7 +981,7 @@ mod tests {
 
     #[test]
     fn exchange_times_out_when_deadline_is_already_expired() {
-        let (client, server) = UnixStream::pair().expect("socket pair");
+        let (client, server) = socket_pair();
         let request = ControlRequest::new(ControlCommand::Stop);
         let expired_timing = ExchangeTiming::Deadline(
             Instant::now()

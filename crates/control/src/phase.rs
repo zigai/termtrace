@@ -1,13 +1,14 @@
 //! The one observation of a session's phase from its evidence and recorder.
 
 use crate::{
-    transport::{accepted, connect_recorder, exchange, ExchangeTiming},
+    transport::{accepted, connect_socket, exchange, ExchangeTiming},
     Error, Result,
 };
 use serde::de::DeserializeOwned;
 use std::{
     fs::File,
     io::{ErrorKind, Read as _},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -21,9 +22,7 @@ use termtrace_model::{
         MAX_CONTROL_MESSAGE_BYTES,
     },
 };
-use termtrace_process::{poll_until, ProcessIdentity};
-
-const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(10);
+use termtrace_process::{poll_until_backoff, ProcessIdentity};
 
 /// A session's phase with the evidence that decided it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,19 +81,21 @@ pub fn is_completed(session: &Path) -> bool {
 ///
 /// Returns the first evidence error reported by [`read_completed`].
 fn wait_completed(session: &Path, grace: Duration) -> Result<Option<SessionCompletion>> {
-    return poll_until(Instant::now() + grace, COMPLETION_POLL_INTERVAL, || {
+    return poll_until_backoff(Instant::now() + grace, || {
         return read_completed(session);
     });
 }
 
 /// Observe a session's phase from its evidence and the recorder answering its control socket.
 pub fn observe_phase(session: &Path) -> PhaseObservation {
-    if let Some(observation) = decided_by_evidence(session) {
-        return observation;
-    }
+    let manifest = match decided_by_evidence(session) {
+        ControlFlow::Break(observation) => return observation,
+        ControlFlow::Continue(manifest) => manifest,
+    };
 
-    if let Ok((_, credentials)) = connect_recorder(
+    if let Ok((_, credentials)) = connect_socket(
         session,
+        &manifest.control_socket,
         &ExchangeTiming::Timeout(DEFAULT_CONTROL_RESPONSE_TIMEOUT),
     ) {
         return PhaseObservation {
@@ -159,30 +160,33 @@ pub fn request_or_completed(
 
 /// Phase decided by evidence alone; a published session without completion is `Incomplete`.
 pub(crate) fn observe_evidence(session: &Path) -> PhaseObservation {
-    return decided_by_evidence(session)
-        .unwrap_or_else(|| return observed(SessionPhase::Incomplete, None));
+    return match decided_by_evidence(session) {
+        ControlFlow::Break(observation) => observation,
+        ControlFlow::Continue(_) => observed(SessionPhase::Incomplete, None),
+    };
 }
 
-/// Phase decided without the recorder, or `None` when only the recorder can decide it.
-fn decided_by_evidence(session: &Path) -> Option<PhaseObservation> {
+/// Phase decided without the recorder, or the published manifest naming the recorder that
+/// must decide it.
+fn decided_by_evidence(session: &Path) -> ControlFlow<PhaseObservation, SessionManifest> {
     if !session.is_dir() {
-        return Some(observed(
+        return ControlFlow::Break(observed(
             SessionPhase::MissingEvidence,
             Some("session directory is missing or unreadable".to_owned()),
         ));
     }
 
     match read_completed(session) {
-        Ok(Some(_)) => return Some(observed(SessionPhase::Completed, None)),
+        Ok(Some(_)) => return ControlFlow::Break(observed(SessionPhase::Completed, None)),
         Ok(None) => {}
         Err(error @ Error::CompletionIdentity { .. }) => {
-            return Some(observed(
+            return ControlFlow::Break(observed(
                 SessionPhase::IdentityMismatch,
                 Some(error.to_string()),
             ));
         }
         Err(error) => {
-            return Some(observed(
+            return ControlFlow::Break(observed(
                 SessionPhase::MissingEvidence,
                 Some(error.to_string()),
             ));
@@ -190,14 +194,14 @@ fn decided_by_evidence(session: &Path) -> Option<PhaseObservation> {
     }
 
     return match read_manifest(session) {
-        Ok(_) => None,
+        Ok(manifest) => ControlFlow::Continue(manifest),
         Err(Error::Filesystem { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            Some(observed(
+            ControlFlow::Break(observed(
                 SessionPhase::Incomplete,
                 Some("session manifest has not been published".to_owned()),
             ))
         }
-        Err(error) => Some(observed(
+        Err(error) => ControlFlow::Break(observed(
             SessionPhase::MissingEvidence,
             Some(error.to_string()),
         )),
@@ -212,11 +216,11 @@ const fn observed(phase: SessionPhase, diagnostic: Option<String>) -> PhaseObser
     };
 }
 
-pub(crate) fn read_manifest(session: &Path) -> Result<SessionManifest> {
+fn read_manifest(session: &Path) -> Result<SessionManifest> {
     return read_json_file(&SessionLayout::new(session).manifest());
 }
 
-fn read_json_file<T>(path: &Path) -> Result<T>
+pub(crate) fn read_json_file<T>(path: &Path) -> Result<T>
 where
     T: DeserializeOwned,
 {
@@ -386,7 +390,10 @@ mod tests {
     }
 
     fn evidence_phase(session: &Path) -> Option<SessionPhase> {
-        return decided_by_evidence(session).map(|observation| return observation.phase);
+        return match decided_by_evidence(session) {
+            ControlFlow::Break(observation) => Some(observation.phase),
+            ControlFlow::Continue(_) => None,
+        };
     }
 
     #[test]

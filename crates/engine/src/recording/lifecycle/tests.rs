@@ -184,7 +184,7 @@ fn stable_capture_never_settles_while_read_output_awaits_the_actor() {
                     projection: ScreenProjectionRequest::default(),
                     reaction: None,
                 }),
-                responses,
+                responses.into(),
             )
             .expect("admit stable capture");
         actor

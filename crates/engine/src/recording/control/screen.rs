@@ -2,13 +2,14 @@
 
 use super::super::{
     actor::SessionActor,
+    model::ResponseSender,
     presentation::LiveTerminal,
     support::{actor_boundaries, control_error_response, deliver_response, terminal_error},
 };
 use super::commands::screen_frame_error;
 use crate::Result;
 use std::{
-    sync::mpsc,
+    mem::take,
     time::{Duration, Instant},
 };
 use termtrace_model::terminal::screen;
@@ -37,7 +38,39 @@ pub(in crate::recording) struct ScreenWaiter {
     pub(super) projection: ScreenProjectionRequest,
     pub(super) matching_state: Option<(String, Instant, u64)>,
     pub(super) reaction: Option<WaiterReaction>,
-    pub(super) response: mpsc::SyncSender<ControlResponse>,
+    pub(super) verdict: FrameVerdict,
+    pub(super) response: ResponseSender,
+}
+
+/// Match verdict for the last evaluated presented frame, reused until the frame changes.
+#[derive(Default)]
+pub(super) struct FrameVerdict {
+    last: Option<(u64, bool)>,
+    deferred: bool,
+}
+
+impl FrameVerdict {
+    /// Verdict for the frame at stream `position`, and whether frames went unevaluated since
+    /// the previous verdict, so a match that held before them cannot count as held throughout.
+    pub(super) fn evaluate(
+        &mut self,
+        position: u64,
+        matches: impl FnOnce() -> bool,
+    ) -> (bool, bool) {
+        let skipped =
+            take(&mut self.deferred) && self.last.is_some_and(|(last, _)| return last != position);
+
+        let matched = match self.last {
+            Some((last, matched)) if last == position => matched,
+            _ => matches(),
+        };
+        self.last = Some((position, matched));
+        return (matched, skipped);
+    }
+
+    pub(super) const fn defer(&mut self) {
+        self.deferred = true;
+    }
 }
 
 pub(in crate::recording) struct WaiterReaction {
@@ -75,6 +108,11 @@ pub(super) fn presented_state_hash(live: &LiveTerminal) -> Result<String> {
 }
 
 impl SessionActor<'_> {
+    pub(super) fn fresh_presented_state_hash(&mut self) -> Result<String> {
+        self.live.ensure_presented()?;
+        return self.live.presented_state_hash();
+    }
+
     pub(in crate::recording) fn evaluate_screen_waiters(
         &mut self,
         child_exited: bool,
@@ -84,12 +122,31 @@ impl SessionActor<'_> {
             return Ok(());
         }
 
-        let state_hash = self.live.presented_state_hash()?;
-        let mut viewport_text: Option<String> = None;
-        let observed_monotonic_ns = self.event_log.elapsed_ns();
         let now = Instant::now();
         // A delayed actor must not mistake output still queued from the PTY for quiet.
         let output_pending = self.progress.output_pending();
+
+        // Queued output keeps every waiter from settling, so only an unsettled match or a
+        // deadline needs each intermediate frame.
+        if output_pending
+            && !child_exited
+            && !output_closed
+            && self.screen_waiters.iter().all(|waiter| {
+                return !waiter.stable_for.is_zero() && now < waiter.deadline;
+            })
+        {
+            for waiter in &mut self.screen_waiters {
+                waiter.verdict.defer();
+            }
+
+            return Ok(());
+        }
+
+        self.live.ensure_presented()?;
+        let state_hash = self.live.presented_state_hash()?;
+        let presented_position = self.live.presented_position;
+        let mut viewport_text: Option<String> = None;
+        let observed_monotonic_ns = self.event_log.elapsed_ns();
         let mut index = 0;
 
         while index < self.screen_waiters.len() {
@@ -111,8 +168,8 @@ impl SessionActor<'_> {
                     .as_ref()
                     .is_some_and(|reaction| return now >= reaction.deadline);
 
-            let matched = reacted
-                && waiter.predicate.as_ref().is_none_or(|predicate| {
+            let (predicate_matched, skipped) = waiter.verdict.evaluate(presented_position, || {
+                return waiter.predicate.as_ref().is_none_or(|predicate| {
                     if let Some(baseline) = &waiter.text_baseline {
                         return baseline
                             .new_match(&self.live.presented, predicate)
@@ -131,10 +188,12 @@ impl SessionActor<'_> {
 
                     return predicate.matches(&self.live.presented, text, &state_hash);
                 });
+            });
+            let matched = reacted && predicate_matched;
 
             if matched {
                 match &waiter.matching_state {
-                    Some((prior_hash, _, _)) if prior_hash == &state_hash => {}
+                    Some((prior_hash, _, _)) if prior_hash == &state_hash && !skipped => {}
                     _ => {
                         waiter.matching_state =
                             Some((state_hash.clone(), now, observed_monotonic_ns));

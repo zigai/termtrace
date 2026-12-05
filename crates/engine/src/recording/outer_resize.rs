@@ -18,7 +18,7 @@
 use super::{
     actor::SessionActor,
     input::apply_resize,
-    model::{RuntimeMessage, TerminalGeometry},
+    model::{ResponseSender, RuntimeMessage, TerminalGeometry},
     support::{actor_boundaries, control_error_response, deliver_response, terminal_error},
 };
 use crate::Result;
@@ -191,7 +191,7 @@ struct Pending {
     command_hash: String,
     requested: (u16, u16),
     // None once the caller was answered `unknown`; the request then only correlates a late change.
-    response: Option<mpsc::SyncSender<ControlResponse>>,
+    response: Option<ResponseSender>,
     deadline: Instant,
     dispatch: Option<Dispatch>,
 }
@@ -223,8 +223,10 @@ fn effect_response(
     code: &str,
     message: String,
     effect: MutationEffect,
-    actor: &SessionActor<'_>,
+    actor: &mut SessionActor<'_>,
 ) -> Result<ControlResponse> {
+    actor.live.ensure_presented()?;
+
     return Ok(ControlResponse {
         version: CONTROL_PROTOCOL_VERSION,
         request_id,
@@ -281,7 +283,7 @@ impl SessionActor<'_> {
         &mut self,
         request: ControlRequest,
         command_hash: String,
-        response: mpsc::SyncSender<ControlResponse>,
+        response: ResponseSender,
     ) -> Result<()> {
         let ControlCommand::Resize {
             cols,
@@ -392,7 +394,7 @@ impl SessionActor<'_> {
         command_hash: String,
         intent_event_seq: Option<u64>,
         answer: ControlResponse,
-        response: &mpsc::SyncSender<ControlResponse>,
+        response: &ResponseSender,
     ) -> Result<()> {
         let end = self.event_log.next_seq();
         self.mutation_history.remember(
