@@ -140,14 +140,14 @@ jobs:
             target/statement-spacing
           key: statement-spacing-${{ env.STATEMENT_SPACING_VERSION }}-${{ env.DYLINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'dylint.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            statement-spacing-${{ env.STATEMENT_SPACING_VERSION }}-${{ env.DYLINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
+            statement-spacing-${{ env.STATEMENT_SPACING_VERSION }}-${{ env.DYLINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'dylint.toml') }}-
       - name: Install Dylint tools
         if: steps.statement-spacing.outputs.cache-matched-key == ''
         run: |
           cargo install "cargo-dylint@$DYLINT_VERSION" "dylint-link@$DYLINT_VERSION" --locked
           cargo install --git https://github.com/zigai/rust-statement-spacing.git cargo-statement-spacing --tag "$STATEMENT_SPACING_VERSION" --locked
       - run: just formatcheck
-      - if: steps.statement-spacing.outputs.cache-matched-key == ''
+      - if: steps.statement-spacing.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
