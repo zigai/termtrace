@@ -36,7 +36,7 @@ jobs:
           node-version-file: sdk/node/package.json
       - run: npm install --global "$(node -p 'require("./sdk/node/package.json").packageManager')"
       - run: npm ci --prefix sdk/node
-      - run: sudo apt-get update && sudo apt-get install --yes ffmpeg bison libevent-dev libncurses-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install --yes ffmpeg fonts-inter bison libevent-dev libncurses-dev pkg-config
       # Termtrace needs tmux 3.6 or newer; Ubuntu 24.04 ships 3.4.
       - name: Install tmux 3.6a
         run: |
