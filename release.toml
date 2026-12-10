@@ -1,0 +1,45 @@
+verify = [["python3", "scripts/check-release-versions.py"], ["just", "lockcheck"]]
+
+[[files]]
+path = "sdk/python/pyproject.toml"
+toml_key = "project.version"
+
+[[files]]
+path = "sdk/python/uv.lock"
+pattern = '^name = "termtrace"\nversion = "(?P<version>[^"]+)"'
+
+[[files]]
+path = "tests/consumers/python_native/uv.lock"
+pattern = '^name = "termtrace"\nversion = "(?P<version>[^"]+)"'
+
+[[files]]
+path = "sdk/node/package.json"
+json_key = "version"
+
+[[files]]
+path = "sdk/node/npm/linux-arm64-gnu/package.json"
+json_key = "version"
+
+[[files]]
+path = "sdk/node/npm/linux-x64-gnu/package.json"
+json_key = "version"
+
+[[files]]
+path = "sdk/node/package-lock.json"
+pattern = '"name": "@zigai/termtrace",\s*"version": "(?P<version>[^"]+)"'
+
+[[files]]
+path = "tests/consumers/node_native/package-lock.json"
+pattern = '"name": "@zigai/termtrace",\s*"version": "(?P<version>[^"]+)"'
+
+[[files]]
+path = "sdk/go/version_gen.go"
+pattern = '^const Version = "(?P<version>[^"]+)"$'
+
+[[files]]
+path = "fuzz/Cargo.lock"
+pattern = '^name = "termtrace-(?!fuzz")[a-z-]+"\nversion = "(?P<version>[^"]+)"'
+
+[[files]]
+path = "tests/consumers/rust/Cargo.lock"
+pattern = '^name = "termtrace-(?!rust-consumer")[a-z-]+"\nversion = "(?P<version>[^"]+)"'
