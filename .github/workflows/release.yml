@@ -191,16 +191,34 @@ jobs:
           pattern: termtrace-*
           path: dist
           merge-multiple: true
-      - name: Create immutable tag release
+      # The release CLI creates the GitHub Release and the Go module tag itself before this runs.
+      - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           mapfile -d '' assets < <(find dist -type f -print0 | sort -z)
           test "${#assets[@]}" -gt 0
-          gh release create "${GITHUB_REF_NAME}" "${assets[@]}" --verify-tag --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null; then
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" --verify-tag --generate-notes
+          fi
       # The Go module lives in sdk/go/, so the Go proxy reads its versions from sdk/go/v* tags.
       - name: Tag the Go module
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/sdk/go/${GITHUB_REF_NAME}" -f "sha=${GITHUB_SHA}"
+        run: |
+          ref="tags/sdk/go/${GITHUB_REF_NAME}"
+          if existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/${ref}" --jq '.object.type + " " + .object.sha')"; then
+            read -r kind sha <<< "${existing}"
+            if [[ "${kind}" == "tag" ]]; then
+              sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha')"
+            fi
+            if [[ "${sha}" != "${GITHUB_SHA}" ]]; then
+              echo "::error::${ref} points to ${sha}, not ${GITHUB_SHA}"
+              exit 1
+            fi
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/${ref}" -f "sha=${GITHUB_SHA}"
+          fi
