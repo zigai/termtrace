@@ -102,6 +102,9 @@ jobs:
     needs: ghostty
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    env:
+      DYLINT_VERSION: 6.3.1
+      STATEMENT_SPACING_VERSION: v0.6.1
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -135,14 +138,14 @@ jobs:
             ~/.cargo/bin/cargo-statement-spacing
             ~/.dylint_drivers
             target/statement-spacing
-          key: statement-spacing-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'dylint.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: statement-spacing-${{ env.STATEMENT_SPACING_VERSION }}-${{ env.DYLINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'dylint.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            statement-spacing-${{ runner.os }}-${{ runner.arch }}-
+            statement-spacing-${{ env.STATEMENT_SPACING_VERSION }}-${{ env.DYLINT_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Install Dylint tools
         if: steps.statement-spacing.outputs.cache-matched-key == ''
         run: |
-          cargo install cargo-dylint@6.3.1 dylint-link@6.3.1 --locked
-          cargo install --git https://github.com/zigai/rust-statement-spacing.git cargo-statement-spacing --tag v0.6.1 --locked
+          cargo install "cargo-dylint@$DYLINT_VERSION" "dylint-link@$DYLINT_VERSION" --locked
+          cargo install --git https://github.com/zigai/rust-statement-spacing.git cargo-statement-spacing --tag "$STATEMENT_SPACING_VERSION" --locked
       - run: just formatcheck
       - if: steps.statement-spacing.outputs.cache-matched-key == ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
