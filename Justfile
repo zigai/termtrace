@@ -125,10 +125,13 @@ bindings-test: bindings-build bindings-lint test-python test-node test-go
 # Run every configured linter on the whole project, stopping on failure
 lint:
     @cargo clippy --locked --workspace --all-targets --all-features
+    @printf '\n'
     @cargo clippy --locked -p termtrace-sdk --no-default-features --all-targets
+    @printf '\n'
     @cargo machete
     @set -e; for file in install.sh benchmarks/*.sh scripts/*.sh; do bash -n "$file"; done
     @bash scripts/check-github-action-pins.sh
+    @printf '\n'
     @uv run --project sdk/python --only-dev ruff check --extend-exclude vendor/ghostty .
 
 # Format every supported first-party file type
@@ -200,6 +203,7 @@ coverage:
         export COVERAGE_FILE="$PWD/.coverage"
         uv run --group dev coverage erase
         uv run --group dev coverage run -m unittest test_acceptance.py || [[ $? -eq 5 ]]
+        printf '\n'
         uv run --group dev coverage combine
         uv run --group dev coverage report
     )
@@ -209,12 +213,14 @@ coverage:
         export COVERAGE_FILE="$PWD/.coverage"
         uv run --group dev coverage erase
         uv run --group dev coverage run -m pytest -c pyproject.toml -v . || [[ $? -eq 5 ]]
+        printf '\n'
         uv run --group dev coverage combine
         uv run --group dev coverage report
     )
     bunx @napi-rs/cli build --cwd sdk/node
     npm --prefix sdk/node run compile
     (cd tests/consumers/node_native && node --test --experimental-test-coverage test/*.test.ts)
+    printf '\n'
     cargo llvm-cov report --package '*'
 
 # Replay native Ghostty VT seeds; pass libFuzzer arguments to explore (requires cargo-fuzz and nightly-2026-08-20 with rust-src)
@@ -335,6 +341,7 @@ prepush:
 
 # Remove generated output, caches, and dependencies
 clean: (remove "node_modules" "vendor/ghostty/zig-out" "vendor/ghostty/.zig-cache" ".venv" "dist" "build" ".pytest_cache" ".pyrefly" ".ruff_cache" ".coverage" "htmlcov" ".coverage.*" "coverage.xml" "coverage" ".tools" ".zig-cache" "zig-cache" "zig-out" "fuzz/target" "fuzz/coverage" "tests/consumers/rust/target" "sdk/python/.venv" "sdk/python/dist" "sdk/python/build" "sdk/python/.pytest_cache" "sdk/python/.pyrefly" "sdk/python/.ruff_cache" "sdk/python/.mypy_cache" "sdk/python/.coverage" "sdk/python/htmlcov" "sdk/python/python/termtrace/*.so" "sdk/node/node_modules" "sdk/node/dist" "sdk/node/coverage" "sdk/node/*.node" "sdk/node/contracts.js" "sdk/node/contracts.d.ts" "sdk/node/edit.js" "sdk/node/edit.d.ts" "sdk/node/locator.js" "sdk/node/locator.d.ts" "sdk/node/original.js" "sdk/node/original.d.ts" "sdk/node/testing.js" "sdk/node/testing.d.ts" "tests/consumers/python_native/.venv" "tests/consumers/python_native/.pytest_cache" "tests/consumers/node_native/node_modules" "tests/consumers/node_native/dist" "tests/consumers/node_native/coverage" "benchmarks/.venv" "benchmarks/.pytest_cache" "mutants.out" "mutants.out.old" "**/__pycache__" "sdk/node/**/*.tsbuildinfo" "tests/consumers/node_native/**/*.tsbuildinfo" "target/llvm-cov-target" "benchmarks/.coverage" "benchmarks/.coverage.*" "tests/consumers/python_native/.coverage" "tests/consumers/python_native/.coverage.*")
+    @printf '\n'
     @cargo clean
 
 # Check the same files and tools without writing
@@ -455,7 +462,7 @@ run-checks +steps:
         if [[ -t 1 ]]; then run=(script -qefc "${run[*]@Q}" /dev/null); fi
         if "${run[@]}" < /dev/null > "$log" 2>&1; then status=ok; else status=FAIL; failed+=("$step"); fi
         printf '%-4s  %7.1fs\n' "$status" "$(LC_NUMERIC=C awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { print b - a }')"
-        if [[ "$status" == FAIL ]]; then sed 's/\r$//; s/^/    /' "$log"; fi
+        if [[ "$status" == FAIL ]]; then sed 's/\r$//; s/^/    /' "$log"; printf '\n'; fi
     done
     if (( ${#failed[@]} )); then printf '%d of %d failed: %s\n' "${#failed[@]}" "$#" "${failed[*]}"; exit 1; fi
     printf 'all %d passed\n' "$#"
