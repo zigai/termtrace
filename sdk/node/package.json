@@ -1,6 +1,6 @@
 {
   "name": "@zigai/termtrace",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Native Node.js and TypeScript bindings for Termtrace terminal recording and semantic debugging",
   "main": "index.js",
   "types": "index.d.ts",
