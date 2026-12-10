@@ -1,6 +1,6 @@
 [package]
 name = "termtrace-node"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "Native Node.js and TypeScript bindings for Termtrace"
 repository = "https://github.com/zigai/termtrace"
@@ -12,8 +12,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-termtrace-model = { version = "=0.1.2", path = "../../crates/model" }
-termtrace-sdk = { version = "=0.1.2", path = "../../crates/sdk", features = [
+termtrace-model = { version = "=0.2.0", path = "../../crates/model" }
+termtrace-sdk = { version = "=0.2.0", path = "../../crates/sdk", features = [
     "in-process",
     "scenario",
 ] }
