@@ -6,7 +6,7 @@ two or three actions. Beyond that, use an SDK in the caller's language (Rust `te
 and actions do not pay process startup and discovery costs. All four call the same Rust services.
 
 Use `termtrace test` when assertions should be repeatable scenarios. SDK workflows are appropriate for branching, loops,
-multiple sessions, or caller-owned retry IDs. `fixtures/conformance/sdk/matrix.json` lists each
+multiple sessions, or caller-owned retry IDs. In the `termtrace` source repository, `fixtures/conformance/sdk/matrix.json` lists each
 capability's status in each language.
 
 ## Rust SDK for Stateful Workflows

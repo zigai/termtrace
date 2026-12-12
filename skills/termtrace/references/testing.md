@@ -3,16 +3,13 @@
 Prefer `termtrace test` scenarios to sleeps or human timing. Every attempt,
 including a rerun, must launch a fresh canonical session.
 
-Run the installed example without copying it into the project:
+Run the bundled example (`examples/ready.termtrace.json` under this skill directory, or `$SKILLS_REPOSITORY/catalog/global/termtrace/examples/ready.termtrace.json` when installed from the skills catalog) without copying it into the project:
 
 ```sh
-termtrace test skills/termtrace/examples/ready.termtrace.json \
-  --artifacts "${TMPDIR:-/tmp}/termtrace-scenario-artifacts"
+termtrace test <skill-dir>/examples/ready.termtrace.json --artifacts "$HOME/.cache/termtrace-scenario-artifacts"
 ```
 
-When the skill is installed outside the repository, resolve the example path
-relative to this skill directory. Treat it as a shape to adapt, not a reason to
-add generated scaffolding to the application repository.
+Treat the example as a shape to adapt, not a reason to add generated scaffolding to the application repository.
 
 ## Isolation
 
@@ -22,8 +19,7 @@ add generated scaffolding to the application repository.
   never command-line values.
 - Use `--output-byte-budget` to terminate runaway output without truncating
   canonical evidence.
-- Use the framework-neutral fixtures under `fixtures/programs/terminal/` for line input,
-  alternate-screen behavior, and terminal-query responses.
+- When developing inside the `termtrace` repository itself, reuse its framework-neutral fixtures under `fixtures/programs/terminal/` for line input, alternate-screen behavior, and terminal-query responses.
 
 ## Completion criterion
 

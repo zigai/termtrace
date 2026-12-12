@@ -4,12 +4,12 @@ Choose the least-sensitive artifact that proves the requested outcome.
 
 ## Screenshots and native pixels
 
-- Use `termtrace screenshot SESSION -o DIRECTORY` for manifested semantic PNG
-  or SVG output (saving `screen.png` and manifest inside the output directory),
-  exact selectors, or explicit native capture.
-- Use native capture only after `termtrace doctor --json` reports the
-  required environment ready. Retain the geometry probes and exact profile
-  hashes.
+- Use `termtrace screenshot SESSION -o DIRECTORY` to write `screen.png` and its
+  manifest into `DIRECTORY`. The renderer defaults to `native` for a live session
+  and `semantic` for a completed one; pass `--renderer native|semantic` (and
+  `--format svg` for semantic SVG) or exact selectors when overriding.
+- Verify the environment with `termtrace doctor --json` before relying on native
+  capture, and retain the geometry probes and exact profile hashes.
 
 ## Presentation video
 

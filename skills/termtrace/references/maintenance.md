@@ -1,5 +1,7 @@
 # Skill maintenance
 
+These notes apply when maintaining the skill inside the `termtrace` source repository.
+
 After the MCP tools change, update the skill so every tool name, parameter, and
 `until` kind it mentions matches `src/cli/mcp/tools.rs`.
 
