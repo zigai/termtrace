@@ -33,7 +33,20 @@ pub const SEMANTIC_SYMBOLS_BASELINE: u16 = 16;
 ///
 /// Returns an error when the bundled semantic font set cannot be initialized.
 pub fn render_svg(state: &SemanticState) -> Result<Vec<u8>> {
-    return render_svg_scene(state, state.cols, state.rows, true);
+    return render_svg_scene_padded(state, state.cols, state.rows, true, 0, false);
+}
+
+/// Render a complete semantic state as an SVG scene with optional padding and cursor hiding.
+///
+/// # Errors
+///
+/// Returns an error when the bundled semantic font set cannot be initialized.
+pub fn render_svg_with_options(
+    state: &SemanticState,
+    padding_px: u16,
+    hide_cursor: bool,
+) -> Result<Vec<u8>> {
+    return render_svg_scene_padded(state, state.cols, state.rows, true, padding_px, hide_cursor);
 }
 
 pub(super) fn render_svg_scene(
@@ -42,13 +55,30 @@ pub(super) fn render_svg_scene(
     canvas_rows: u16,
     embed_font: bool,
 ) -> Result<Vec<u8>> {
+    return render_svg_scene_padded(state, canvas_cols, canvas_rows, embed_font, 0, false);
+}
+
+fn render_svg_scene_padded(
+    state: &SemanticState,
+    canvas_cols: u16,
+    canvas_rows: u16,
+    embed_font: bool,
+    padding_px: u16,
+    hide_cursor: bool,
+) -> Result<Vec<u8>> {
     const CELL_WIDTH: u32 = SEMANTIC_CELL_WIDTH as u32;
     const CELL_HEIGHT: u32 = SEMANTIC_CELL_HEIGHT as u32;
     const SCENE_OVERHEAD_BYTES: usize = 512;
     const CELL_MARKUP_BYTES: usize = 32;
 
-    let width = u32::from(canvas_cols).saturating_mul(CELL_WIDTH);
-    let height = u32::from(canvas_rows).saturating_mul(CELL_HEIGHT);
+    let pad = u32::from(padding_px);
+    let width = u32::from(canvas_cols)
+        .saturating_mul(CELL_WIDTH)
+        .saturating_add(pad.saturating_mul(2));
+    let height = u32::from(canvas_rows)
+        .saturating_mul(CELL_HEIGHT)
+        .saturating_add(pad.saturating_mul(2));
+
     let font_set = semantic_font_set()?;
     let font_faces_css = if embed_font { font_set.font_faces_css() } else { "" };
 
@@ -65,7 +95,20 @@ pub(super) fn render_svg_scene(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" data-truth-layer=\"semantic_rendering\" data-renderer=\"{SEMANTIC_SVG_RENDERER}\">"
     )?;
     svg.push_str(font_faces_css);
-    write_scene_content(&mut svg, state, font_set, embed_font)?;
+
+    if pad > 0 {
+        writeln!(
+            svg,
+            "<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>",
+            HexColor(state.colors.background)
+        )?;
+        writeln!(svg, "<g transform=\"translate({pad},{pad})\">")?;
+        write_scene_content_with_cursor(&mut svg, state, font_set, embed_font, !hide_cursor)?;
+        svg.push_str("</g>\n");
+    } else {
+        write_scene_content_with_cursor(&mut svg, state, font_set, embed_font, !hide_cursor)?;
+    }
+
     svg.push_str("</svg>\n");
 
     return Ok(svg.into_bytes());
@@ -76,6 +119,16 @@ pub(super) fn write_scene_content(
     state: &SemanticState,
     font_set: &SemanticFontSet,
     embed_font: bool,
+) -> Result<()> {
+    return write_scene_content_with_cursor(svg, state, font_set, embed_font, true);
+}
+
+fn write_scene_content_with_cursor(
+    svg: &mut String,
+    state: &SemanticState,
+    font_set: &SemanticFontSet,
+    embed_font: bool,
+    draw_cursor: bool,
 ) -> Result<()> {
     writeln!(
         svg,
@@ -88,7 +141,9 @@ pub(super) fn write_scene_content(
         write_row_content(svg, state, font_set, row, embed_font, &mut resolved_cells)?;
     }
 
-    write_cursor(svg, state, font_set, embed_font)?;
+    if draw_cursor {
+        write_cursor(svg, state, font_set, embed_font)?;
+    }
 
     return Ok(());
 }

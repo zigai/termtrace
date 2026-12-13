@@ -11,10 +11,11 @@ use crate::cli::{
         BundleArgs, BundleProfileArg, BundleVerifyArgs, CaptureArgs, ExportArgs, ImportArgs,
         SaveArgs, ScreenshotArgs, ScreenshotFormat, VideoFacadeArgs,
     },
+    frame::clipboard::copy_png_to_clipboard,
     output::{write_json_line, write_progress, write_stdout},
     session_helpers::{
-        resolve_cli_range, resolve_session, resolve_session_path, resolve_state_point,
-        write_session_lifecycle,
+        attach_session, resolve_cli_range, resolve_session, resolve_session_path,
+        resolve_state_point, write_session_lifecycle,
     },
     tooling::{capability_report, require_cli_capability},
 };
@@ -34,7 +35,10 @@ use std::{
         Arc,
     },
 };
-use termtrace_engine::Error;
+use termtrace_engine::{
+    observation::{semantic_state_for_prefix, semantic_state_for_session},
+    Error,
+};
 use termtrace_evidence::{
     artifact::write_secure,
     event_log::EventLogCursor,
@@ -54,13 +58,19 @@ use termtrace_media::save::{save, save_screenshot_batch};
 use termtrace_model::{
     artifact::bundle::BundleVerificationPolicy, artifact::save::SaveFormat,
     artifact::sdk::DecimalU64, execution::event::Event, execution::session::CaptureTarget,
-    execution::session::SessionPhase, protocol::capability::NATIVE_VIDEO_CAPABILITY,
-    terminal::observation::StatePoint, terminal::replay::StateSelection,
+    execution::session::SessionPhase, execution::visual_profile::DEFAULT_PROFILE_DPI,
+    protocol::capability::NATIVE_VIDEO_CAPABILITY, terminal::observation::StatePoint,
+    terminal::replay::StateSelection,
 };
+use termtrace_render::{
+    frame_png, render_png_with_options, render_svg_with_options, FrameGrid, FrameGridGeometry,
+    FrameRequest, SemanticRenderOptions, SEMANTIC_CELL_HEIGHT, SEMANTIC_CELL_WIDTH,
+};
+use termtrace_sdk::session::SessionStatus;
 use termtrace_service::{
     artifacts::{
-        source_name, ArtifactService, EditSource, VideoMode, VideoOutcome, VideoRender,
-        VideoRenderer, VideoRequest,
+        source_name, write_image_output, ArtifactService, EditSource, VideoMode, VideoOutcome,
+        VideoRender, VideoRenderer, VideoRequest,
     },
     system::SystemService,
 };
@@ -492,17 +502,59 @@ pub(super) fn run_save(response: &mut ResponseWriter, arguments: SaveArgs) -> Re
     );
 }
 
+fn is_direct_image_path(path: &Path) -> bool {
+    return path.extension().is_some_and(|extension| {
+        return extension.eq_ignore_ascii_case("png")
+            || extension.eq_ignore_ascii_case("svg")
+            || extension.eq_ignore_ascii_case("webp");
+    });
+}
+
 pub(super) fn run_screenshot(
     response: &mut ResponseWriter,
     arguments: ScreenshotArgs,
 ) -> Result<ExitCode> {
-    if let Some(parent) = arguments
-        .out
-        .parent()
-        .filter(|parent| return !parent.as_os_str().is_empty())
+    if let Some(out) = &arguments.out
+        && let Some(parent) = out
+            .parent()
+            .filter(|parent| return !parent.as_os_str().is_empty())
     {
         fs_err::create_dir_all(parent).into_diagnostic()?;
     }
+
+    let direct_file = arguments.out.as_deref().is_none_or(is_direct_image_path);
+    let out_ext_is_svg = arguments
+        .out
+        .as_deref()
+        .and_then(Path::extension)
+        .is_some_and(|ext| return ext.eq_ignore_ascii_case("svg"));
+    let out_ext_is_raster = arguments
+        .out
+        .as_deref()
+        .and_then(Path::extension)
+        .is_some_and(|ext| {
+            return ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("webp");
+        });
+
+    let effective_format = match (arguments.format, out_ext_is_svg, out_ext_is_raster) {
+        (Some(ScreenshotFormat::Svg), false, true) => {
+            return Err(miette::miette!(
+                "--format svg conflicts with raster output extension `{}`",
+                arguments
+                    .out
+                    .as_deref()
+                    .map_or_else(String::new, |path| return path.display().to_string())
+            ));
+        }
+        (Some(ScreenshotFormat::Png), true, false) => {
+            return Err(miette::miette!(
+                "--format png conflicts with `.svg` output extension"
+            ));
+        }
+        (Some(explicit), _, _) => explicit,
+        (None, true, _) => ScreenshotFormat::Svg,
+        (None, false, _) => ScreenshotFormat::Png,
+    };
 
     let resolved = resolve_session(arguments.session)?;
     let session = resolved.path;
@@ -548,9 +600,9 @@ pub(super) fn run_screenshot(
     }
 
     if renderer == ShowRenderer::Native {
-        if arguments.format != ScreenshotFormat::Png {
+        if effective_format != ScreenshotFormat::Png {
             return Err(miette::miette!(
-                "native screenshots are PNG; semantic SVG fallback is disabled"
+                "native screenshots are PNG/WebP; semantic SVG fallback is disabled"
             ));
         }
 
@@ -559,12 +611,33 @@ pub(super) fn run_screenshot(
                 "native screenshots cannot render hidden synchronized-output states"
             ));
         }
+
+        if arguments.padding.is_some() {
+            return Err(miette::miette!(
+                "--padding applies to semantic screenshots; use --frame-settings with inner_padding_points for native captures"
+            ));
+        }
+
+        if arguments.system_fonts {
+            return Err(miette::miette!(
+                "--system-fonts applies only to --renderer semantic"
+            ));
+        }
         return native_screenshot::run(
             response,
             &session,
             &points,
-            &arguments.out,
-            arguments.viewport,
+            native_screenshot::NativeScreenshotOptions {
+                out: arguments.out,
+                direct_file,
+                sidecar: arguments.sidecar,
+                overwrite: arguments.overwrite,
+                viewport: arguments.viewport,
+                scale: arguments.scale,
+                hide_cursor: arguments.hide_cursor,
+                frame_settings: arguments.frame_settings,
+                clipboard: arguments.clipboard,
+            },
         );
     }
 
@@ -574,34 +647,316 @@ pub(super) fn run_screenshot(
         ));
     }
 
-    let format = match arguments.format {
+    let format = match effective_format {
         ScreenshotFormat::Svg => SaveFormat::Svg,
         ScreenshotFormat::Png => SaveFormat::Png,
     };
 
-    let filename = match arguments.format {
+    let filename = match effective_format {
         ScreenshotFormat::Svg => "screen.svg",
         ScreenshotFormat::Png => "screen.png",
     };
 
-    if points.len() > 1 {
-        let manifest = save_screenshot_batch(
-            &session,
-            &arguments.out,
-            &points,
-            format,
-            arguments.include_hidden,
+    if direct_file {
+        if points.len() > 1 {
+            return Err(miette::miette!(
+                "multi-state screenshot batches require a directory path for --out, not a single image file"
+            ));
+        }
+
+        let point = points
+            .into_iter()
+            .next()
+            .ok_or_else(|| return miette::miette!("missing screenshot point"))?;
+
+        if let Some(out) = &arguments.out {
+            if !arguments.overwrite && out.exists() {
+                return Err(miette::miette!(
+                    "output already exists: {}; pass --overwrite to replace it",
+                    out.display()
+                ));
+            }
+
+            if arguments.sidecar {
+                let sidecar = native_screenshot::sidecar_path_for(out);
+                if sidecar.exists() {
+                    if arguments.overwrite {
+                        fs_err::remove_dir_all(&sidecar).into_diagnostic()?;
+                    } else {
+                        return Err(miette::miette!(
+                            "sidecar directory already exists: {}; pass --overwrite to replace it",
+                            sidecar.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let state = if resolved.phase == SessionPhase::Live {
+            if point != StatePoint::LatestPresented {
+                return Err(miette::miette!(
+                    "live semantic screenshots currently require the latest presented state"
+                ));
+            }
+
+            if arguments.sidecar {
+                return Err(miette::miette!(
+                    "--sidecar requires a completed session for semantic screenshots"
+                ));
+            }
+
+            let attached = attach_session(&session)?;
+            let SessionStatus::Live { boundaries, .. } = attached.status().into_diagnostic()?
+            else {
+                return Err(miette::miette!("session is no longer live"));
+            };
+            semantic_state_for_prefix(&session, &boundaries.durable, &AtomicBool::new(false))
+                .into_diagnostic()?
+        } else {
+            semantic_state_for_session(&session, &point, arguments.include_hidden)
+                .into_diagnostic()?
+        };
+
+        if arguments.sidecar
+            && let Some(out) = &arguments.out
+        {
+            let sidecar = native_screenshot::sidecar_path_for(out);
+            save(
+                &session,
+                &sidecar,
+                point,
+                &[format],
+                arguments.include_hidden,
+                None,
+            )
+            .into_diagnostic()?;
+        }
+
+        if effective_format == ScreenshotFormat::Svg {
+            if arguments.scale.is_some() {
+                return Err(miette::miette!(
+                    "--scale applies only to raster screenshots, not SVG"
+                ));
+            }
+
+            if arguments.system_fonts {
+                return Err(miette::miette!(
+                    "--system-fonts applies only to raster PNG/WebP screenshots, not SVG"
+                ));
+            }
+
+            if arguments.frame_settings.is_some() {
+                return Err(miette::miette!(
+                    "--frame-settings applies only to raster PNG/WebP screenshots, not SVG"
+                ));
+            }
+
+            if arguments.clipboard {
+                return Err(miette::miette!(
+                    "--clipboard copies PNG images and does not support SVG output"
+                ));
+            }
+
+            let out = arguments
+                .out
+                .as_ref()
+                .ok_or_else(|| return miette::miette!("SVG screenshot requires --out"))?;
+
+            let svg = render_svg_with_options(
+                &state,
+                arguments.padding.unwrap_or(0),
+                arguments.hide_cursor,
+            )
+            .into_diagnostic()?;
+
+            fs_err::write(out, &svg).into_diagnostic()?;
+
+            let mut payload = serde_json::json!({
+                "kind": "semantic_screenshot",
+                "truth_layer": "semantic_rendering",
+                "image": path_value(out),
+                "byte_count": svg.len(),
+            });
+
+            if arguments.sidecar
+                && let Some(object) = payload.as_object_mut()
+            {
+                let sidecar = native_screenshot::sidecar_path_for(out);
+                object.insert(
+                    "sidecar".to_owned(),
+                    serde_json::json!(path_value(&sidecar)),
+                );
+                object.insert(
+                    "manifest".to_owned(),
+                    serde_json::json!(path_value(&sidecar.join("save-manifest.json"))),
+                );
+            }
+
+            return write_json_line(response, &payload);
+        }
+
+        let scale = arguments.scale.unwrap_or(1);
+        let default_pad = if arguments.frame_settings.is_some()
+            && arguments
+                .frame_settings
+                .as_ref()
+                .is_some_and(|fs| return fs.inner_padding_points.is_none())
+        {
+            12
+        } else {
+            0
+        };
+
+        let padding_px = arguments.padding.unwrap_or(default_pad);
+        let hide_cursor = arguments.hide_cursor
+            || arguments
+                .frame_settings
+                .as_ref()
+                .is_some_and(|fs| return fs.hide_cursor);
+
+        let mut png = render_png_with_options(
+            &state,
+            &SemanticRenderOptions {
+                scale,
+                padding_px,
+                hide_cursor,
+                system_font_fallback: arguments.system_fonts,
+                ..SemanticRenderOptions::default()
+            },
         )
         .into_diagnostic()?;
 
-        let manifest_path = arguments.out.join("batch-manifest.json");
+        if let Some(mut settings) = arguments.frame_settings {
+            if settings.dpi.is_none() {
+                settings.dpi = Some(DEFAULT_PROFILE_DPI.saturating_mul(u32::from(scale)));
+            }
+
+            if settings.auto_title && settings.title.is_none() {
+                let title = String::from_utf8_lossy(state.metadata.title.as_bytes())
+                    .trim()
+                    .to_owned();
+
+                if !title.is_empty() {
+                    settings.title = Some(title);
+                }
+            }
+
+            // Cursor was already omitted cleanly by semantic rasterization when requested.
+            settings.hide_cursor = false;
+            let scaled_pad = u32::from(padding_px).saturating_mul(u32::from(scale));
+            let grid = FrameGrid {
+                state: &state,
+                geometry: FrameGridGeometry {
+                    cell_width: SEMANTIC_CELL_WIDTH.saturating_mul(scale),
+                    cell_height: SEMANTIC_CELL_HEIGHT.saturating_mul(scale),
+                    left: scaled_pad,
+                    top: scaled_pad,
+                },
+            };
+            png = frame_png(FrameRequest {
+                capture_png: &png,
+                settings: &settings,
+                grid: Some(grid),
+            })
+            .into_diagnostic()?;
+        }
+
+        let clipboard_backend = if arguments.clipboard {
+            Some(copy_png_to_clipboard(&png).map_err(|message| return miette::miette!(message))?)
+        } else {
+            None
+        };
+
+        let byte_count = if let Some(out) = &arguments.out {
+            write_image_output(out, &png, arguments.overwrite).into_diagnostic()?
+        } else {
+            png.len() as u64
+        };
+
+        let mut payload = serde_json::json!({
+            "kind": "semantic_screenshot",
+            "truth_layer": "semantic_rendering",
+            "image": arguments.out.as_deref().map(path_value),
+            "byte_count": byte_count,
+        });
+
+        if arguments.sidecar
+            && let Some(out) = &arguments.out
+            && let Some(object) = payload.as_object_mut()
+        {
+            let sidecar = native_screenshot::sidecar_path_for(out);
+            object.insert(
+                "sidecar".to_owned(),
+                serde_json::json!(path_value(&sidecar)),
+            );
+            object.insert(
+                "manifest".to_owned(),
+                serde_json::json!(path_value(&sidecar.join("save-manifest.json"))),
+            );
+        }
+
+        if let Some(backend) = clipboard_backend
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("clipboard".to_owned(), serde_json::json!(backend));
+        }
+
+        return write_json_line(response, &payload);
+    }
+
+    let out = arguments
+        .out
+        .as_ref()
+        .ok_or_else(|| return miette::miette!("screenshot requires --out or --clipboard"))?;
+
+    if arguments.sidecar {
+        return Err(miette::miette!(
+            "--sidecar applies only when --out is a direct image file path (.png, .svg, .webp)"
+        ));
+    }
+
+    if resolved.phase == SessionPhase::Live {
+        return Err(miette::miette!(
+            "manifested semantic screenshot directories require a completed session; pass an image file path like -o screen.png or --clipboard for a live semantic screenshot"
+        ));
+    }
+
+    if arguments.scale.is_some()
+        || arguments.padding.is_some()
+        || arguments.hide_cursor
+        || arguments.system_fonts
+        || arguments.frame_settings.is_some()
+        || arguments.clipboard
+    {
+        return Err(miette::miette!(
+            "--scale, --padding, --hide-cursor, --system-fonts, --frame-settings, and --clipboard require a direct image file path (such as -o screen.png) or --clipboard"
+        ));
+    }
+
+    if out.exists() {
+        if arguments.overwrite {
+            fs_err::remove_dir_all(out).into_diagnostic()?;
+        } else {
+            return Err(miette::miette!(
+                "screenshot destination already exists: {}; pass --overwrite to replace it",
+                out.display()
+            ));
+        }
+    }
+
+    if points.len() > 1 {
+        let manifest =
+            save_screenshot_batch(&session, out, &points, format, arguments.include_hidden)
+                .into_diagnostic()?;
+
+        let manifest_path = out.join("batch-manifest.json");
 
         return write_json_line(
             response,
             &serde_json::json!({
                 "kind": "semantic_screenshot_batch",
                 "truth_layer": "semantic_rendering",
-                "directory": path_value(&arguments.out),
+                "directory": path_value(out),
                 "manifest": path_value(&manifest_path),
                 "entries": manifest.entries,
             }),
@@ -615,7 +970,7 @@ pub(super) fn run_screenshot(
 
     let outcome = save(
         &session,
-        &arguments.out,
+        out,
         point,
         &[format],
         arguments.include_hidden,

@@ -3,7 +3,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Write as _};
 use tempfile::NamedTempFile;
-use termtrace_model::{execution::environment::EnvironmentSpec, value::ByteString};
+use termtrace_model::{
+    artifact::{
+        compare::{CompareCrop, CompareLayout},
+        frame::FrameSettings,
+    },
+    execution::environment::EnvironmentSpec,
+    value::ByteString,
+};
 
 /// How a command's standard output becomes the tool's structured content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -592,9 +599,9 @@ impl AnalyzeInput {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Renderer {
-    /// Rendered from the recorded terminal state; needs a completed session.
+    /// Deterministic semantic renderer using bundled fonts (and optional system fallback); works on live and completed sessions.
     Semantic,
-    /// Actual Ghostty pixels; also works on a live session's latest screen.
+    /// Actual Ghostty pixels; works on live and completed sessions.
     Native,
 }
 
@@ -603,16 +610,36 @@ pub(super) enum Renderer {
 pub(super) struct ScreenshotInput {
     /// Session name or path.
     session: String,
-    /// New directory that receives the PNG and its manifest; missing parent directories are created.
+    /// Output image path (`.png`, `.svg`, `.webp`) or new manifested directory; missing parent directories are created.
     out: String,
-    /// State to capture; defaults to the latest presented screen.
+    /// State to capture by content hash; defaults to the latest presented screen.
     state_hash: Option<String>,
+    /// State to capture by stream position.
+    state: Option<u64>,
+    /// State to capture at a unique marker label.
+    at_marker: Option<String>,
+    /// State to capture at or before an event sequence number.
+    event_seq: Option<u64>,
     /// Image source; defaults to `native` for a live session and `semantic` for a completed one.
     renderer: Option<Renderer>,
+    /// Integer display scale (`1..=4`) for semantic PNG or unprofiled native captures.
+    scale: Option<u16>,
+    /// Symmetric background padding in logical pixels around semantic screenshots.
+    padding: Option<u16>,
+    /// Hide the terminal cursor (omitted in semantic mode, masked in native mode).
+    hide_cursor: Option<bool>,
+    /// Allow installed system fonts as fallback for semantic PNG rendering (CJK, emoji).
+    system_fonts: Option<bool>,
+    /// Replace an existing output file or directory.
+    overwrite: Option<bool>,
+    /// Keep the manifested directory beside a direct image output as `<out>.termtrace`.
+    sidecar: Option<bool>,
+    /// Optional window frame settings applied to the captured screenshot.
+    frame: Option<FrameSettings>,
 }
 
 impl ScreenshotInput {
-    pub(super) fn invocation(self) -> Invocation {
+    pub(super) fn invocation(self) -> Result<Invocation, String> {
         let mut arguments = vec![
             "screenshot".to_owned(),
             self.session,
@@ -621,6 +648,9 @@ impl ScreenshotInput {
             self.out,
         ];
         push_optional(&mut arguments, "--state-hash", self.state_hash);
+        push_optional(&mut arguments, "--state", self.state);
+        push_optional(&mut arguments, "--at-marker", self.at_marker);
+        push_optional(&mut arguments, "--event-seq", self.event_seq);
 
         if let Some(renderer) = self.renderer {
             let renderer = match renderer {
@@ -630,7 +660,208 @@ impl ScreenshotInput {
             push_value(&mut arguments, "--renderer", renderer);
         }
 
-        return Invocation::new(arguments, Structure::Screenshot);
+        push_optional(&mut arguments, "--scale", self.scale);
+        push_optional(&mut arguments, "--padding", self.padding);
+
+        if self.hide_cursor == Some(true) {
+            arguments.push("--hide-cursor".to_owned());
+        }
+
+        if self.system_fonts == Some(true) {
+            arguments.push("--system-fonts".to_owned());
+        }
+
+        if self.overwrite == Some(true) {
+            arguments.push("--overwrite".to_owned());
+        }
+
+        if self.sidecar == Some(true) {
+            arguments.push("--sidecar".to_owned());
+        }
+
+        if let Some(frame) = self.frame {
+            let json = serde_json::to_string(&frame)
+                .map_err(|error| return format!("serialize frame settings: {error}"))?;
+            push_value(&mut arguments, "--frame-settings", &json);
+        }
+
+        return Ok(Invocation::new(arguments, Structure::Screenshot));
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrameInput {
+    /// Capture PNG path or live/completed session name or path.
+    input: String,
+    /// Framed output image path (`.png` or `.webp`).
+    out: String,
+    /// Session marker label or `end` for the latest presented state.
+    at: Option<String>,
+    /// Capture backend for session inputs (`native` or `semantic`).
+    renderer: Option<Renderer>,
+    /// Integer display scale (`1..=4`) for semantic rendering or unprofiled native captures.
+    scale: Option<u16>,
+    /// Allow installed system fonts as fallback for semantic rendering (CJK, emoji).
+    system_fonts: Option<bool>,
+    /// Named preset from `~/.config/termtrace/frame.json`.
+    user_preset: Option<String>,
+    /// Ignore `~/.config/termtrace/frame.json`.
+    no_config: Option<bool>,
+    /// Window chrome, typography, canvas, crop, highlight, and shadow settings.
+    settings: Option<FrameSettings>,
+}
+
+impl FrameInput {
+    pub(super) fn invocation(self) -> Result<Invocation, String> {
+        let mut arguments = vec!["frame".to_owned(), self.input, "--out".to_owned(), self.out];
+        push_optional(&mut arguments, "--at", self.at);
+
+        if let Some(renderer) = self.renderer {
+            let renderer = match renderer {
+                Renderer::Semantic => "semantic",
+                Renderer::Native => "native",
+            };
+            push_value(&mut arguments, "--renderer", renderer);
+        }
+
+        push_optional(&mut arguments, "--scale", self.scale);
+        if self.system_fonts == Some(true) {
+            arguments.push("--system-fonts".to_owned());
+        }
+
+        push_optional(&mut arguments, "--user-preset", self.user_preset);
+        if self.no_config == Some(true) {
+            arguments.push("--no-config".to_owned());
+        }
+
+        if let Some(settings) = self.settings {
+            let json = serde_json::to_string(&settings)
+                .map_err(|error| return format!("serialize frame settings: {error}"))?;
+            push_value(&mut arguments, "--frame-settings", &json);
+        }
+
+        return Ok(Invocation::new(arguments, Structure::Screenshot));
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompareInput {
+    /// First capture PNG path or live/completed session name or path.
+    before: String,
+    /// Second capture PNG path or live/completed session name or path.
+    after: String,
+    /// Comparison output image path (`.png` or `.webp`).
+    out: String,
+    /// First session marker label or `end`.
+    a_at: Option<String>,
+    /// Second session marker label or `end`.
+    b_at: Option<String>,
+    /// Capture backend for session inputs (`native` or `semantic`).
+    renderer: Option<Renderer>,
+    /// Integer display scale (`1..=4`) for semantic rendering or unprofiled native captures.
+    scale: Option<u16>,
+    /// Allow installed system fonts as fallback for semantic rendering (CJK, emoji).
+    system_fonts: Option<bool>,
+    /// Window arrangement (`side`, `stack`, or `auto`).
+    layout: Option<CompareLayout>,
+    /// Shared grid crop (`none` or `changed`).
+    crop: Option<CompareCrop>,
+    /// Context rows kept around changed rows.
+    context: Option<u16>,
+    /// Collapse runs of more than this many empty rows.
+    collapse_blank: Option<u16>,
+    /// Drop trailing columns empty in both grids.
+    trim_columns: Option<bool>,
+    /// Pad the shorter window to match heights.
+    match_height: Option<bool>,
+    /// Title above the first window.
+    before_title: Option<String>,
+    /// Title above the second window.
+    after_title: Option<String>,
+    /// Empty space between the two windows in points.
+    gap: Option<f32>,
+    /// Canvas width above which `auto` stacks windows.
+    max_width: Option<u32>,
+    /// Named preset from `~/.config/termtrace/frame.json`.
+    user_preset: Option<String>,
+    /// Ignore `~/.config/termtrace/frame.json`.
+    no_config: Option<bool>,
+    /// Shared frame settings applied to both windows.
+    frame: Option<FrameSettings>,
+}
+
+impl CompareInput {
+    pub(super) fn invocation(self) -> Result<Invocation, String> {
+        let mut arguments = vec![
+            "compare".to_owned(),
+            self.before,
+            self.after,
+            "--out".to_owned(),
+            self.out,
+        ];
+        push_optional(&mut arguments, "--a-at", self.a_at);
+        push_optional(&mut arguments, "--b-at", self.b_at);
+
+        if let Some(renderer) = self.renderer {
+            let renderer = match renderer {
+                Renderer::Semantic => "semantic",
+                Renderer::Native => "native",
+            };
+            push_value(&mut arguments, "--renderer", renderer);
+        }
+
+        push_optional(&mut arguments, "--scale", self.scale);
+        if self.system_fonts == Some(true) {
+            arguments.push("--system-fonts".to_owned());
+        }
+
+        if let Some(layout) = self.layout {
+            let layout = match layout {
+                CompareLayout::Side => "side",
+                CompareLayout::Stack => "stack",
+                CompareLayout::Auto => "auto",
+            };
+            push_value(&mut arguments, "--layout", layout);
+        }
+
+        if let Some(crop) = self.crop {
+            let crop = match crop {
+                CompareCrop::None => "none",
+                CompareCrop::Changed => "changed",
+            };
+            push_value(&mut arguments, "--crop", crop);
+        }
+
+        push_optional(&mut arguments, "--context", self.context);
+        push_optional(&mut arguments, "--collapse-blank", self.collapse_blank);
+
+        if self.trim_columns == Some(true) {
+            arguments.push("--trim-columns".to_owned());
+        }
+
+        if self.match_height == Some(true) {
+            arguments.push("--match-height".to_owned());
+        }
+
+        push_optional(&mut arguments, "--before-title", self.before_title);
+        push_optional(&mut arguments, "--after-title", self.after_title);
+        push_optional(&mut arguments, "--gap", self.gap);
+        push_optional(&mut arguments, "--max-width", self.max_width);
+        push_optional(&mut arguments, "--user-preset", self.user_preset);
+
+        if self.no_config == Some(true) {
+            arguments.push("--no-config".to_owned());
+        }
+
+        if let Some(frame) = self.frame {
+            let json = serde_json::to_string(&frame)
+                .map_err(|error| return format!("serialize frame settings: {error}"))?;
+            push_value(&mut arguments, "--frame-settings", &json);
+        }
+
+        return Ok(Invocation::new(arguments, Structure::Screenshot));
     }
 }
 

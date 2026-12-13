@@ -209,6 +209,8 @@ async fn tools_cover_the_session_workflow_with_valid_schemas() {
         [
             "analyze",
             "bundle",
+            "compare",
+            "frame",
             "gc",
             "restart",
             "screen",
@@ -1203,5 +1205,106 @@ async fn gc_deletes_completed_recordings_that_have_no_name() {
     assert_eq!(structured(&collected)["removed_sessions"], 1);
     assert!(!unnamed.exists(), "the recording was not deleted");
 
+    client.cancel().await.expect("close client");
+}
+
+#[tokio::test]
+#[allow(
+    clippy::expect_used,
+    reason = "test setup failures should stop the test with context"
+)]
+async fn mcp_direct_screenshot_frame_and_compare_return_valid_images() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let client = connect(&state).await;
+
+    let started = call(
+        &client,
+        "start",
+        json!({
+            "command": [
+                "/bin/sh",
+                "-c",
+                "printf '\\033]0;build-check\\007line0\\r\\nline1\\r\\nline2\\r\\nREADY\\r\\n'; while :; do sleep 0.1; done"
+            ],
+            "name": "live-frame",
+            "cols": 40,
+            "rows": 8,
+            "until": {"kind": "screen", "text": "READY"},
+            "timeout_ms": 5000,
+        }),
+    )
+    .await;
+    assert!(!failed(&started), "{started:?}");
+
+    // Live semantic direct PNG screenshot with scale and hide_cursor
+    let direct_png = temporary.path().join("live.png");
+    let shot = call(
+        &client,
+        "screenshot",
+        json!({
+            "session": "live-frame",
+            "out": direct_png.to_string_lossy(),
+            "renderer": "semantic",
+            "scale": 2,
+            "padding": 8,
+            "hide_cursor": true,
+        }),
+    )
+    .await;
+    assert!(!failed(&shot), "{shot:?}");
+    assert!(png(&shot).starts_with(PNG_SIGNATURE));
+    assert!(direct_png.is_file());
+
+    // Live semantic frame with auto_title and highlight_rows
+    let framed_png = temporary.path().join("framed.png");
+    let framed = call(
+        &client,
+        "frame",
+        json!({
+            "input": "live-frame",
+            "out": framed_png.to_string_lossy(),
+            "renderer": "semantic",
+            "scale": 2,
+            "no_config": true,
+            "settings": {
+                "preset": "klassy",
+                "auto_title": true,
+                "hide_cursor": true,
+                "highlight_rows": {"start": 1, "end": 3}
+            }
+        }),
+    )
+    .await;
+    assert!(!failed(&framed), "{framed:?}");
+    assert!(png(&framed).starts_with(PNG_SIGNATURE));
+    assert_eq!(structured(&framed)["settings"]["title"], "build-check");
+
+    // Semantic compare of live session against itself
+    let compared_png = temporary.path().join("compare.png");
+    let compared = call(
+        &client,
+        "compare",
+        json!({
+            "before": "live-frame",
+            "after": "live-frame",
+            "out": compared_png.to_string_lossy(),
+            "renderer": "semantic",
+            "no_config": true,
+            "before_title": "Before",
+            "after_title": "After"
+        }),
+    )
+    .await;
+    assert!(!failed(&compared), "{compared:?}");
+    assert!(png(&compared).starts_with(PNG_SIGNATURE));
+
+    let stopped = call(
+        &client,
+        "stop",
+        json!({"session": "live-frame", "wait": true}),
+    )
+    .await;
+    assert!(!failed(&stopped), "{stopped:?}");
     client.cancel().await.expect("close client");
 }

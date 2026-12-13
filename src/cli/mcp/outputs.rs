@@ -3,7 +3,12 @@ use schemars::{generate::SchemaSettings, JsonSchema, SchemaGenerator};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use termtrace_model::{
-    artifact::{bug_report::BugReportManifest, bundle::BundleManifest, bundle::BundleProfile},
+    artifact::{
+        bug_report::BugReportManifest,
+        bundle::{BundleManifest, BundleProfile},
+        compare::{CompareCrop, CompareLayout, CompareSettings},
+        frame::FrameSettings,
+    },
     execution::{
         event_log::CanonicalBoundary,
         session::{SessionCompletion, SessionPhase, VerificationReport},
@@ -516,12 +521,20 @@ pub(super) fn screenshot() -> Arc<JsonObject> {
             "kind": {"const": "semantic_screenshot"},
             "truth_layer": {"const": "semantic_rendering"},
             "directory": schemas.typed::<PathValue>(),
-
             "image": schemas.typed::<PathValue>(),
-
             "manifest": schemas.typed::<PathValue>(),
-
             "state_hash": {"type": "string"},
+        }),
+    );
+    let semantic_direct = object(
+        &["kind", "truth_layer", "image", "byte_count"],
+        json!({
+            "kind": {"const": "semantic_screenshot"},
+            "truth_layer": {"const": "semantic_rendering"},
+            "image": schemas.typed::<PathValue>(),
+            "byte_count": {"type": "integer"},
+            "sidecar": schemas.typed::<PathValue>(),
+            "manifest": schemas.typed::<PathValue>(),
         }),
     );
     let native = object(
@@ -544,8 +557,78 @@ pub(super) fn screenshot() -> Arc<JsonObject> {
             "presentation_evidence": {"const": "post_endpoint_stable_capture"},
         }),
     );
+    let native_direct = object(
+        &[
+            "kind",
+            "truth_layer",
+            "image",
+            "byte_count",
+            "presentation_evidence",
+        ],
+        json!({
+            "kind": {"const": "native_screenshot"},
+            "truth_layer": {"const": "native"},
+            "image": schemas.typed::<PathValue>(),
+            "byte_count": {"type": "integer"},
+            "sidecar": schemas.typed::<PathValue>(),
+            "manifest": schemas.typed::<PathValue>(),
+            "presentation_evidence": {"const": "post_endpoint_stable_capture"},
+        }),
+    );
 
-    return schemas.finish(vec![semantic, native]);
+    return schemas.finish(vec![semantic, semantic_direct, native, native_direct]);
+}
+
+pub(super) fn frame() -> Arc<JsonObject> {
+    let mut schemas = Schemas::new();
+    let framed = object(
+        &[
+            "kind",
+            "renderer",
+            "input_kind",
+            "at",
+            "output",
+            "byte_count",
+            "settings",
+        ],
+        json!({
+            "kind": {"const": "frame"},
+            "renderer": {"type": "string"},
+            "input_kind": {"type": "string"},
+            "at": {"type": ["string", "null"]},
+            "output": schemas.typed::<PathValue>(),
+            "byte_count": {"type": "integer"},
+            "settings": schemas.typed::<FrameSettings>(),
+        }),
+    );
+    return schemas.finish(vec![framed]);
+}
+
+pub(super) fn compare() -> Arc<JsonObject> {
+    let mut schemas = Schemas::new();
+    let compared = object(
+        &[
+            "kind",
+            "renderer",
+            "input_kind",
+            "output",
+            "byte_count",
+            "layout",
+            "crop",
+            "settings",
+        ],
+        json!({
+            "kind": {"const": "compare"},
+            "renderer": {"type": "string"},
+            "input_kind": {"type": "string"},
+            "output": schemas.typed::<PathValue>(),
+            "byte_count": {"type": "integer"},
+            "layout": schemas.typed::<CompareLayout>(),
+            "crop": schemas.typed::<CompareCrop>(),
+            "settings": schemas.typed::<CompareSettings>(),
+        }),
+    );
+    return schemas.finish(vec![compared]);
 }
 
 pub(super) fn bundle() -> Arc<JsonObject> {

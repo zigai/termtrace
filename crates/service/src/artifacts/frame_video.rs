@@ -2,7 +2,7 @@
 //! share with video compare.
 
 use super::{
-    frame::{is_png, session_dpi, write_output, Scratch},
+    frame::{is_png, session_dpi, write_image_output, Scratch},
     ArtifactService, VideoMode, VideoOutcome, VideoPreset, VideoRenderer, VideoRequest,
 };
 use crate::{system::SystemService, Error, Result};
@@ -520,7 +520,8 @@ impl Previews {
         }
 
         let path = directory.join(format!("{}-frame-{index:03}.png", self.stem));
-        return write_output(&path, &canvas.png().map_err(render_error)?);
+        let _ = write_image_output(&path, &canvas.png().map_err(render_error)?, true)?;
+        return Ok(());
     }
 }
 

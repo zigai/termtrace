@@ -192,12 +192,19 @@ pub(in crate::cli) struct SaveArgs {
         .multiple(false)
         .args(["state", "state_hash", "event_seq", "at", "at_marker"])
 ))]
+#[expect(clippy::struct_excessive_bools, reason = "Independent CLI flags")]
 pub(in crate::cli) struct ScreenshotArgs {
     /// Session name or canonical path.
     pub(in crate::cli) session: PathBuf,
-    /// New manifested screenshot artifact directory.
-    #[arg(short = 'o', long)]
-    pub(in crate::cli) out: PathBuf,
+    /// Output image file (`.png`, `.svg`, `.webp`) or new manifested artifact directory.
+    #[arg(short = 'o', long, required_unless_present = "clipboard")]
+    pub(in crate::cli) out: Option<PathBuf>,
+    /// Keep the manifested screenshot directory beside a direct image output as `<OUT>.termtrace`.
+    #[arg(long, requires = "out")]
+    pub(in crate::cli) sidecar: bool,
+    /// Replace an existing output file or directory (and existing sidecar when `--sidecar`).
+    #[arg(long, requires = "out")]
+    pub(in crate::cli) overwrite: bool,
     /// Stream position of the state: output bytes and applied resizes before it.
     #[arg(long)]
     pub(in crate::cli) state: Vec<u64>,
@@ -216,13 +223,31 @@ pub(in crate::cli) struct ScreenshotArgs {
     /// Permit an explicitly selected synchronized-output hidden state.
     #[arg(long)]
     pub(in crate::cli) include_hidden: bool,
-    /// Semantic image representation.
-    #[arg(long, value_enum, default_value_t = ScreenshotFormat::Png)]
-    pub(in crate::cli) format: ScreenshotFormat,
+    /// Image representation (`png` or `svg`; inferred from `.png`/`.svg`/`.webp` when omitted).
+    #[arg(long, value_enum)]
+    pub(in crate::cli) format: Option<ScreenshotFormat>,
     /// Semantic state renderer or actual Ghostty native frame; defaults to native for a live
     /// session and semantic for a completed one.
     #[arg(long, value_enum)]
     pub(in crate::cli) renderer: Option<ShowRenderer>,
+    /// Integer display scale (`1..=4`) for semantic PNG or unprofiled native captures.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4))]
+    pub(in crate::cli) scale: Option<u16>,
+    /// Symmetric background padding in logical pixels around semantic screenshots.
+    #[arg(long, value_name = "PX")]
+    pub(in crate::cli) padding: Option<u16>,
+    /// Hide the terminal cursor (omitted in semantic mode, masked using grid geometry in native mode).
+    #[arg(long)]
+    pub(in crate::cli) hide_cursor: bool,
+    /// Allow installed system fonts as fallback for semantic PNG rendering (CJK, emoji).
+    #[arg(long)]
+    pub(in crate::cli) system_fonts: bool,
+    /// Frame settings JSON or `@PATH` applied to the captured screenshot.
+    #[arg(long, value_name = "JSON|@PATH", value_parser = parse_frame_settings)]
+    pub(in crate::cli) frame_settings: Option<FrameSettings>,
+    /// Copy the rendered PNG image to the system clipboard (`wl-copy` or `xclip`).
+    #[arg(long)]
+    pub(in crate::cli) clipboard: bool,
     /// Strict whole native viewport as `WIDTHxHEIGHT`; omit to solve the exact recorded grid.
     #[arg(long, value_parser = parse_capture_target)]
     pub(in crate::cli) viewport: Option<CaptureTarget>,

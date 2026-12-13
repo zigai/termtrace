@@ -106,6 +106,21 @@ impl NativeReplayWorker {
         cancelled: Arc<AtomicBool>,
         timeout: Duration,
     ) -> Result<Self> {
+        return Self::start_with_dpi(helper, session, target, None, cancelled, timeout);
+    }
+
+    /// Start an owned replay worker with an optional DPI override for unprofiled sessions.
+    ///
+    /// # Errors
+    /// Returns source, profile, DPI conflict, geometry, process-startup, or cancellation failures.
+    pub fn start_with_dpi(
+        helper: &Path,
+        session: &Path,
+        target: CaptureTarget,
+        dpi_override: Option<u32>,
+        cancelled: Arc<AtomicBool>,
+        timeout: Duration,
+    ) -> Result<Self> {
         if timeout.is_zero()
             || timeout > Duration::from_secs(3600)
             || target.width < super::MIN_VIEWPORT_WIDTH
@@ -175,7 +190,16 @@ impl NativeReplayWorker {
             String::from_utf8_lossy(&command_output("ghostty", &["+version"])?).into_owned();
 
         let canvas = super::geometry::session_canvas(&session, target)?;
-        let profile_dpi = manifest.native_profile_dpi();
+        let recorded_dpi = manifest.native_profile_dpi();
+        if let (Some(recorded), Some(requested)) = (recorded_dpi, dpi_override)
+            && recorded != requested
+        {
+            return Err(failure(&format!(
+                "recorded session DPI is {recorded}, but requested DPI {requested} disagrees"
+            )));
+        }
+
+        let profile_dpi = recorded_dpi.or(dpi_override);
         let lease = DisplayLease::acquire()?;
         let display = format!(":{}", lease.number);
         let mut xvfb = spawn_xvfb(
@@ -251,12 +275,13 @@ impl NativeReplayWorker {
             })?
             .ok_or_else(|| return failure("worker startup timed out"))?;
 
-        super::geometry::validate_capture(
+        super::geometry::validate_capture_with_scaling(
             manifest.geometry,
             manifest.geometry_provenance.source,
             report,
             target.width,
             target.height,
+            recorded_dpi.is_none() && dpi_override.is_some(),
         )?;
 
         let address = SocketAddr::from_abstract_name(socket_name.as_bytes())

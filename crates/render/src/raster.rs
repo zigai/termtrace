@@ -1054,6 +1054,33 @@ fn needs_svg_shaping(state: &SemanticState) -> Result<bool> {
     return Ok(false);
 }
 
+/// Options controlling semantic PNG and SVG rendering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SemanticRenderOptions {
+    /// Integer output scale factor (`1..=4`; `1` renders at `12x24` px cells).
+    pub scale: u16,
+    /// Symmetric inner padding around the terminal grid in 1x pixels.
+    pub padding_px: u16,
+    /// Omit the recorded terminal cursor from the rendered image.
+    pub hide_cursor: bool,
+    /// Allow installed host fonts to supply glyphs missing from the bundled font set.
+    pub system_font_fallback: bool,
+    /// Raster quality profile.
+    pub profile: SemanticRasterProfile,
+}
+
+impl Default for SemanticRenderOptions {
+    fn default() -> Self {
+        return Self {
+            scale: 1,
+            padding_px: 0,
+            hide_cursor: false,
+            system_font_fallback: false,
+            profile: SemanticRasterProfile::Supersampled2x,
+        };
+    }
+}
+
 /// Stable semantic PNG rasterizer identity.
 pub const SEMANTIC_PNG_RENDERER: &str = "termtrace-semantic-png-resvg-v5";
 
@@ -1083,6 +1110,21 @@ pub fn render_png_with_profile(
     return Ok(bytes);
 }
 
+/// Rasterize a semantic state with custom scale, padding, cursor visibility, and font fallback.
+///
+/// # Errors
+///
+/// Returns an error when `scale` is outside `1..=4`, the geometry is unsupported,
+/// the SVG cannot be parsed, a surface cannot be allocated, or PNG encoding fails.
+pub fn render_png_with_options(
+    state: &SemanticState,
+    options: &SemanticRenderOptions,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    write_png_with_options(state, options, &mut bytes)?;
+    return Ok(bytes);
+}
+
 /// Encode a semantic screenshot directly into a fallible streaming destination.
 ///
 /// # Errors
@@ -1093,23 +1135,103 @@ pub fn write_png(
     profile: SemanticRasterProfile,
     writer: impl Write,
 ) -> Result<()> {
-    validate_geometry(state.cols, state.rows, "semantic state")?;
-    let pixmap = render_semantic_pixmap(
-        state,
-        state.cols,
-        state.rows,
+    let options = SemanticRenderOptions {
         profile,
-        Some(state.colors.background),
+        ..SemanticRenderOptions::default()
+    };
+    return write_png_with_options(state, &options, writer);
+}
+
+/// Encode a semantic screenshot with custom options directly into a streaming destination.
+///
+/// # Errors
+///
+/// Returns rendering, encoding, or destination write errors.
+pub fn write_png_with_options(
+    state: &SemanticState,
+    options: &SemanticRenderOptions,
+    writer: impl Write,
+) -> Result<()> {
+    if !(1..=4).contains(&options.scale) {
+        return Err(render_error(format!(
+            "semantic scale must be between 1 and 4, got {}",
+            options.scale
+        )));
+    }
+
+    validate_geometry(state.cols, state.rows, "semantic state")?;
+
+    let mut hidden_copy;
+    let effective = if options.hide_cursor && state.cursor.visible {
+        hidden_copy = state.clone();
+        hidden_copy.cursor.visible = false;
+
+        &hidden_copy
+    } else {
+        state
+    };
+
+    let grid = render_semantic_pixmap_with_options(
+        effective,
+        effective.cols,
+        effective.rows,
+        options,
+        Some(effective.colors.background),
+    )?;
+
+    let pixmap = pad_pixmap(
+        grid,
+        options.padding_px,
+        options.scale,
+        effective.colors.background,
     )?;
 
     return write_rgba_png(writer, pixmap.width(), pixmap.height(), pixmap.data());
+}
+
+fn pad_pixmap(pixmap: Pixmap, padding_px: u16, scale: u16, background: Rgb) -> Result<Pixmap> {
+    if padding_px == 0 {
+        return Ok(pixmap);
+    }
+
+    let pad = u32::from(padding_px)
+        .checked_mul(u32::from(scale))
+        .ok_or_else(|| return render_error("semantic padding overflow"))?;
+    let width = pixmap
+        .width()
+        .checked_add(pad.saturating_mul(2))
+        .ok_or_else(|| return render_error("semantic padded width overflow"))?;
+    let height = pixmap
+        .height()
+        .checked_add(pad.saturating_mul(2))
+        .ok_or_else(|| return render_error("semantic padded height overflow"))?;
+    let offset = i32::try_from(pad)
+        .map_err(|_error| return render_error("semantic padding does not fit i32"))?;
+
+    let mut padded = Pixmap::new(width, height)
+        .ok_or_else(|| return render_error("allocate padded semantic PNG surface"))?;
+    padded.fill(Color::from_rgba8(
+        background.r,
+        background.g,
+        background.b,
+        u8::MAX,
+    ));
+    padded.draw_pixmap(
+        offset,
+        offset,
+        pixmap.as_ref(),
+        &PixmapPaint::default(),
+        Transform::default(),
+        None,
+    );
+    return Ok(padded);
 }
 
 fn write_rgba_png(writer: impl Write, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     let mut encoder = png::Encoder::new(writer, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
+    encoder.set_compression(png::Compression::Default);
     let mut png = encoder
         .write_header()
         .map_err(|error| return render_error(format!("encode semantic PNG: {error}")))?;
@@ -1150,23 +1272,64 @@ fn render_semantic_pixmap(
     profile: SemanticRasterProfile,
     opaque_background: Option<Rgb>,
 ) -> Result<Pixmap> {
-    match profile {
-        SemanticRasterProfile::Direct => {
-            return render_grid_direct(state, canvas_cols, canvas_rows, 1.0, opaque_background);
-        }
-        SemanticRasterProfile::Supersampled2x => {
-            if let Some(background) = opaque_background
-                && !needs_svg_shaping(state)?
-            {
-                return render_supersampled_direct(state, canvas_cols, canvas_rows, background);
+    let options = SemanticRenderOptions {
+        profile,
+        ..SemanticRenderOptions::default()
+    };
+    return render_semantic_pixmap_with_options(
+        state,
+        canvas_cols,
+        canvas_rows,
+        &options,
+        opaque_background,
+    );
+}
+
+fn render_semantic_pixmap_with_options(
+    state: &SemanticState,
+    canvas_cols: u16,
+    canvas_rows: u16,
+    options: &SemanticRenderOptions,
+    opaque_background: Option<Rgb>,
+) -> Result<Pixmap> {
+    let needs_svg = options.system_font_fallback || needs_svg_shaping(state)?;
+
+    if options.scale == 1 && !needs_svg {
+        return match options.profile {
+            SemanticRasterProfile::Direct => {
+                render_grid_direct(state, canvas_cols, canvas_rows, 1.0, opaque_background)
             }
-            return rasterize_svg_pixmap(
-                &render_svg_scene(state, canvas_cols, canvas_rows, false)?,
-                profile,
-                opaque_background,
-            );
-        }
+            SemanticRasterProfile::Supersampled2x => match opaque_background {
+                Some(background) => {
+                    render_supersampled_direct(state, canvas_cols, canvas_rows, background)
+                }
+                None => rasterize_svg_pixmap_scaled(
+                    &render_svg_scene(state, canvas_cols, canvas_rows, false)?,
+                    options.profile,
+                    1,
+                    false,
+                    None,
+                ),
+            },
+        };
     }
+
+    if !needs_svg && options.profile == SemanticRasterProfile::Direct {
+        return render_grid_direct(
+            state,
+            canvas_cols,
+            canvas_rows,
+            f32::from(options.scale),
+            opaque_background,
+        );
+    }
+    return rasterize_svg_pixmap_scaled(
+        &render_svg_scene(state, canvas_cols, canvas_rows, false)?,
+        options.profile,
+        options.scale,
+        options.system_font_fallback,
+        opaque_background,
+    );
 }
 
 /// The returned bytes are an opaque RGBA frame. The canvas may be larger than
@@ -1218,16 +1381,43 @@ fn rasterize_svg_pixmap(
     profile: SemanticRasterProfile,
     opaque_background: Option<Rgb>,
 ) -> Result<Pixmap> {
+    return rasterize_svg_pixmap_scaled(svg, profile, 1, false, opaque_background);
+}
+
+fn rasterize_svg_pixmap_scaled(
+    svg: &[u8],
+    profile: SemanticRasterProfile,
+    scale: u16,
+    system_font_fallback: bool,
+    opaque_background: Option<Rgb>,
+) -> Result<Pixmap> {
+    let font_set = semantic_font_set()?;
+    let fontdb = if system_font_fallback {
+        Arc::clone(font_set.database_with_system())
+    } else {
+        Arc::clone(font_set.database())
+    };
+
     let options = Options {
-        fontdb: Arc::clone(semantic_font_set()?.database()),
+        fontdb,
         ..Options::default()
     };
     let tree = Tree::from_data(svg, &options)
         .map_err(|error| return render_error(format!("parse deterministic SVG: {error}")))?;
     let size = tree.size().to_int_size();
+    let scale_u32 = u32::from(scale);
+    let scale_f32 = f32::from(scale);
 
     if profile == SemanticRasterProfile::Direct {
-        let mut pixmap = Pixmap::new(size.width(), size.height())
+        let width = size
+            .width()
+            .checked_mul(scale_u32)
+            .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
+        let height = size
+            .height()
+            .checked_mul(scale_u32)
+            .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
+        let mut pixmap = Pixmap::new(width, height)
             .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
 
         if let Some(background) = opaque_background {
@@ -1239,17 +1429,24 @@ fn rasterize_svg_pixmap(
             ));
         }
 
-        resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
+        resvg::render(
+            &tree,
+            Transform::from_scale(scale_f32, scale_f32),
+            &mut pixmap.as_mut(),
+        );
         return Ok(pixmap);
     }
 
+    let super_scale = scale_u32
+        .checked_mul(2)
+        .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
     let width = size
         .width()
-        .checked_mul(2)
+        .checked_mul(super_scale)
         .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
     let height = size
         .height()
-        .checked_mul(2)
+        .checked_mul(super_scale)
         .ok_or_else(|| return render_error("allocate semantic PNG surface"))?;
 
     let mut intermediate = take_intermediate_surface(width, height)?;
@@ -1265,9 +1462,10 @@ fn rasterize_svg_pixmap(
         intermediate.fill(Color::TRANSPARENT);
     }
 
+    let super_f32 = scale_f32 * 2.0;
     resvg::render(
         &tree,
-        Transform::from_scale(2.0, 2.0),
+        Transform::from_scale(super_f32, super_f32),
         &mut intermediate.as_mut(),
     );
 
@@ -1714,5 +1912,82 @@ mod tests {
                 "cursor {style:?}: direct vs SVG max channel diff = {max_channel_diff}"
             );
         }
+    }
+
+    #[test]
+    fn render_png_with_options_validates_scale_and_applies_padding_and_hide_cursor() {
+        let mut vt = GhosttyVt::new(10, 4, 0).expect("create terminal");
+        vt.write(b"hello");
+        let mut state = vt.snapshot().expect("snapshot");
+        state.cursor.visible = true;
+        state.cursor.in_viewport = true;
+        state.cursor.column = Some(6);
+        state.cursor.row = Some(0);
+        state.cursor.style = CursorStyle::Block;
+
+        for invalid_scale in [0u16, 5] {
+            let err = render_png_with_options(
+                &state,
+                &SemanticRenderOptions {
+                    scale: invalid_scale,
+                    ..SemanticRenderOptions::default()
+                },
+            )
+            .expect_err("invalid scale must fail");
+            assert!(err.to_string().contains("scale"), "{err}");
+        }
+
+        let with_cursor = render_png_with_options(
+            &state,
+            &SemanticRenderOptions {
+                scale: 2,
+                padding_px: 10,
+                hide_cursor: false,
+                system_font_fallback: false,
+                ..SemanticRenderOptions::default()
+            },
+        )
+        .expect("render with cursor");
+
+        let without_cursor = render_png_with_options(
+            &state,
+            &SemanticRenderOptions {
+                scale: 2,
+                padding_px: 10,
+                hide_cursor: true,
+                system_font_fallback: true,
+                ..SemanticRenderOptions::default()
+            },
+        )
+        .expect("render without cursor");
+
+        let px_with = Pixmap::decode_png(&with_cursor).expect("decode with cursor");
+        let px_without = Pixmap::decode_png(&without_cursor).expect("decode without cursor");
+        let scaled_pad = 10 * 2;
+
+        assert_eq!(
+            px_with.width(),
+            10 * u32::from(SEMANTIC_CELL_WIDTH) * 2 + scaled_pad * 2
+        );
+        assert_eq!(
+            px_with.height(),
+            4 * u32::from(SEMANTIC_CELL_HEIGHT) * 2 + scaled_pad * 2
+        );
+        assert_eq!(px_with.width(), px_without.width());
+        assert_eq!(px_with.height(), px_without.height());
+
+        // Center of cursor cell at col 6, row 0 (offset by scaled_pad=20, cell 24x48 at 2x).
+        let cx = scaled_pad + 6 * 24 + 12;
+        let cy = scaled_pad + 24;
+        let p_with = px_with.pixel(cx, cy).expect("pixel with cursor");
+        let p_without = px_without.pixel(cx, cy).expect("pixel without cursor");
+        assert_ne!(p_with, p_without, "hide_cursor must remove cursor pixels");
+
+        let bg = state.colors.background;
+
+        assert_eq!(
+            (p_without.red(), p_without.green(), p_without.blue()),
+            (bg.r, bg.g, bg.b)
+        );
     }
 }

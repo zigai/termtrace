@@ -1,5 +1,6 @@
 use crate::cli::{
     artifacts::args::GifLoopArg,
+    frame::config::{merge_frame_settings, parse_frame_json_arg, resolve_user_config_settings},
     parsers::{parse_derivative_video_fps, parse_media_hold_duration},
 };
 use clap::{Args, ValueEnum};
@@ -10,19 +11,19 @@ use std::{
 };
 use termtrace_model::artifact::frame::{
     FrameAspect, FrameBackground, FrameCanvas, FrameCrop, FrameEdge, FrameGradient, FramePosition,
-    FramePreset, FrameRowRange, FrameSettings, FrameShadow, FrameShadowLayer, FrameTitleFont,
-    FrameWindow,
+    FramePreset, FrameRenderer, FrameRowRange, FrameSettings, FrameShadow, FrameShadowLayer,
+    FrameTitleAlign, FrameTitleFont, FrameWindow,
 };
-use termtrace_service::artifacts::FrameVideoOptions;
+use termtrace_service::artifacts::{FrameCaptureOptions, FrameVideoOptions};
 
 #[derive(Debug, Args)]
 pub(in crate::cli) struct FrameArgs {
-    /// Native capture PNG or completed session.
+    /// Capture PNG or live/completed session.
     pub(in crate::cli) input: PathBuf,
-    /// Framed PNG, or `.mp4`, `.gif`, or `.webm` video of a session.
-    #[arg(short = 'o', long)]
-    pub(in crate::cli) out: PathBuf,
-    /// Session state marker, or `end` for the latest presented state; PNG output only.
+    /// Framed PNG/WebP, or `.mp4`, `.gif`, or `.webm` video of a session.
+    #[arg(short = 'o', long, required_unless_present = "clipboard")]
+    pub(in crate::cli) out: Option<PathBuf>,
+    /// Session state marker, or `end` for the latest presented state; still image output only.
     #[arg(long, value_name = "MARKER|end")]
     pub(in crate::cli) at: Option<String>,
     /// Video start marker.
@@ -51,6 +52,9 @@ pub(in crate::cli) struct FrameArgs {
     /// Recorded row range as `START..END`.
     #[arg(long, value_name = "START..END", value_parser = parse_rows)]
     pub(in crate::cli) rows: Option<FrameRowRange>,
+    /// Spotlight a recorded row range as `START..END`, dimming all other rows.
+    #[arg(long, value_name = "START..END", value_parser = parse_rows)]
+    pub(in crate::cli) highlight_rows: Option<FrameRowRange>,
     /// Canvas: `auto`, an aspect ratio like `16:9`, or a fixed pixel width like `1600`.
     #[arg(long, value_parser = parse_canvas)]
     pub(in crate::cli) canvas: Option<FrameCanvas>,
@@ -130,13 +134,47 @@ pub(in crate::cli) fn is_video_output(path: &Path) -> bool {
 }
 
 #[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "Independent CLI flags")]
 pub(in crate::cli) struct FrameStyleArgs {
-    /// Preset applied before every explicit setting.
-    #[arg(long, value_enum, default_value_t = FramePresetArg::Macos)]
-    pub(in crate::cli) preset: FramePresetArg,
+    /// Preset applied before every explicit setting (defaults to `macos`, or user config).
+    #[arg(long, value_enum)]
+    pub(in crate::cli) preset: Option<FramePresetArg>,
+    /// Named preset from `$XDG_CONFIG_HOME/termtrace/frame.json` (`~/.config/termtrace/frame.json`).
+    #[arg(long, value_name = "NAME", conflicts_with = "no_config")]
+    pub(in crate::cli) user_preset: Option<String>,
+    /// Ignore `$XDG_CONFIG_HOME/termtrace/frame.json`.
+    #[arg(long)]
+    pub(in crate::cli) no_config: bool,
+    /// Base frame settings JSON or `@PATH` applied before explicit CLI flags.
+    #[arg(long, value_name = "JSON|@PATH")]
+    pub(in crate::cli) frame_settings: Option<String>,
+    /// Session capture backend for still frames (`native` Ghostty or `semantic` deterministic renderer).
+    #[arg(long, value_enum, default_value_t = FrameRendererArg::Native)]
+    pub(in crate::cli) renderer: FrameRendererArg,
+    /// Integer display scale (`1..=4`) for semantic rendering or unprofiled native captures.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=4))]
+    pub(in crate::cli) scale: Option<u16>,
+    /// Allow installed system fonts as fallback for semantic rendering (CJK, emoji).
+    #[arg(long)]
+    pub(in crate::cli) system_fonts: bool,
+    /// Populate the title from the session's OSC terminal title when `--title` is omitted.
+    #[arg(long)]
+    pub(in crate::cli) auto_title: bool,
+    /// Hide the terminal cursor before framing.
+    #[arg(long)]
+    pub(in crate::cli) hide_cursor: bool,
+    /// Symmetric terminal-background padding in points added around the capture inside the window card.
+    #[arg(long, value_name = "PT")]
+    pub(in crate::cli) inner_padding: Option<f32>,
+    /// Copy the rendered PNG image to the system clipboard (`wl-copy` or `xclip`).
+    #[arg(long)]
+    pub(in crate::cli) clipboard: bool,
     /// Window chrome, overriding the preset.
     #[arg(long, value_enum)]
     pub(in crate::cli) window: Option<FrameWindowArg>,
+    /// Title horizontal alignment inside the title bar.
+    #[arg(long, value_enum)]
+    pub(in crate::cli) title_align: Option<FrameTitleAlignArg>,
     /// Installed title font family.
     #[arg(long)]
     pub(in crate::cli) title_font: Option<String>,
@@ -152,6 +190,15 @@ pub(in crate::cli) struct FrameStyleArgs {
     /// Title bar `#RRGGBB` or `#RRGGBBAA` color; omitted samples the capture.
     #[arg(long)]
     pub(in crate::cli) titlebar_color: Option<String>,
+    /// Title bar height in points, overriding the window style's default.
+    #[arg(long)]
+    pub(in crate::cli) titlebar_height: Option<f32>,
+    /// Title bar bottom divider `#RRGGBB` or `#RRGGBBAA` color.
+    #[arg(long)]
+    pub(in crate::cli) titlebar_divider_color: Option<String>,
+    /// Title bar bottom divider width in pixels; zero disables the divider.
+    #[arg(long)]
+    pub(in crate::cli) titlebar_divider_width: Option<f32>,
     /// Window corner radius in points.
     #[arg(long)]
     pub(in crate::cli) radius: Option<f32>,
@@ -161,33 +208,65 @@ pub(in crate::cli) struct FrameStyleArgs {
     /// Inside edge width in pixels; zero disables the edge.
     #[arg(long)]
     pub(in crate::cli) edge_width: Option<f32>,
+    /// Outer hairline `#RRGGBB` or `#RRGGBBAA` color.
+    #[arg(long)]
+    pub(in crate::cli) outer_edge_color: Option<String>,
+    /// Outer hairline width in pixels; zero disables the outer edge.
+    #[arg(long)]
+    pub(in crate::cli) outer_edge_width: Option<f32>,
     /// Window shadow.
     #[arg(long, value_enum)]
     pub(in crate::cli) shadow: Option<FrameShadowArg>,
-    /// Custom shadow Gaussian blur radius in points.
+    /// Custom shadow Gaussian blur radius in points; zero renders a hard shadow.
     #[arg(long)]
     pub(in crate::cli) shadow_blur: Option<f32>,
+    /// Custom shadow horizontal offset in points; defaults to zero.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(in crate::cli) shadow_offset_x: Option<f32>,
     /// Custom shadow downward offset in points.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(in crate::cli) shadow_offset_y: Option<f32>,
-    /// Custom shadow black opacity from 0 through 1.
+    /// Custom shadow opacity from 0 through 1.
     #[arg(long)]
     pub(in crate::cli) shadow_opacity: Option<f32>,
+    /// Custom shadow `#RRGGBB` or `#RRGGBBAA` color; defaults to `#000000`.
+    #[arg(long)]
+    pub(in crate::cli) shadow_color: Option<String>,
     /// Empty canvas margin in points.
     #[arg(long)]
     pub(in crate::cli) padding: Option<f32>,
     /// Canvas fill: `transparent` or `#RRGGBB`/`#RRGGBBAA`.
-    #[arg(long, value_parser = parse_background, conflicts_with_all = ["background_top", "background_bottom"])]
+    #[arg(long, value_parser = parse_background, conflicts_with_all = ["background_top", "background_bottom", "background_angle"])]
     pub(in crate::cli) background: Option<FrameBackground>,
-    /// Top `#RRGGBB`/`#RRGGBBAA` color of a vertical background gradient.
+    /// Start `#RRGGBB`/`#RRGGBBAA` color of a linear background gradient.
     #[arg(long, requires = "background_bottom")]
     pub(in crate::cli) background_top: Option<String>,
-    /// Bottom `#RRGGBB`/`#RRGGBBAA` color of a vertical background gradient.
+    /// End `#RRGGBB`/`#RRGGBBAA` color of a linear background gradient.
     #[arg(long, requires = "background_top")]
     pub(in crate::cli) background_bottom: Option<String>,
+    /// CSS linear-gradient angle in degrees (`180` top-to-bottom, `90` left-to-right).
+    #[arg(long, requires_all = ["background_top", "background_bottom"], allow_hyphen_values = true)]
+    pub(in crate::cli) background_angle: Option<f32>,
     /// Capture DPI used to turn points into pixels.
     #[arg(long)]
     pub(in crate::cli) dpi: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(in crate::cli) enum FrameRendererArg {
+    /// Real Ghostty pixels captured on a private headless display.
+    Native,
+    /// Fast deterministic semantic renderer using bundled fonts (and optional system fallback).
+    Semantic,
+}
+
+impl From<FrameRendererArg> for FrameRenderer {
+    fn from(value: FrameRendererArg) -> Self {
+        return match value {
+            FrameRendererArg::Native => Self::Native,
+            FrameRendererArg::Semantic => Self::Semantic,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -196,6 +275,22 @@ pub(in crate::cli) enum FramePresetArg {
     Macos,
     /// Hollow traffic-light rings.
     MacosRings,
+    /// Monochrome muted traffic lights.
+    MacosMuted,
+    /// macOS traffic lights with an active title tab pill.
+    MacosTab,
+    /// GNOME Libadwaita header bar.
+    Adwaita,
+    /// Windows 11 Fluent header bar.
+    Windows,
+    /// KDE Breeze title bar.
+    Breeze,
+    /// KDE Klassy Fluent title bar.
+    Klassy,
+    /// Slim OS-neutral header bar with no buttons.
+    Minimal,
+    /// Frameless tiling-WM card with an accent border.
+    Tiling,
     /// No window chrome.
     None,
 }
@@ -205,6 +300,14 @@ impl From<FramePresetArg> for FramePreset {
         return match value {
             FramePresetArg::Macos => Self::Macos,
             FramePresetArg::MacosRings => Self::MacosRings,
+            FramePresetArg::MacosMuted => Self::MacosMuted,
+            FramePresetArg::MacosTab => Self::MacosTab,
+            FramePresetArg::Adwaita => Self::Adwaita,
+            FramePresetArg::Windows => Self::Windows,
+            FramePresetArg::Breeze => Self::Breeze,
+            FramePresetArg::Klassy => Self::Klassy,
+            FramePresetArg::Minimal => Self::Minimal,
+            FramePresetArg::Tiling => Self::Tiling,
             FramePresetArg::None => Self::None,
         };
     }
@@ -216,6 +319,20 @@ pub(in crate::cli) enum FrameWindowArg {
     Macos,
     /// Hollow traffic-light rings.
     MacosRings,
+    /// Monochrome muted traffic lights.
+    MacosMuted,
+    /// macOS traffic lights with an active title tab pill.
+    MacosTab,
+    /// GNOME Libadwaita header bar.
+    Adwaita,
+    /// Windows 11 Fluent header bar.
+    Windows,
+    /// KDE Breeze header bar.
+    Breeze,
+    /// KDE Klassy Fluent header bar.
+    Klassy,
+    /// Slim header bar with no window buttons.
+    Minimal,
     /// No title bar and no buttons.
     None,
 }
@@ -225,7 +342,31 @@ impl From<FrameWindowArg> for FrameWindow {
         return match value {
             FrameWindowArg::Macos => Self::Macos,
             FrameWindowArg::MacosRings => Self::MacosRings,
+            FrameWindowArg::MacosMuted => Self::MacosMuted,
+            FrameWindowArg::MacosTab => Self::MacosTab,
+            FrameWindowArg::Adwaita => Self::Adwaita,
+            FrameWindowArg::Windows => Self::Windows,
+            FrameWindowArg::Breeze => Self::Breeze,
+            FrameWindowArg::Klassy => Self::Klassy,
+            FrameWindowArg::Minimal => Self::Minimal,
             FrameWindowArg::None => Self::None,
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(in crate::cli) enum FrameTitleAlignArg {
+    /// Center the title across the window width.
+    Center,
+    /// Align the title to the left after any left-side controls.
+    Left,
+}
+
+impl From<FrameTitleAlignArg> for FrameTitleAlign {
+    fn from(value: FrameTitleAlignArg) -> Self {
+        return match value {
+            FrameTitleAlignArg::Center => Self::Center,
+            FrameTitleAlignArg::Left => Self::Left,
         };
     }
 }
@@ -269,8 +410,26 @@ impl From<FramePositionArg> for FramePosition {
 }
 
 impl FrameStyleArgs {
+    pub(in crate::cli) fn capture_options(&self) -> FrameCaptureOptions {
+        return FrameCaptureOptions {
+            renderer: self.renderer.into(),
+            scale: self.scale,
+            system_font_fallback: self.system_fonts,
+            overwrite: true,
+        };
+    }
+
     pub(in crate::cli) fn into_settings(self) -> Result<FrameSettings, String> {
+        let mut resolved =
+            resolve_user_config_settings(self.no_config, self.user_preset.as_deref())?;
+
+        if let Some(raw_json) = self.frame_settings.as_deref() {
+            let parsed = parse_frame_json_arg(raw_json)?;
+            merge_frame_settings(&mut resolved, parsed.settings, parsed.has_preset);
+        }
+
         let window = self.window.map(FrameWindow::from);
+        let title_align = self.title_align.map(FrameTitleAlign::from);
         let title_font = title_font(
             self.title_font,
             self.title_font_size,
@@ -278,38 +437,58 @@ impl FrameStyleArgs {
             self.title_color,
         );
 
-        let edge = edge(self.edge_color, self.edge_width);
+        let titlebar_divider = edge(self.titlebar_divider_color, self.titlebar_divider_width);
+        let edge_setting = edge(self.edge_color, self.edge_width);
+        let outer_edge = edge(self.outer_edge_color, self.outer_edge_width);
         let shadow = shadow(
             self.shadow,
             self.shadow_blur,
+            self.shadow_offset_x,
             self.shadow_offset_y,
             self.shadow_opacity,
+            self.shadow_color,
         )?;
 
-        let background = background(self.background, self.background_top, self.background_bottom)?;
+        let background = background(
+            self.background,
+            self.background_top,
+            self.background_bottom,
+            self.background_angle,
+        )?;
 
-        return Ok(FrameSettings {
-            preset: self.preset.into(),
+        let cli_overlay = FrameSettings {
+            preset: self.preset.map_or(FramePreset::Macos, FramePreset::from),
             window,
             title: None,
+            auto_title: self.auto_title,
+            title_align,
             title_font,
             titlebar_color: self.titlebar_color,
+            titlebar_height_points: self.titlebar_height,
+            titlebar_divider,
             radius_points: self.radius,
-            edge,
+            edge: edge_setting,
+            outer_edge,
             shadow,
             padding_points: self.padding,
+            inner_padding_points: self.inner_padding,
             background,
             canvas: None,
             position: None,
             dpi: self.dpi,
             crop: None,
-        });
+            hide_cursor: self.hide_cursor,
+            highlight_rows: None,
+        };
+        merge_frame_settings(&mut resolved, cli_overlay, self.preset.is_some());
+        return Ok(resolved);
     }
 }
 
 impl FrameArgs {
     pub(in crate::cli) fn video_options(&self) -> Result<Option<FrameVideoOptions>, String> {
-        if !is_video_output(&self.out) {
+        let is_video = self.out.as_deref().is_some_and(is_video_output);
+        if !is_video {
             self.video.reject_for_png(&[
                 ("--from", self.from.is_some()),
                 ("--to", self.to.is_some()),
@@ -320,8 +499,40 @@ impl FrameArgs {
 
         if self.at.is_some() {
             return Err(
-                "--at applies only to PNG output; use --from and --to for a video".to_owned(),
+                "--at applies only to PNG/WebP output; use --from and --to for a video".to_owned(),
             );
+        }
+
+        if self.style.clipboard {
+            return Err("--clipboard applies only to still image output, not video".to_owned());
+        }
+
+        if self.style.renderer == FrameRendererArg::Semantic {
+            return Err("video framing does not support --renderer semantic".to_owned());
+        }
+
+        if self.style.scale.is_some() {
+            return Err("video framing does not support --scale".to_owned());
+        }
+
+        if self.style.system_fonts {
+            return Err("video framing does not support --system-fonts".to_owned());
+        }
+
+        if self.style.hide_cursor {
+            return Err("video framing does not support --hide-cursor".to_owned());
+        }
+
+        if self.style.inner_padding.is_some() {
+            return Err("video framing does not support --inner-padding".to_owned());
+        }
+
+        if self.highlight_rows.is_some() {
+            return Err("video framing does not support --highlight-rows".to_owned());
+        }
+
+        if self.style.auto_title {
+            return Err("video framing does not support --auto-title".to_owned());
         }
         return Ok(Some(FrameVideoOptions {
             from: self.from.clone(),
@@ -337,10 +548,31 @@ impl FrameArgs {
 
     pub(in crate::cli) fn into_settings(self) -> Result<FrameSettings, String> {
         let mut settings = self.style.into_settings()?;
-        settings.title = self.title;
-        settings.canvas = self.canvas;
-        settings.position = self.position.map(FramePosition::from);
-        settings.crop = crop(self.trim, self.balance, self.collapse_blank, self.rows);
+
+        if let Some(title) = self.title {
+            settings.title = Some(title);
+        }
+
+        if let Some(canvas) = self.canvas {
+            settings.canvas = Some(canvas);
+        }
+
+        if let Some(position) = self.position {
+            settings.position = Some(FramePosition::from(position));
+        }
+
+        if let Some(crop_overlay) = crop(self.trim, self.balance, self.collapse_blank, self.rows) {
+            let merged = FrameSettings {
+                crop: Some(crop_overlay),
+                ..FrameSettings::default()
+            };
+            merge_frame_settings(&mut settings, merged, false);
+        }
+
+        if let Some(highlight_rows) = self.highlight_rows {
+            settings.highlight_rows = Some(highlight_rows);
+        }
+
         return Ok(settings);
     }
 }
@@ -389,14 +621,21 @@ fn edge(color: Option<String>, width_px: Option<f32>) -> Option<FrameEdge> {
 fn shadow(
     shadow: Option<FrameShadowArg>,
     blur_points: Option<f32>,
+    offset_x_points: Option<f32>,
     offset_y_points: Option<f32>,
     opacity: Option<f32>,
+    color: Option<String>,
 ) -> Result<Option<FrameShadow>, String> {
-    let custom_values = blur_points.is_some() || offset_y_points.is_some() || opacity.is_some();
+    let custom_values = blur_points.is_some()
+        || offset_x_points.is_some()
+        || offset_y_points.is_some()
+        || opacity.is_some()
+        || color.is_some();
+
     let shadow =
         match (shadow, custom_values) {
             (None, true) => return Err(
-                "--shadow-blur, --shadow-offset-y, and --shadow-opacity require --shadow custom"
+                "--shadow-blur, --shadow-offset-x, --shadow-offset-y, --shadow-opacity, and --shadow-color require --shadow custom"
                     .to_owned(),
             ),
             (None, false) => return Ok(None),
@@ -431,8 +670,10 @@ fn shadow(
             };
             FrameShadow::Custom(FrameShadowLayer {
                 blur_points,
+                offset_x_points: offset_x_points.unwrap_or(0.0),
                 offset_y_points,
                 opacity,
+                color,
             })
         }
     };
@@ -444,13 +685,24 @@ fn background(
     background: Option<FrameBackground>,
     top: Option<String>,
     bottom: Option<String>,
+    angle_degrees: Option<f32>,
 ) -> Result<Option<FrameBackground>, String> {
     return match (top, bottom) {
         (Some(top), Some(bottom)) => Ok(Some(FrameBackground::Gradient(FrameGradient {
             top,
             bottom,
+            angle_degrees,
         }))),
-        (None, None) => Ok(background),
+        (None, None) => {
+            if angle_degrees.is_some() {
+                return Err(
+                    "--background-angle requires --background-top and --background-bottom"
+                        .to_owned(),
+                );
+            }
+
+            Ok(background)
+        }
         _ => Err("--background-top and --background-bottom must be used together".to_owned()),
     };
 }
@@ -658,31 +910,76 @@ mod tests {
 
     #[test]
     fn background_gradient_requires_both_colors() {
-        assert!(background(None, Some("#ffffff".to_owned()), None).is_err());
-        assert!(background(None, None, Some("#000000".to_owned())).is_err());
+        assert!(background(None, Some("#ffffff".to_owned()), None, None).is_err());
+        assert!(background(None, None, Some("#000000".to_owned()), None).is_err());
+        assert!(background(None, None, None, Some(135.0)).is_err());
         assert_eq!(
-            background(None, Some("#ffffff".to_owned()), Some("#000000".to_owned())),
+            background(
+                None,
+                Some("#ffffff".to_owned()),
+                Some("#000000".to_owned()),
+                Some(135.0)
+            ),
             Ok(Some(FrameBackground::Gradient(FrameGradient {
                 top: "#ffffff".to_owned(),
                 bottom: "#000000".to_owned(),
+                angle_degrees: Some(135.0),
             })))
         );
     }
 
     #[test]
     fn custom_shadow_requires_every_layer_value() {
-        let error = shadow(Some(FrameShadowArg::Custom), Some(10.0), None, Some(0.5))
-            .expect_err("partial custom shadow must fail");
+        let error = shadow(
+            Some(FrameShadowArg::Custom),
+            Some(10.0),
+            None,
+            None,
+            Some(0.5),
+            None,
+        )
+        .expect_err("partial custom shadow must fail");
         assert!(error.contains("requires --shadow-blur"), "{error}");
+        let ok = shadow(
+            Some(FrameShadowArg::Custom),
+            Some(0.0),
+            Some(6.0),
+            Some(6.0),
+            Some(0.85),
+            Some("#112233".to_owned()),
+        )
+        .expect("custom shadow with x offset and color");
+        assert_eq!(
+            ok,
+            Some(FrameShadow::Custom(FrameShadowLayer {
+                blur_points: 0.0,
+                offset_x_points: 6.0,
+                offset_y_points: 6.0,
+                opacity: 0.85,
+                color: Some("#112233".to_owned()),
+            }))
+        );
     }
 
     #[test]
     fn custom_shadow_values_require_the_custom_kind() {
-        let error = shadow(None, Some(10.0), Some(1.0), Some(0.5))
+        let error = shadow(None, Some(10.0), None, Some(1.0), Some(0.5), None)
             .expect_err("custom values without a kind must fail");
         assert!(error.contains("require --shadow custom"), "{error}");
-        let error = shadow(Some(FrameShadowArg::Soft), Some(10.0), Some(1.0), Some(0.5))
-            .expect_err("custom values with a presets kind must fail");
+
+        let error = shadow(None, None, Some(4.0), None, None, None)
+            .expect_err("offset_x without custom kind must fail");
+        assert!(error.contains("require --shadow custom"), "{error}");
+
+        let error = shadow(
+            Some(FrameShadowArg::Soft),
+            Some(10.0),
+            None,
+            Some(1.0),
+            Some(0.5),
+            None,
+        )
+        .expect_err("custom values with a presets kind must fail");
         assert!(
             error.contains("does not take custom shadow values"),
             "{error}"

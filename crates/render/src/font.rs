@@ -160,6 +160,7 @@ pub struct SemanticFontSet {
     font_set_blake3: String,
     font_faces_css: OnceLock<Arc<str>>,
     database: OnceLock<Arc<Database>>,
+    database_with_system: OnceLock<Arc<Database>>,
 }
 
 impl SemanticFontSet {
@@ -192,7 +193,13 @@ impl SemanticFontSet {
     pub(crate) fn database(&self) -> &Arc<Database> {
         return self
             .database
-            .get_or_init(|| return build_font_database(&self.faces));
+            .get_or_init(|| return build_font_database(&self.faces, false));
+    }
+
+    pub(crate) fn database_with_system(&self) -> &Arc<Database> {
+        return self
+            .database_with_system
+            .get_or_init(|| return build_font_database(&self.faces, true));
     }
 
     /// Decompressed bytes for the requested semantic font role.
@@ -325,15 +332,20 @@ fn load_font_set() -> Result<SemanticFontSet> {
         font_set_blake3: hasher.finalize().to_hex().to_string(),
         font_faces_css: OnceLock::new(),
         database: OnceLock::new(),
+        database_with_system: OnceLock::new(),
     });
 }
 
-fn build_font_database(faces: &[SemanticFontFace; 5]) -> Arc<Database> {
+fn build_font_database(faces: &[SemanticFontFace; 5], include_system: bool) -> Arc<Database> {
     let mut database = Database::new();
     for face in faces {
         let font_data = Arc::<FontBytes>::clone(&face.bytes);
         let font_data: Arc<dyn AsRef<[u8]> + Send + Sync> = font_data;
         database.load_font_source(Source::Binary(font_data));
+    }
+
+    if include_system {
+        database.load_system_fonts();
     }
 
     return Arc::new(database);

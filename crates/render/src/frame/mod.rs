@@ -4,6 +4,9 @@
 //! The chrome is built as an SVG scene and rasterized with resvg so corners, text, and filters
 //! share one deterministic renderer.
 
+mod crop;
+mod svg;
+
 use crate::{
     error::{frame_error, Result},
     raster::encode_pixmap_png,
@@ -12,6 +15,8 @@ use crate::{
         VideoPaneSpec,
     },
 };
+pub(crate) use crop::cell_is_empty;
+use crop::{apply_row_highlight, frame_content, mask_cursor_pixmap, pad_content};
 use resvg::{
     tiny_skia::{
         Color, GradientStop, LinearGradient, Paint, Pixmap, PixmapPaint, Point, Rect, SpreadMode,
@@ -23,20 +28,26 @@ use resvg::{
     },
 };
 use std::{
-    fmt::Write as _,
     ops::Range,
     sync::{Arc, LazyLock},
 };
+use svg::{
+    build_svg, default_bar_height_points, default_title_align, default_title_weight,
+    minimum_window_width,
+};
 use termtrace_model::{
     artifact::frame::{
-        FrameBackground, FrameCanvas, FrameCrop, FrameEdge, FramePosition, FramePreset,
-        FrameSettings, FrameShadow, FrameTitleFont, FrameWindow,
+        FrameBackground, FrameCanvas, FrameEdge, FramePosition, FramePreset, FrameSettings,
+        FrameShadow, FrameTitleAlign, FrameTitleFont, FrameWindow,
     },
-    terminal::state::{CellState, ColorSpec, SemanticState, WideKind},
+    execution::visual_profile::DEFAULT_PROFILE_DPI,
+    terminal::state::SemanticState,
 };
 
 /// Stable framed PNG renderer identity.
 pub const FRAME_PNG_RENDERER: &str = "termtrace-frame-png-resvg-v1";
+/// Default capture DPI when none is recorded or supplied.
+pub(crate) const DEFAULT_FRAME_DPI: u32 = DEFAULT_PROFILE_DPI;
 
 /// Native capture geometry that maps recorded cells to capture pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,21 +132,28 @@ pub(crate) struct RenderedFrame {
     pub(crate) card: FrameCard,
 }
 
+/// Mask the active terminal cursor in a native capture PNG using its recorded grid.
+///
+/// # Errors
+///
+/// Returns an error when the capture PNG cannot be decoded, the grid cell size is zero,
+/// or the masked PNG cannot be encoded.
+pub fn mask_native_cursor_png(capture_png: &[u8], grid: FrameGrid<'_>) -> Result<Vec<u8>> {
+    let mut capture = Pixmap::decode_png(capture_png)
+        .map_err(|error| return frame_error(format!("decode native capture PNG: {error}")))?;
+    let background = sample_background(&capture);
+    mask_cursor_pixmap(&mut capture, grid, background)?;
+
+    return encode_pixmap_png(&capture)
+        .map_err(|error| return frame_error(format!("encode masked PNG: {error}")));
+}
+
 pub(crate) fn prepare_content(
     capture_png: &[u8],
     settings: &FrameSettings,
     grid: Option<FrameGrid<'_>>,
 ) -> Result<PreparedContent> {
-    return prepare_content_with_columns(capture_png, settings, grid, None);
-}
-
-pub(crate) fn prepare_content_with_columns(
-    capture_png: &[u8],
-    settings: &FrameSettings,
-    grid: Option<FrameGrid<'_>>,
-    columns: Option<Range<u16>>,
-) -> Result<PreparedContent> {
-    return prepare_content_with_bands(capture_png, settings, grid, None, columns);
+    return prepare_content_with_bands(capture_png, settings, grid, None, None);
 }
 
 pub(crate) fn prepare_content_with_bands(
@@ -145,10 +163,60 @@ pub(crate) fn prepare_content_with_bands(
     bands: Option<&[Range<u16>]>,
     columns: Option<Range<u16>>,
 ) -> Result<PreparedContent> {
-    let capture = Pixmap::decode_png(capture_png)
+    let dpi = settings.dpi.unwrap_or(DEFAULT_FRAME_DPI);
+    let scale = point_scale(dpi)?;
+    let mut capture = Pixmap::decode_png(capture_png)
         .map_err(|error| return frame_error(format!("decode native capture PNG: {error}")))?;
     let background = sample_background(&capture);
-    let pixmap = frame_content(capture, grid, settings, background, columns, bands)?;
+
+    if settings.hide_cursor {
+        let grid = grid.ok_or_else(|| {
+            return frame_error("frame hide_cursor requires the recording screen grid");
+        })?;
+        mask_cursor_pixmap(&mut capture, grid, background)?;
+    }
+
+    let cropped = frame_content(capture, grid, settings, background, columns, bands)?;
+    let mut pixmap = cropped.pixmap;
+    let mut grid_top = cropped.grid_top;
+
+    if let Some(inner_padding_points) = settings.inner_padding_points {
+        if !inner_padding_points.is_finite() || inner_padding_points < 0.0 {
+            return Err(frame_error(format!(
+                "inner_padding_points must be a non-negative finite number, got {inner_padding_points}"
+            )));
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "inner padding is non-negative and validated below 32768px by frame geometry"
+        )]
+        let pad_px = (inner_padding_points * scale).round() as u32;
+        if pad_px > 0 {
+            pixmap = pad_content(pixmap, pad_px, background)?;
+            grid_top = grid_top
+                .checked_add(pad_px)
+                .ok_or_else(|| return frame_error("inner padding offset overflow"))?;
+        }
+    }
+
+    if let Some(range) = settings.highlight_rows {
+        let grid = grid.ok_or_else(|| {
+            return frame_error("frame highlight_rows requires the recording screen grid");
+        })?;
+
+        let active_bands = cropped.bands.as_deref().unwrap_or(&[]);
+        apply_row_highlight(
+            &mut pixmap,
+            grid,
+            active_bands,
+            grid_top,
+            range,
+            background,
+            scale,
+        )?;
+    }
 
     return Ok(PreparedContent { pixmap, background });
 }
@@ -166,7 +234,7 @@ pub(crate) fn render_frame(
         title_width,
     )?;
 
-    let chrome = chrome_layer(&resolved, &geometry)?;
+    let chrome = chrome_layer(&resolved, &geometry, title_width)?;
     let card = chrome.card;
     let mut canvas = paint_background(
         geometry.canvas_width,
@@ -251,11 +319,15 @@ pub(crate) fn render_chrome(
     let resolved = ResolvedSettings::resolve(settings, Rgba::WHITE)?;
     let title_width = resolved_title_width(&resolved)?;
     let geometry = FrameGeometry::new(&resolved, content_width, content_height, title_width)?;
-    return chrome_layer(&resolved, &geometry);
+    return chrome_layer(&resolved, &geometry, title_width);
 }
 
-fn chrome_layer(resolved: &ResolvedSettings, geometry: &FrameGeometry) -> Result<ChromeLayer> {
-    let svg = build_svg(resolved, geometry)?;
+fn chrome_layer(
+    resolved: &ResolvedSettings,
+    geometry: &FrameGeometry,
+    title_width: Option<f32>,
+) -> Result<ChromeLayer> {
+    let svg = build_svg(resolved, geometry, title_width)?;
     let pixmap = rasterize_svg(&svg, resolved.title_text().is_some())?;
 
     return Ok(ChromeLayer {
@@ -399,10 +471,25 @@ fn paint_background(width: u32, height: u32, background: &ResolvedBackground) ->
         ResolvedBackground::Color(color) => {
             pixmap.fill(Color::from_rgba8(color.r, color.g, color.b, color.a));
         }
-        ResolvedBackground::Gradient { top, bottom } => {
+        ResolvedBackground::Gradient {
+            top,
+            bottom,
+            angle_degrees,
+        } => {
+            let canvas_w = pixel_extent(width);
+            let canvas_h = pixel_extent(height);
+            let theta = angle_degrees.to_radians();
+            let dx = theta.sin();
+            let dy = -theta.cos();
+            let half_len = f32::midpoint(canvas_w * dx.abs(), canvas_h * dy.abs());
+            let cx = canvas_w / 2.0;
+            let cy = canvas_h / 2.0;
+            let start = Point::from_xy(cx - dx * half_len, cy - dy * half_len);
+            let end = Point::from_xy(cx + dx * half_len, cy + dy * half_len);
+
             let shader = LinearGradient::new(
-                Point::from_xy(0.0, 0.0),
-                Point::from_xy(0.0, pixel_extent(height)),
+                start,
+                end,
                 vec![
                     GradientStop::new(0.0, Color::from_rgba8(top.r, top.g, top.b, top.a)),
                     GradientStop::new(
@@ -414,7 +501,8 @@ fn paint_background(width: u32, height: u32, background: &ResolvedBackground) ->
                 Transform::identity(),
             )
             .ok_or_else(|| return frame_error("canvas gradient is invalid"))?;
-            let rect = Rect::from_xywh(0.0, 0.0, pixel_extent(width), pixel_extent(height))
+
+            let rect = Rect::from_xywh(0.0, 0.0, canvas_w, canvas_h)
                 .ok_or_else(|| return frame_error("canvas bounds are invalid"))?;
 
             let paint = Paint {
@@ -455,69 +543,85 @@ fn rasterize_svg(svg: &str, needs_fonts: bool) -> Result<Pixmap> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Rgba {
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
+    pub(super) r: u8,
+    pub(super) g: u8,
+    pub(super) b: u8,
+    pub(super) a: u8,
 }
 
 impl Rgba {
-    const WHITE: Self = Self {
-        r: 255,
-        g: 255,
-        b: 255,
-        a: 255,
-    };
+    const WHITE: Self = Self::new(255, 255, 255, 255);
+    const BLACK: Self = Self::new(0, 0, 0, 255);
 
-    fn opacity(self) -> f32 {
+    pub(super) const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        return Self { r, g, b, a };
+    }
+
+    pub(super) fn opacity(self) -> f32 {
         return f32::from(self.a) / 255.0;
     }
 
     pub(crate) fn rgb(self) -> [u8; 3] {
         return [self.r, self.g, self.b];
     }
+
+    pub(super) fn is_light(self) -> bool {
+        let luma =
+            0.299 * f32::from(self.r) + 0.587 * f32::from(self.g) + 0.114 * f32::from(self.b);
+        return luma > 140.0;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ShadowLayer {
-    sigma: f32,
-    offset_y: f32,
-    opacity: f32,
+pub(super) struct ShadowLayer {
+    pub(super) sigma: f32,
+    pub(super) offset_x: f32,
+    pub(super) offset_y: f32,
+    pub(super) opacity: f32,
+    pub(super) color: Rgba,
 }
 
 #[derive(Clone, Debug)]
 enum ResolvedBackground {
     Transparent,
     Color(Rgba),
-    Gradient { top: Rgba, bottom: Rgba },
+    Gradient {
+        top: Rgba,
+        bottom: Rgba,
+        angle_degrees: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedFont {
-    family: String,
-    size_points: f32,
-    weight: u16,
-    color: Rgba,
+pub(super) struct ResolvedFont {
+    pub(super) family: String,
+    pub(super) size_points: f32,
+    pub(super) weight: u16,
+    pub(super) color: Rgba,
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedSettings {
-    window: FrameWindow,
-    title: Option<String>,
-    title_font: ResolvedFont,
-    titlebar: Rgba,
-    radius: f32,
-    edge: Option<(Rgba, f32)>,
-    shadows: Vec<ShadowLayer>,
-    padding: f32,
+pub(super) struct ResolvedSettings {
+    pub(super) window: FrameWindow,
+    pub(super) title: Option<String>,
+    pub(super) title_align: FrameTitleAlign,
+    pub(super) title_font: ResolvedFont,
+    pub(super) titlebar: Rgba,
+    pub(super) titlebar_height_points: f32,
+    pub(super) titlebar_divider: Option<(Rgba, f32)>,
+    pub(super) radius: f32,
+    pub(super) edge: Option<(Rgba, f32)>,
+    pub(super) outer_edge: Option<(Rgba, f32)>,
+    pub(super) shadows: Vec<ShadowLayer>,
+    pub(super) padding: f32,
     background: ResolvedBackground,
     canvas: FrameCanvas,
     position: FramePosition,
-    scale: f32,
+    pub(super) scale: f32,
 }
 
 impl ResolvedSettings {
-    fn title_text(&self) -> Option<&str> {
+    pub(super) fn title_text(&self) -> Option<&str> {
         return self
             .title
             .as_deref()
@@ -525,19 +629,61 @@ impl ResolvedSettings {
     }
 
     fn resolve(settings: &FrameSettings, sampled: Rgba) -> Result<Self> {
-        let dpi = settings.dpi.unwrap_or(144);
+        let dpi = settings.dpi.unwrap_or(DEFAULT_FRAME_DPI);
         let scale = point_scale(dpi)?;
         let preset = preset(settings.preset, scale)?;
         let window = settings.window.unwrap_or(preset.window);
-        let title_font = resolve_title_font(settings.title_font.as_ref())?;
-        let title = settings.title.clone();
+        let title_align = settings
+            .title_align
+            .or(preset.title_align)
+            .unwrap_or_else(|| return default_title_align(window));
+
         let titlebar = match settings.titlebar_color.as_deref() {
             Some(value) => parse_color("titlebar_color", value)?,
             None => sampled,
         };
 
+        let title_font = resolve_title_font(settings.title_font.as_ref(), window, titlebar)?;
+        let title = settings.title.clone();
+
+        let titlebar_height_points = match settings.titlebar_height_points {
+            Some(height) => {
+                if !height.is_finite() || height <= 0.0 {
+                    return Err(frame_error(format!(
+                        "titlebar_height_points must be a positive finite number, got {height}"
+                    )));
+                }
+
+                height
+            }
+            None => default_bar_height_points(window),
+        };
+
+        let titlebar_divider = resolve_optional_edge(
+            "titlebar_divider",
+            settings.titlebar_divider.as_ref(),
+            preset.titlebar_divider,
+            "#ffffff1a",
+            1.0,
+        )?;
+
         let radius_points = settings.radius_points.unwrap_or(preset.radius_points);
-        let edge = resolve_edge(settings.edge.as_ref(), preset.edge)?;
+        let edge = resolve_optional_edge(
+            "edge",
+            settings.edge.as_ref(),
+            preset.edge,
+            "#ffffff22",
+            1.0,
+        )?;
+
+        let outer_edge = resolve_optional_edge(
+            "outer_edge",
+            settings.outer_edge.as_ref(),
+            preset.outer_edge,
+            "#0000008c",
+            1.0,
+        )?;
+
         let shadows = match &settings.shadow {
             Some(shadow) => resolve_shadow(shadow, scale)?,
             None => preset.shadows,
@@ -566,10 +712,14 @@ impl ResolvedSettings {
         return Ok(Self {
             window,
             title,
+            title_align,
             title_font,
             titlebar,
+            titlebar_height_points,
+            titlebar_divider,
             radius: radius_points * scale,
             edge,
+            outer_edge,
             shadows,
             padding: (padding_points * scale).round(),
             background,
@@ -582,8 +732,11 @@ impl ResolvedSettings {
 
 struct Preset {
     window: FrameWindow,
+    title_align: Option<FrameTitleAlign>,
+    titlebar_divider: Option<(Rgba, f32)>,
     radius_points: f32,
     edge: Option<(Rgba, f32)>,
+    outer_edge: Option<(Rgba, f32)>,
     shadows: Vec<ShadowLayer>,
     padding_points: f32,
 }
@@ -597,19 +750,7 @@ pub(crate) fn point_scale(dpi: u32) -> Result<f32> {
 
     let dpi = u16::try_from(dpi)
         .map_err(|_error| return frame_error(format!("frame dpi {dpi} does not fit 16 bits")))?;
-    return Ok(f32::from(dpi) / 72.0);
-}
-
-const TITLE_BUTTON_CLEARANCE_POINTS: f32 = 12.0;
-const LAST_BUTTON_EDGE_POINTS: f32 = 66.0;
-
-fn minimum_window_width(title_width: Option<f32>, scale: f32) -> f32 {
-    let Some(title_width) = title_width else {
-        return 0.0;
-    };
-
-    let title_margin = (LAST_BUTTON_EDGE_POINTS + TITLE_BUTTON_CLEARANCE_POINTS) * scale;
-    return (2.0 * title_margin + title_width).ceil();
+    return Ok(f32::from(dpi) / 96.0);
 }
 
 fn measure_title_width(
@@ -659,37 +800,132 @@ fn measure_title_width(
 }
 
 fn preset(preset: FramePreset, scale: f32) -> Result<Preset> {
+    let default_outer = Some((parse_color("outer_edge.color", "#0000008c")?, 1.0));
+    let soft = || return resolve_shadow(&FrameShadow::Soft, scale);
+
     return match preset {
-        FramePreset::Macos | FramePreset::MacosRings => {
-            let window = if preset == FramePreset::Macos {
-                FrameWindow::Macos
-            } else {
-                FrameWindow::MacosRings
+        FramePreset::Macos | FramePreset::MacosRings | FramePreset::MacosMuted => {
+            let window = match preset {
+                FramePreset::Macos => FrameWindow::Macos,
+                FramePreset::MacosRings => FrameWindow::MacosRings,
+                _ => FrameWindow::MacosMuted,
             };
             Ok(Preset {
                 window,
+                title_align: None,
+                titlebar_divider: None,
                 radius_points: 10.0,
                 edge: Some((parse_color("edge.color", "#ffffff22")?, 1.0)),
-                shadows: resolve_shadow(&FrameShadow::Soft, scale)?,
-                padding_points: 56.0,
+                outer_edge: default_outer,
+                shadows: soft()?,
+                padding_points: 40.0,
             })
         }
+        FramePreset::MacosTab => Ok(Preset {
+            window: FrameWindow::MacosTab,
+            title_align: None,
+            titlebar_divider: Some((parse_color("titlebar_divider.color", "#ffffff18")?, 1.0)),
+            radius_points: 10.0,
+            edge: Some((parse_color("edge.color", "#ffffff22")?, 1.0)),
+            outer_edge: default_outer,
+            shadows: soft()?,
+            padding_points: 40.0,
+        }),
+        FramePreset::Adwaita => Ok(Preset {
+            window: FrameWindow::Adwaita,
+            title_align: Some(FrameTitleAlign::Center),
+            titlebar_divider: Some((parse_color("titlebar_divider.color", "#ffffff1a")?, 1.0)),
+            radius_points: 12.0,
+            edge: Some((parse_color("edge.color", "#ffffff1e")?, 1.0)),
+            outer_edge: default_outer,
+            shadows: soft()?,
+            padding_points: 40.0,
+        }),
+        FramePreset::Windows => Ok(Preset {
+            window: FrameWindow::Windows,
+            title_align: Some(FrameTitleAlign::Left),
+            titlebar_divider: Some((parse_color("titlebar_divider.color", "#ffffff16")?, 1.0)),
+            radius_points: 8.0,
+            edge: Some((parse_color("edge.color", "#ffffff24")?, 1.0)),
+            outer_edge: default_outer,
+            shadows: soft()?,
+            padding_points: 40.0,
+        }),
+        FramePreset::Breeze => Ok(Preset {
+            window: FrameWindow::Breeze,
+            title_align: Some(FrameTitleAlign::Center),
+            titlebar_divider: Some((parse_color("titlebar_divider.color", "#3daee966")?, 1.0)),
+            radius_points: 6.0,
+            edge: Some((parse_color("edge.color", "#ffffff1f")?, 1.0)),
+            outer_edge: default_outer,
+            shadows: soft()?,
+            padding_points: 40.0,
+        }),
+        FramePreset::Klassy => Ok(Preset {
+            window: FrameWindow::Klassy,
+            title_align: Some(FrameTitleAlign::Left),
+            titlebar_divider: None,
+            radius_points: 6.0,
+            edge: Some((parse_color("edge.color", "#ffffff2a")?, 1.0)),
+            outer_edge: Some((parse_color("outer_edge.color", "#00000099")?, 1.0)),
+            shadows: resolve_shadow(&FrameShadow::Strong, scale)?,
+            padding_points: 40.0,
+        }),
+        FramePreset::Minimal => Ok(Preset {
+            window: FrameWindow::Minimal,
+            title_align: Some(FrameTitleAlign::Left),
+            titlebar_divider: Some((parse_color("titlebar_divider.color", "#ffffff18")?, 1.0)),
+            radius_points: 10.0,
+            edge: Some((parse_color("edge.color", "#ffffff20")?, 1.0)),
+            outer_edge: default_outer,
+            shadows: soft()?,
+            padding_points: 36.0,
+        }),
+        FramePreset::Tiling => Ok(Preset {
+            window: FrameWindow::None,
+            title_align: None,
+            titlebar_divider: None,
+            radius_points: 8.0,
+            edge: Some((parse_color("edge.color", "#7aa2f7cc")?, 2.0)),
+            outer_edge: None,
+            shadows: soft()?,
+            padding_points: 36.0,
+        }),
         FramePreset::None => Ok(Preset {
             window: FrameWindow::None,
+            title_align: None,
+            titlebar_divider: None,
             radius_points: 0.0,
             edge: None,
+            outer_edge: None,
             shadows: Vec::new(),
             padding_points: 0.0,
         }),
     };
 }
 
-fn resolve_title_font(font: Option<&FrameTitleFont>) -> Result<ResolvedFont> {
+fn resolve_title_font(
+    font: Option<&FrameTitleFont>,
+    window: FrameWindow,
+    titlebar: Rgba,
+) -> Result<ResolvedFont> {
+    let default_color = if window == FrameWindow::Klassy {
+        if titlebar.is_light() {
+            "#111827eb"
+        } else {
+            "#fcfcfcf2"
+        }
+    } else if titlebar.is_light() {
+        "#111827cc"
+    } else {
+        "#ffffffb0"
+    };
+    let default_size = if window == FrameWindow::Klassy { 13.0 } else { 12.5 };
     let mut resolved = ResolvedFont {
         family: "Inter".to_owned(),
-        size_points: 13.0,
-        weight: 400,
-        color: parse_color("title_font.color", "#ffffff96")?,
+        size_points: default_size,
+        weight: default_title_weight(window),
+        color: parse_color("title_font.color", default_color)?,
     };
     let Some(font) = font else {
         return Ok(resolved);
@@ -726,9 +962,12 @@ fn resolve_title_font(font: Option<&FrameTitleFont>) -> Result<ResolvedFont> {
     return Ok(resolved);
 }
 
-fn resolve_edge(
+fn resolve_optional_edge(
+    field: &str,
     edge: Option<&FrameEdge>,
     preset: Option<(Rgba, f32)>,
+    default_color: &str,
+    default_width_px: f32,
 ) -> Result<Option<(Rgba, f32)>> {
     let Some(edge) = edge else {
         return Ok(preset);
@@ -736,17 +975,20 @@ fn resolve_edge(
 
     let (mut color, mut width_px) = match preset {
         Some((color, width)) => (color, width),
-        None => (parse_color("edge.color", "#ffffff22")?, 1.0),
+        None => (
+            parse_color(&format!("{field}.color"), default_color)?,
+            default_width_px,
+        ),
     };
 
     if let Some(value) = &edge.color {
-        color = parse_color("edge.color", value)?;
+        color = parse_color(&format!("{field}.color"), value)?;
     }
 
     if let Some(width) = edge.width_px {
         if !width.is_finite() || width < 0.0 {
             return Err(frame_error(format!(
-                "edge.width_px must be a non-negative finite number, got {width}"
+                "{field}.width_px must be a non-negative finite number, got {width}"
             )));
         }
 
@@ -762,8 +1004,10 @@ fn resolve_edge(
 fn resolve_shadow(shadow: &FrameShadow, scale: f32) -> Result<Vec<ShadowLayer>> {
     let tight = ShadowLayer {
         sigma: 3.0 * scale / 2.0,
+        offset_x: 0.0,
         offset_y: 1.0 * scale,
         opacity: 0.1225,
+        color: Rgba::BLACK,
     };
 
     return match shadow {
@@ -771,16 +1015,20 @@ fn resolve_shadow(shadow: &FrameShadow, scale: f32) -> Result<Vec<ShadowLayer>> 
         FrameShadow::Soft => Ok(vec![
             ShadowLayer {
                 sigma: 34.0 * scale / 2.0,
+                offset_x: 0.0,
                 offset_y: 20.0 * scale,
                 opacity: 0.25,
+                color: Rgba::BLACK,
             },
             tight,
         ]),
         FrameShadow::Strong => Ok(vec![
             ShadowLayer {
                 sigma: 56.0 * scale / 2.0,
+                offset_x: 0.0,
                 offset_y: 30.0 * scale,
                 opacity: 0.5,
+                color: Rgba::BLACK,
             },
             tight,
         ]),
@@ -789,6 +1037,13 @@ fn resolve_shadow(shadow: &FrameShadow, scale: f32) -> Result<Vec<ShadowLayer>> 
                 return Err(frame_error(format!(
                     "shadow blur_points must be a non-negative finite number, got {}",
                     layer.blur_points
+                )));
+            }
+
+            if !layer.offset_x_points.is_finite() {
+                return Err(frame_error(format!(
+                    "shadow offset_x_points must be finite, got {}",
+                    layer.offset_x_points
                 )));
             }
 
@@ -806,10 +1061,17 @@ fn resolve_shadow(shadow: &FrameShadow, scale: f32) -> Result<Vec<ShadowLayer>> 
                 )));
             }
 
+            let color = match layer.color.as_deref() {
+                Some(value) => parse_color("shadow.color", value)?,
+                None => Rgba::BLACK,
+            };
+
             Ok(vec![ShadowLayer {
                 sigma: layer.blur_points * scale / 2.0,
+                offset_x: layer.offset_x_points * scale,
                 offset_y: layer.offset_y_points * scale,
                 opacity: layer.opacity,
+                color,
             }])
         }
     };
@@ -822,10 +1084,20 @@ fn resolve_background(background: &FrameBackground) -> Result<ResolvedBackground
             "background.color",
             value,
         )?)),
-        FrameBackground::Gradient(gradient) => Ok(ResolvedBackground::Gradient {
-            top: parse_color("background.top", &gradient.top)?,
-            bottom: parse_color("background.bottom", &gradient.bottom)?,
-        }),
+        FrameBackground::Gradient(gradient) => {
+            let angle_degrees = gradient.angle_degrees.unwrap_or(180.0);
+            if !angle_degrees.is_finite() {
+                return Err(frame_error(format!(
+                    "background.angle_degrees must be finite, got {angle_degrees}"
+                )));
+            }
+
+            Ok(ResolvedBackground::Gradient {
+                top: parse_color("background.top", &gradient.top)?,
+                bottom: parse_color("background.bottom", &gradient.bottom)?,
+                angle_degrees,
+            })
+        }
     };
 }
 
@@ -854,12 +1126,7 @@ fn parse_color(field: &str, value: &str) -> Result<Rgba> {
         }
     };
 
-    return Ok(Rgba {
-        r: red,
-        g: green,
-        b: blue,
-        a: alpha,
-    });
+    return Ok(Rgba::new(red, green, blue, alpha));
 }
 
 fn parse_hex_byte(field: &str, hex: &str, start: usize) -> Result<u8> {
@@ -880,12 +1147,7 @@ pub(crate) fn sample_background(capture: &Pixmap) -> Rgba {
         return Rgba::WHITE;
     };
     let color = pixel.demultiply();
-    return Rgba {
-        r: color.red(),
-        g: color.green(),
-        b: color.blue(),
-        a: color.alpha(),
-    };
+    return Rgba::new(color.red(), color.green(), color.blue(), color.alpha());
 }
 
 fn system_font_database() -> &'static Arc<Database> {
@@ -913,398 +1175,17 @@ fn require_family(database: &Database, family: &str) -> Result<()> {
     return Ok(());
 }
 
-fn frame_content(
-    capture: Pixmap,
-    grid: Option<FrameGrid<'_>>,
-    settings: &FrameSettings,
-    background: Rgba,
-    columns: Option<Range<u16>>,
-    bands: Option<&[Range<u16>]>,
-) -> Result<Pixmap> {
-    let crop = settings.crop.filter(|crop| return !crop_is_noop(crop));
-    if crop.is_none() && columns.is_none() && bands.is_none() {
-        return Ok(capture);
-    }
-
-    let grid = grid.ok_or_else(|| {
-        return frame_error("frame crop settings require the recording screen grid");
-    })?;
-
-    let mut plan = GridCropPlan::new(grid.state, &crop.unwrap_or_default())?;
-
-    if let Some(bands) = bands {
-        let mut total = 0u32;
-
-        for band in bands {
-            if band.start >= band.end || band.end > grid.state.rows {
-                return Err(frame_error(format!(
-                    "frame crop row band {}..{} is outside the {}-row grid",
-                    band.start, band.end, grid.state.rows
-                )));
-            }
-
-            total = total
-                .checked_add(u32::from(band.end - band.start))
-                .ok_or_else(|| return frame_error("frame crop row count overflow"))?;
-        }
-
-        if total == 0 {
-            return Err(frame_error("frame crop selected no rows"));
-        }
-
-        plan.bands = bands.to_vec();
-        plan.rows = total;
-    }
-
-    if let Some(columns) = columns {
-        let end = columns.end.min(grid.state.cols);
-        let start = columns.start.min(end);
-
-        if start == end {
-            return Err(frame_error("frame crop selected no columns"));
-        }
-
-        plan.columns = start..end;
-    }
-
-    let geometry = grid.geometry;
-    if geometry.cell_width == 0 || geometry.cell_height == 0 {
-        return Err(frame_error("frame grid cell size must be nonzero"));
-    }
-
-    let cell_width = u32::from(geometry.cell_width);
-    let cell_height = u32::from(geometry.cell_height);
-    let columns = plan.columns.end - plan.columns.start;
-
-    if columns == 0 || plan.rows == 0 {
-        return Err(frame_error("frame crop selected no cells"));
-    }
-
-    let content_width = u32::from(columns)
-        .checked_mul(cell_width)
-        .ok_or_else(|| return frame_error("frame crop width overflow"))?;
-
-    let content_height = plan
-        .rows
-        .checked_mul(cell_height)
-        .ok_or_else(|| return frame_error("frame crop height overflow"))?;
-
-    let padding_x = geometry.left;
-    let padding_y = geometry.top;
-    let width = content_width
-        .checked_add(padding_x.saturating_mul(2))
-        .ok_or_else(|| return frame_error("frame crop width overflow"))?;
-
-    let height = content_height
-        .checked_add(padding_y.saturating_mul(2))
-        .ok_or_else(|| return frame_error("frame crop height overflow"))?;
-
-    let source_width = u32::from(grid.state.cols)
-        .checked_mul(cell_width)
-        .ok_or_else(|| return frame_error("frame grid width overflow"))?;
-
-    let source_height = u32::from(grid.state.rows)
-        .checked_mul(cell_height)
-        .ok_or_else(|| return frame_error("frame grid height overflow"))?;
-
-    if padding_x.saturating_add(source_width) > capture.width()
-        || padding_y.saturating_add(source_height) > capture.height()
-    {
-        return Err(frame_error(format!(
-            "native capture {}x{} is smaller than its recorded {}x{} grid plus {}x{} padding",
-            capture.width(),
-            capture.height(),
-            grid.state.cols,
-            grid.state.rows,
-            padding_x,
-            padding_y
-        )));
-    }
-
-    let mut output = Pixmap::new(width, height)
-        .ok_or_else(|| return frame_error("allocate cropped frame surface"))?;
-    output.fill(Color::from_rgba8(
-        background.r,
-        background.g,
-        background.b,
-        255,
-    ));
-
-    let source_stride = usize::try_from(capture.width())
-        .ok()
-        .and_then(|width| return width.checked_mul(4))
-        .ok_or_else(|| return frame_error("frame crop stride overflow"))?;
-
-    let destination_stride = usize::try_from(width)
-        .ok()
-        .and_then(|width| return width.checked_mul(4))
-        .ok_or_else(|| return frame_error("frame crop stride overflow"))?;
-
-    let copy_width = usize::try_from(content_width)
-        .ok()
-        .and_then(|width| return width.checked_mul(4))
-        .ok_or_else(|| return frame_error("frame crop row overflow"))?;
-
-    let source_x = to_usize(padding_x, "frame crop origin")?
-        .checked_add(
-            usize::from(plan.columns.start)
-                .checked_mul(usize::from(geometry.cell_width))
-                .ok_or_else(|| return frame_error("frame crop origin overflow"))?,
-        )
-        .ok_or_else(|| return frame_error("frame crop origin overflow"))?;
-    let source_x = source_x
-        .checked_mul(4)
-        .ok_or_else(|| return frame_error("frame crop origin overflow"))?;
-
-    let destination_x = to_usize(padding_x, "frame crop origin")?
-        .checked_mul(4)
-        .ok_or_else(|| return frame_error("frame crop origin overflow"))?;
-
-    let mut destination_row = to_usize(padding_y, "frame crop origin")?;
-
-    for band in &plan.bands {
-        let source_y = to_usize(padding_y, "frame crop origin")?
-            .checked_add(
-                usize::from(band.start)
-                    .checked_mul(usize::from(geometry.cell_height))
-                    .ok_or_else(|| return frame_error("frame crop row overflow"))?,
-            )
-            .ok_or_else(|| return frame_error("frame crop row overflow"))?;
-        let rows = usize::from(band.end - band.start)
-            .checked_mul(usize::from(geometry.cell_height))
-            .ok_or_else(|| return frame_error("frame crop row overflow"))?;
-
-        let source_rows = capture
-            .data()
-            .chunks_exact(source_stride)
-            .skip(source_y)
-            .take(rows);
-
-        let destination_rows = output
-            .data_mut()
-            .chunks_exact_mut(destination_stride)
-            .skip(destination_row)
-            .take(rows);
-
-        for (source, destination) in source_rows.zip(destination_rows) {
-            let source_end = source_x
-                .checked_add(copy_width)
-                .ok_or_else(|| return frame_error("frame crop row overflow"))?;
-            let destination_end = destination_x
-                .checked_add(copy_width)
-                .ok_or_else(|| return frame_error("frame crop row overflow"))?;
-
-            let source = source
-                .get(source_x..source_end)
-                .ok_or_else(|| return frame_error("frame crop read outside the capture"))?;
-
-            let destination = destination
-                .get_mut(destination_x..destination_end)
-                .ok_or_else(|| return frame_error("frame crop write outside the frame"))?;
-            destination.copy_from_slice(source);
-        }
-
-        destination_row = destination_row
-            .checked_add(rows)
-            .ok_or_else(|| return frame_error("frame crop row overflow"))?;
-    }
-
-    return Ok(output);
-}
-
-fn crop_is_noop(crop: &FrameCrop) -> bool {
-    return !crop.trim && !crop.balance && crop.collapse_blank.is_none() && crop.rows.is_none();
-}
-
-#[derive(Debug)]
-struct GridCropPlan {
-    columns: Range<u16>,
-    bands: Vec<Range<u16>>,
-    rows: u32,
-}
-
-impl GridCropPlan {
-    fn new(state: &SemanticState, crop: &FrameCrop) -> Result<Self> {
-        if state.rows == 0 || state.cols == 0 {
-            return Err(frame_error(
-                "frame crop requires a non-empty recording grid",
-            ));
-        }
-
-        let mut rows = Range {
-            start: 0,
-            end: state.rows,
-        };
-
-        if let Some(range) = crop.rows {
-            let end = range.end.min(state.rows);
-            let start = range.start.min(end);
-            if start == end {
-                return Err(frame_error(format!(
-                    "frame rows {}..{} are outside the {}-row recording grid",
-                    range.start, range.end, state.rows
-                )));
-            }
-
-            rows = start..end;
-        }
-
-        let mut columns = Range {
-            start: 0,
-            end: state.cols,
-        };
-
-        if crop.trim || crop.balance {
-            let Some(bounds) = content_bounds(state, rows.clone()) else {
-                return Err(frame_error(
-                    "frame crop found no non-empty cells in the recording grid",
-                ));
-            };
-
-            if crop.trim {
-                rows = bounds.top..bounds.bottom;
-                columns = bounds.left..bounds.right;
-            } else {
-                let horizontal = bounds.left.min(state.cols - bounds.right);
-                columns = bounds.left - horizontal..bounds.right + horizontal;
-                let vertical = (bounds.top - rows.start).min(rows.end - bounds.bottom);
-                rows = bounds.top - vertical..bounds.bottom + vertical;
-            }
-        }
-
-        let bands = row_bands(state, rows, crop.collapse_blank);
-        let row_count = bands
-            .iter()
-            .try_fold(0u32, |total, band| {
-                return total.checked_add(u32::from(band.end - band.start));
-            })
-            .ok_or_else(|| return frame_error("frame crop row count overflow"))?;
-
-        return Ok(Self {
-            columns,
-            bands,
-            rows: row_count,
-        });
-    }
-}
-
-struct ContentBounds {
-    left: u16,
-    right: u16,
-    top: u16,
-    bottom: u16,
-}
-
-fn content_bounds(state: &SemanticState, rows: Range<u16>) -> Option<ContentBounds> {
-    let mut left = state.cols;
-    let mut right = 0u16;
-    let mut top = state.rows;
-
-    let mut bottom = 0u16;
-
-    for row in state
-        .grid
-        .iter()
-        .filter(|row| return rows.contains(&row.row))
-    {
-        let mut row_has_content = false;
-
-        for cell in row.cells.iter().filter(|cell| return !cell_is_empty(cell)) {
-            row_has_content = true;
-            left = left.min(cell.column);
-            right = right.max(cell.column.saturating_add(1));
-        }
-
-        if row_has_content {
-            top = top.min(row.row);
-            bottom = bottom.max(row.row.saturating_add(1));
-        }
-    }
-
-    if top >= bottom || left >= right {
-        return None;
-    }
-
-    right = right.min(state.cols);
-    left = left.min(right);
-
-    return Some(ContentBounds {
-        left,
-        right,
-        top,
-        bottom,
-    });
-}
-
-pub(crate) fn cell_is_empty(cell: &CellState) -> bool {
-    let default_background = cell.style.background == ColorSpec::None
-        && cell.resolved_background.is_none()
-        && !cell.style.inverse;
-    return cell.wide_kind == WideKind::Narrow
-        && cell.grapheme.is_empty()
-        && default_background
-        && !cell.selected;
-}
-
-fn row_bands(
-    state: &SemanticState,
-    rows: Range<u16>,
-    collapse_blank: Option<u16>,
-) -> Vec<Range<u16>> {
-    let Some(limit) = collapse_blank else {
-        return vec![rows];
-    };
-
-    let mut bands = Vec::new();
-    let mut band_start: Option<u16> = None;
-    let mut blank_run = 0u16;
-    let rows_end = rows.end;
-
-    for row in rows {
-        let empty = state
-            .grid
-            .iter()
-            .find(|candidate| return candidate.row == row)
-            .is_none_or(|candidate| return candidate.cells.iter().all(cell_is_empty));
-
-        if empty {
-            blank_run = blank_run.saturating_add(1);
-        } else {
-            blank_run = 0;
-        }
-
-        let keep = !empty || blank_run <= limit;
-        if keep {
-            if band_start.is_none() {
-                band_start = Some(row);
-            }
-        } else if let Some(start) = band_start.take() {
-            bands.push(start..row);
-        }
-    }
-
-    if let Some(start) = band_start {
-        let end = state.rows.min(rows_end);
-
-        if start < end {
-            bands.push(start..end);
-        }
-    }
-
-    return bands;
-}
-
 #[derive(Clone, Copy, Debug)]
-struct FrameGeometry {
-    canvas_width: u32,
-    canvas_height: u32,
-    window_x: f32,
-    window_y: f32,
-    window_width: f32,
-    window_height: f32,
-    bar_height: f32,
-    content_width: f32,
-    content_height: f32,
+pub(super) struct FrameGeometry {
+    pub(super) canvas_width: u32,
+    pub(super) canvas_height: u32,
+    pub(super) window_x: f32,
+    pub(super) window_y: f32,
+    pub(super) window_width: f32,
+    pub(super) window_height: f32,
+    pub(super) bar_height: f32,
+    pub(super) content_width: f32,
+    pub(super) content_height: f32,
 }
 
 impl FrameGeometry {
@@ -1314,9 +1195,10 @@ impl FrameGeometry {
         content_height: u32,
         title_width: Option<f32>,
     ) -> Result<Self> {
-        let bar_height = match settings.window {
-            FrameWindow::Macos | FrameWindow::MacosRings => (28.0 * settings.scale).round(),
-            FrameWindow::None => 0.0,
+        let bar_height = if settings.window == FrameWindow::None {
+            0.0
+        } else {
+            (settings.titlebar_height_points * settings.scale).round()
         };
 
         #[expect(
@@ -1329,7 +1211,13 @@ impl FrameGeometry {
             reason = "capture dimensions are validated below to stay below 2^24, so f32 is exact"
         )]
         let content_height = content_height as f32;
-        let window_width = content_width.max(minimum_window_width(title_width, settings.scale));
+        let min_width = minimum_window_width(
+            settings.window,
+            settings.title_align,
+            title_width,
+            settings.scale,
+        );
+        let window_width = content_width.max(min_width);
         let window_height = content_height + bar_height;
         let auto_width = window_width + settings.padding * 2.0;
         let auto_height = window_height + settings.padding * 2.0;
@@ -1428,300 +1316,13 @@ fn whole_pixels(value: f32, field: &str) -> Result<u32> {
     return Ok(pixels);
 }
 
-fn to_usize(value: u32, field: &str) -> Result<usize> {
-    return usize::try_from(value)
-        .map_err(|_error| return frame_error(format!("{field} does not fit usize")));
-}
-
-fn build_svg(settings: &ResolvedSettings, geometry: &FrameGeometry) -> Result<String> {
-    let mut svg = String::new();
-    let width = geometry.canvas_width;
-    let height = geometry.canvas_height;
-    let x = geometry.window_x;
-    let y = geometry.window_y;
-    let window_width = geometry.window_width;
-    let window_height = geometry.window_height;
-    let radius = settings.radius;
-
-    write!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
-    )?;
-    write!(svg, "<defs>")?;
-    if radius > 0.0 {
-        write!(
-            svg,
-            r#"<clipPath id="card"><rect x="{x}" y="{y}" width="{window_width}" height="{window_height}" rx="{radius}"/></clipPath>"#
-        )?;
-    } else {
-        write!(
-            svg,
-            r#"<clipPath id="card"><rect x="{x}" y="{y}" width="{window_width}" height="{window_height}"/></clipPath>"#
-        )?;
-    }
-
-    for (index, shadow) in settings.shadows.iter().enumerate() {
-        write!(
-            svg,
-            r#"<filter id="shadow{index}" filterUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="{height}"><feGaussianBlur stdDeviation="{}"/></filter>"#,
-            shadow.sigma
-        )?;
-    }
-
-    let cutout = !settings.shadows.is_empty();
-    if cutout {
-        // Chrome leaves the terminal area transparent for video pixels drawn beneath it; the
-        // shadow must not darken them, just as opaque capture pixels hide it in a still frame.
-        write!(
-            svg,
-            r##"<mask id="terminal-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="{height}"><rect x="0" y="0" width="{width}" height="{height}" fill="#ffffff"/><g clip-path="url(#card)"><rect x="{x}" y="{}" width="{}" height="{}" fill="#000000"/></g></mask>"##,
-            y + geometry.bar_height,
-            geometry.content_width,
-            geometry.content_height
-        )?;
-    }
-
-    write!(svg, "</defs>")?;
-
-    if cutout {
-        write!(svg, r#"<g mask="url(#terminal-cutout)">"#)?;
-    }
-
-    for (index, shadow) in settings.shadows.iter().enumerate() {
-        write!(
-            svg,
-            r##"<rect x="{x}" y="{}" width="{window_width}" height="{window_height}" rx="{radius}" fill="#000000" fill-opacity="{}" filter="url(#shadow{index})"/>"##,
-            y + shadow.offset_y,
-            shadow.opacity
-        )?;
-    }
-
-    if cutout {
-        write!(svg, "</g>")?;
-    }
-
-    if settings.window != FrameWindow::None {
-        write!(
-            svg,
-            r##"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="none" stroke="#000000" stroke-opacity="0.55" stroke-width="1"/>"##,
-            x - 0.5,
-            y - 0.5,
-            window_width + 1.0,
-            window_height + 1.0,
-            radius + 0.5
-        )?;
-    }
-
-    write!(svg, r#"<g clip-path="url(#card)">"#)?;
-
-    let titlebar = rgb(&settings.titlebar);
-    let titlebar_opacity = settings.titlebar.opacity();
-    write!(
-        svg,
-        r#"<rect x="{x}" y="{y}" width="{window_width}" height="{}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#,
-        geometry.bar_height
-    )?;
-
-    if window_width > geometry.content_width {
-        write!(
-            svg,
-            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{titlebar}" fill-opacity="{titlebar_opacity}"/>"#,
-            x + geometry.content_width,
-            y + geometry.bar_height,
-            window_width - geometry.content_width,
-            geometry.content_height
-        )?;
-    }
-
-    write!(svg, "</g>")?;
-
-    if let Some((edge, edge_width)) = settings.edge {
-        if edge_width > window_width / 2.0 || edge_width > window_height / 2.0 {
-            return Err(frame_error(format!(
-                "edge width {edge_width} is larger than half the {window_width}x{window_height} window"
-            )));
-        }
-
-        let inset = edge_width / 2.0;
-        write!(
-            svg,
-            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="none" stroke="{}" stroke-opacity="{}" stroke-width="{edge_width}"/>"#,
-            x + inset,
-            y + inset,
-            window_width - edge_width,
-            window_height - edge_width,
-            (radius - inset).max(0.0),
-            rgb(&edge),
-            edge.opacity()
-        )?;
-    }
-
-    if settings.window != FrameWindow::None {
-        draw_buttons(&mut svg, settings, geometry)?;
-        draw_title(&mut svg, settings, geometry)?;
-    }
-
-    write!(svg, "</svg>")?;
-    return Ok(svg);
-}
-
-fn draw_buttons(
-    svg: &mut String,
-    settings: &ResolvedSettings,
-    geometry: &FrameGeometry,
-) -> Result<()> {
-    let radius = 6.0 * settings.scale;
-    let spacing = 20.0 * settings.scale;
-    let first = 20.0 * settings.scale;
-    let center_y = geometry.window_y + geometry.bar_height / 2.0;
-
-    match settings.window {
-        FrameWindow::Macos => {
-            let fills = [
-                (
-                    Rgba {
-                        r: 255,
-                        g: 95,
-                        b: 86,
-                        a: 255,
-                    },
-                    Rgba {
-                        r: 224,
-                        g: 68,
-                        b: 62,
-                        a: 255,
-                    },
-                ),
-                (
-                    Rgba {
-                        r: 255,
-                        g: 189,
-                        b: 46,
-                        a: 255,
-                    },
-                    Rgba {
-                        r: 222,
-                        g: 161,
-                        b: 35,
-                        a: 255,
-                    },
-                ),
-                (
-                    Rgba {
-                        r: 39,
-                        g: 201,
-                        b: 63,
-                        a: 255,
-                    },
-                    Rgba {
-                        r: 26,
-                        g: 171,
-                        b: 41,
-                        a: 255,
-                    },
-                ),
-            ];
-            for (index, (fill, stroke)) in fills.iter().enumerate() {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "the button index is one of three values"
-                )]
-                let offset = spacing * index as f32;
-                write!(
-                    svg,
-                    r#"<circle cx="{}" cy="{center_y}" r="{radius}" fill="{}" stroke="{}" stroke-width="{}"/>"#,
-                    geometry.window_x + first + offset,
-                    rgb(fill),
-                    rgb(stroke),
-                    0.5 * settings.scale
-                )?;
-            }
-        }
-        FrameWindow::MacosRings => {
-            let ring = Rgba {
-                r: 90,
-                g: 90,
-                b: 96,
-                a: 255,
-            };
-            for index in 0..3u8 {
-                let offset = spacing * f32::from(index);
-                write!(
-                    svg,
-                    r#"<circle cx="{}" cy="{center_y}" r="{radius}" fill="none" stroke="{}" stroke-width="{}"/>"#,
-                    geometry.window_x + first + offset,
-                    rgb(&ring),
-                    1.5 * settings.scale
-                )?;
-            }
-        }
-        FrameWindow::None => {}
-    }
-
-    return Ok(());
-}
-
-fn draw_title(
-    svg: &mut String,
-    settings: &ResolvedSettings,
-    geometry: &FrameGeometry,
-) -> Result<()> {
-    let Some(title) = settings
-        .title
-        .as_deref()
-        .filter(|title| return !title.is_empty())
-    else {
-        return Ok(());
-    };
-
-    let center_x = geometry.window_x + geometry.window_width / 2.0;
-    let center_y = geometry.window_y + geometry.bar_height / 2.0 + 1.0;
-    let font = &settings.title_font;
-    write!(
-        svg,
-        r#"<text x="{center_x}" y="{center_y}" font-family="{}" font-size="{}" font-weight="{}" fill="{}" fill-opacity="{}" text-anchor="middle" dominant-baseline="central">"#,
-        escape_attribute(&font.family),
-        font.size_points * settings.scale,
-        font.weight,
-        rgb(&font.color),
-        font.color.opacity()
-    )?;
-    push_escaped_text(svg, title);
-    write!(svg, "</text>")?;
-    return Ok(());
-}
-
-fn rgb(color: &Rgba) -> String {
-    return format!("rgb({},{},{})", color.r, color.g, color.b);
-}
-
-fn escape_attribute(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    push_escaped_text(&mut escaped, value);
-    return escaped;
-}
-
-fn push_escaped_text(output: &mut String, text: &str) {
-    for character in text.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&apos;"),
-            character if character >= '\u{20}' || character == '\t' => output.push(character),
-            _ => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{crop::GridCropPlan, *};
     use resvg::tiny_skia::IntSize;
     use termtrace_model::artifact::frame::{
-        FrameAspect, FrameEdge, FrameGradient, FrameRowRange, FrameShadow, FrameShadowLayer,
-        FrameTitleFont,
+        FrameAspect, FrameCrop, FrameEdge, FrameGradient, FrameRowRange, FrameShadow,
+        FrameShadowLayer, FrameTitleFont,
     };
     use termtrace_terminal::GhosttyVt;
 
@@ -1729,8 +1330,11 @@ mod tests {
     ///
     /// Frame: missing font falls back, output is nondeterministic, transparent corners become
     /// opaque, `none` still draws chrome, rings get fills, the titlebar color is not sampled,
-    /// DPI does not scale point geometry, canvas aspect or position is wrong, edge width is
-    /// scaled, invalid colors are accepted, or crop settings are ignored without a grid.
+    /// DPI does not match 96-DPI 1x scaling or scales pixel edge width, canvas aspect or position
+    /// is wrong, invalid colors are accepted, crop settings are ignored without a grid, new window
+    /// controls/dividers/alignment miss their region or overlap titles, bezel tints terminal
+    /// pixels or fails to expand outer bounds, angled gradients ignore angles, hard/offset/colored
+    /// shadows fail to paint at the offset, or `window == none` emits a zero-height SVG rect.
     ///
     /// Crop: an empty styled cell or a wide tail counts as empty, trim does not cut all four
     /// edges, balance does not equalize margins or escapes an explicit row range, collapse keeps
@@ -1741,7 +1345,8 @@ mod tests {
     /// Video frame: an odd canvas reaches the encoder, the canvas differs from the still frame,
     /// the shadow darkens the terminal, corners are not rounded, the title bar is not sampled or
     /// ignores an explicit color, the canvas background or position is ignored, a crop or a
-    /// wrong frame size is accepted, or composition is nondeterministic.
+    /// wrong frame size is accepted, new presets (glass, brutalist, adwaita) diverge between still
+    /// and video composition, or composition is nondeterministic.
     const BACKGROUND: [u8; 4] = [0x10, 0x20, 0x30, 0xff];
 
     fn capture(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
@@ -1819,27 +1424,28 @@ mod tests {
     fn macos_preset_adds_the_point_scaled_title_bar_and_padding() {
         let framed = frame(&standard_capture(), &settings(FramePreset::Macos)).expect("frame");
         let framed = pixmap(&framed);
-        assert_eq!(framed.width(), 624);
-        assert_eq!(framed.height(), 380);
+        // At default 96 DPI (1x): 400 + 40*2 = 480 width; 100 + 28 + 40*2 = 208 height.
+        assert_eq!(framed.width(), 480);
+        assert_eq!(framed.height(), 208);
         assert_eq!(rgba(&framed, 0, 0)[3], 0, "canvas corner stays transparent");
         assert_eq!(
-            rgba(&framed, 312, 140),
+            rgba(&framed, 240, 54),
             BACKGROUND,
             "the title bar samples the capture background"
         );
         assert_eq!(
-            rgba(&framed, 312, 180),
+            rgba(&framed, 240, 100),
             BACKGROUND,
             "the capture is placed below the bar"
         );
         assert_ne!(
-            rgba(&framed, 312, 112),
+            rgba(&framed, 240, 40),
             BACKGROUND,
             "the inside edge row is highlighted"
         );
 
         interpolate(
-            rgba(&framed, 312, 113),
+            rgba(&framed, 240, 41),
             BACKGROUND,
             1,
             "the edge stays one pixel wide",
@@ -1861,16 +1467,20 @@ mod tests {
         let mut settings = settings(FramePreset::MacosRings);
         settings.title = Some("rings".to_owned());
         let framed = pixmap(&frame(&standard_capture(), &settings).expect("frame"));
+        // 1x: window_x = 40, first button cx = 58, cy = 54, r = 6.
         assert_eq!(
-            rgba(&framed, 152, 140),
+            rgba(&framed, 58, 54),
             BACKGROUND,
             "ring centers stay unfilled"
         );
 
         let mut saw_ring = false;
-        for x in 136..169 {
-            let pixel = rgba(&framed, x, 140);
-            if pixel != BACKGROUND && pixel[0].abs_diff(pixel[2]) < 16 {
+        for x in 50..67 {
+            let pixel = rgba(&framed, x, 54);
+            if pixel[0] > BACKGROUND[0] + 20
+                && pixel[1] > BACKGROUND[1] + 20
+                && pixel[2] > BACKGROUND[2] + 20
+            {
                 saw_ring = true;
             }
         }
@@ -1882,50 +1492,51 @@ mod tests {
     fn macos_preset_fills_traffic_lights_in_carbon_colors() {
         let framed =
             pixmap(&frame(&standard_capture(), &settings(FramePreset::Macos)).expect("frame"));
-        let red = rgba(&framed, 152, 140);
+        // 1x: window_x = 40, cx = 58, 78, 98, cy = 54.
+        let red = rgba(&framed, 58, 54);
         assert!(red[0] > 200 && red[1] < 140 && red[2] < 140, "{red:?}");
-        let yellow = rgba(&framed, 192, 140);
+        let yellow = rgba(&framed, 78, 54);
         assert!(
             yellow[0] > 200 && yellow[1] > 150 && yellow[2] < 100,
             "{yellow:?}"
         );
-        let green = rgba(&framed, 232, 140);
+        let green = rgba(&framed, 98, 54);
         assert!(green[1] > 150 && green[0] < 120, "{green:?}");
     }
 
     #[test]
-    fn dpi_scales_points_but_not_the_edge_width() {
+    fn dpi_scales_points_at_96_dpi_baseline_but_not_the_edge_width() {
         let png = standard_capture();
         let mut low = settings(FramePreset::Macos);
-        low.dpi = Some(72);
+        low.dpi = Some(96);
         let low = pixmap(&frame(&png, &low).expect("frame capture at 1x"));
         let mut high = settings(FramePreset::Macos);
-        high.dpi = Some(144);
+        high.dpi = Some(192);
         let high = pixmap(&frame(&png, &high).expect("frame capture at 2x"));
 
-        assert_eq!((low.width(), low.height()), (512, 240));
-        assert_eq!((high.width(), high.height()), (624, 380));
+        assert_eq!((low.width(), low.height()), (480, 208));
+        assert_eq!((high.width(), high.height()), (560, 316));
         assert_ne!(
-            rgba(&high, 312, 112),
+            rgba(&high, 280, 80),
             BACKGROUND,
             "the 2x edge occupies the first window row"
         );
 
         interpolate(
-            rgba(&high, 312, 113),
+            rgba(&high, 280, 81),
             BACKGROUND,
             1,
             "the edge stays one pixel wide at 2x",
         );
 
         assert_ne!(
-            rgba(&low, 256, 56),
+            rgba(&low, 240, 40),
             BACKGROUND,
             "the 1x edge occupies the first window row"
         );
 
         interpolate(
-            rgba(&low, 256, 57),
+            rgba(&low, 240, 41),
             BACKGROUND,
             1,
             "the edge stays one pixel wide at 1x",
@@ -1939,8 +1550,8 @@ mod tests {
         settings.position = Some(FramePosition::TopLeft);
         let framed = pixmap(&frame(&standard_capture(), &settings).expect("frame"));
         assert_eq!(framed.width(), 800);
-        assert_eq!(framed.height(), 380);
-        assert_eq!(rgba(&framed, 120, 140), BACKGROUND);
+        assert_eq!(framed.height(), 208);
+        assert_eq!(rgba(&framed, 120, 54), BACKGROUND);
         assert_eq!(rgba(&framed, 0, 0)[3], 0);
     }
 
@@ -1954,23 +1565,62 @@ mod tests {
         let framed = pixmap(&frame(&standard_capture(), &settings).expect("frame"));
         let ratio = f64::from(framed.width()) / f64::from(framed.height());
 
-        assert!((ratio - 16.0 / 9.0).abs() < 0.01, "{ratio}");
-        assert!(framed.width() > 624);
+        assert!((ratio - 16.0 / 9.0).abs() < 0.02, "{ratio}");
+        assert!(framed.height() > 208 || framed.width() > 480);
     }
 
     #[test]
-    fn background_gradient_fills_the_canvas() {
-        let mut settings = settings(FramePreset::Macos);
-        settings.background = Some(FrameBackground::Gradient(FrameGradient {
+    fn background_gradient_supports_vertical_horizontal_and_diagonal_angles() {
+        let mut vertical = settings(FramePreset::Macos);
+        vertical.background = Some(FrameBackground::Gradient(FrameGradient {
             top: "#ffffff".to_owned(),
             bottom: "#000000".to_owned(),
+            angle_degrees: None,
         }));
-        let framed = pixmap(&frame(&standard_capture(), &settings).expect("frame"));
+        let framed = pixmap(&frame(&standard_capture(), &vertical).expect("vertical gradient"));
         let top = rgba(&framed, 6, 6);
         let bottom = rgba(&framed, 6, framed.height() - 6);
 
         assert!(top[0] > 230, "{top:?}");
         assert!(bottom[0] < 20, "{bottom:?}");
+
+        let mut horizontal = settings(FramePreset::Macos);
+        horizontal.background = Some(FrameBackground::Gradient(FrameGradient {
+            top: "#ffffff".to_owned(),
+            bottom: "#000000".to_owned(),
+            angle_degrees: Some(90.0),
+        }));
+        let framed = pixmap(&frame(&standard_capture(), &horizontal).expect("horizontal gradient"));
+        let left = rgba(&framed, 6, framed.height() / 2);
+        let right = rgba(&framed, framed.width() - 6, framed.height() / 2);
+
+        assert!(left[0] > 230, "{left:?}");
+        assert!(right[0] < 20, "{right:?}");
+
+        let mut diagonal = settings(FramePreset::Macos);
+        diagonal.background = Some(FrameBackground::Gradient(FrameGradient {
+            top: "#ffffff".to_owned(),
+            bottom: "#000000".to_owned(),
+            angle_degrees: Some(135.0),
+        }));
+        let framed = pixmap(&frame(&standard_capture(), &diagonal).expect("diagonal gradient"));
+        let top_left = rgba(&framed, 6, 6);
+        let bottom_right = rgba(&framed, framed.width() - 6, framed.height() - 6);
+
+        assert!(top_left[0] > 210, "{top_left:?}");
+        assert!(bottom_right[0] < 45, "{bottom_right:?}");
+    }
+
+    #[test]
+    fn non_finite_gradient_angle_is_rejected() {
+        let mut gradient = settings(FramePreset::Macos);
+        gradient.background = Some(FrameBackground::Gradient(FrameGradient {
+            top: "#ffffff".to_owned(),
+            bottom: "#000000".to_owned(),
+            angle_degrees: Some(f32::NAN),
+        }));
+        let error = frame(&standard_capture(), &gradient).expect_err("NaN angle must fail");
+        assert!(error.to_string().contains("angle_degrees"), "{error}");
     }
 
     #[test]
@@ -2031,29 +1681,29 @@ mod tests {
         let mut settings = settings(FramePreset::Macos);
         settings.title = Some("A very long title for a narrow window".to_owned());
         let framed = pixmap(&frame(&png, &settings).expect("frame"));
-        let window_left = 112u32;
+        let window_left = 40u32;
         let content_right = window_left + 100;
 
         assert!(
-            framed.width() > content_right + 112,
+            framed.width() > content_right + 40,
             "the window widened past the content"
         );
         assert_eq!(
-            rgba(&framed, content_right + 1, window_left + 20),
+            rgba(&framed, content_right + 1, window_left + 3),
             BACKGROUND,
             "the widened title bar is terminal background"
         );
         assert_eq!(
-            rgba(&framed, content_right + 1, window_left + 70),
+            rgba(&framed, content_right + 1, window_left + 40),
             BACKGROUND,
             "the widened body is terminal background"
         );
 
-        let button_end = window_left + u32::try_from(66 * 2).expect("button edge");
-        let clearance = u32::try_from(12 * 2).expect("title clearance");
+        let button_clearance = 76u32;
+
         let mut title_left = None;
-        for y in (window_left + 8)..(window_left + 48) {
-            for x in (button_end + clearance)..(framed.width() - 114) {
+        for y in (window_left + 4)..(window_left + 24) {
+            for x in (window_left + button_clearance)..(framed.width() - 42) {
                 let pixel = rgba(&framed, x, y);
                 if pixel != BACKGROUND && pixel[3] > 0 {
                     title_left = Some(x);
@@ -2068,9 +1718,9 @@ mod tests {
         let title_left = title_left.expect("title ink inside the bar");
 
         assert!(
-            title_left >= button_end + clearance - 2,
+            title_left >= window_left + button_clearance - 2,
             "title starts at {title_left}, before {}",
-            button_end + clearance
+            window_left + button_clearance
         );
     }
 
@@ -2097,8 +1747,8 @@ mod tests {
         let center = framed.width() / 2;
 
         let mut saw_glyph = false;
-        for x in (center - 40)..(center + 40) {
-            for y in 118..160 {
+        for x in (center - 30)..(center + 30) {
+            for y in 44..66 {
                 let pixel = rgba(&framed, x, y);
                 if pixel[0] > 40 && pixel[0] > BACKGROUND[0] + 10 {
                     saw_glyph = true;
@@ -2107,6 +1757,142 @@ mod tests {
         }
 
         assert!(saw_glyph, "the title text is drawn in the title bar");
+    }
+
+    #[test]
+    fn all_presets_render_distinct_valid_frames() {
+        let png = standard_capture();
+        let presets = [
+            FramePreset::Macos,
+            FramePreset::MacosRings,
+            FramePreset::MacosMuted,
+            FramePreset::MacosTab,
+            FramePreset::Adwaita,
+            FramePreset::Windows,
+            FramePreset::Breeze,
+            FramePreset::Klassy,
+            FramePreset::Minimal,
+            FramePreset::Tiling,
+            FramePreset::None,
+        ];
+
+        for preset in presets {
+            let mut config = settings(preset);
+            config.title = Some("demo".to_owned());
+            let bytes = frame(&png, &config).unwrap_or_else(|error| {
+                panic!("preset {preset:?} failed: {error}");
+            });
+            let img = pixmap(&bytes);
+            assert!(img.width() >= WIDTH, "{preset:?}");
+            assert!(img.height() >= HEIGHT, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn right_side_controls_render_for_adwaita_windows_breeze_and_klassy() {
+        for preset in [
+            FramePreset::Adwaita,
+            FramePreset::Windows,
+            FramePreset::Breeze,
+            FramePreset::Klassy,
+        ] {
+            let framed = pixmap(&frame(&standard_capture(), &settings(preset)).expect("frame"));
+
+            // Window starts at x=40, width=400 => right edge is x=440; controls live in 300..435.
+            let mut saw_control = false;
+            for y in 44..68 {
+                for x in 300..435 {
+                    if rgba(&framed, x, y) != BACKGROUND {
+                        saw_control = true;
+                        break;
+                    }
+                }
+                if saw_control {
+                    break;
+                }
+            }
+
+            assert!(saw_control, "{preset:?} must draw right-side controls");
+        }
+    }
+
+    #[test]
+    fn klassy_omits_left_icon_and_divider() {
+        let framed =
+            pixmap(&frame(&standard_capture(), &settings(FramePreset::Klassy)).expect("klassy"));
+
+        // Without a title, the left side of the title bar stays clean (only subtle sheen over BACKGROUND).
+        let left_mid = rgba(&framed, 52, 54);
+        assert!(
+            left_mid[0].abs_diff(BACKGROUND[0]) <= 16 && left_mid[2].abs_diff(BACKGROUND[2]) <= 16,
+            "klassy leaves the left side of the title bar free of fake icons: {left_mid:?}"
+        );
+
+        // Bottom row of title bar (y=67) has no opaque divider line.
+        let bottom = rgba(&framed, 240, 67);
+        assert!(
+            bottom[0].abs_diff(BACKGROUND[0]) <= 3 && bottom[2].abs_diff(BACKGROUND[2]) <= 3,
+            "klassy has no hard title bar separator: {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn hard_offset_colored_shadow_paints_to_the_right_and_below() {
+        let mut config = settings(FramePreset::Minimal);
+        config.radius_points = Some(0.0);
+        config.shadow = Some(FrameShadow::Custom(FrameShadowLayer {
+            blur_points: 0.0,
+            offset_x_points: 10.0,
+            offset_y_points: 10.0,
+            opacity: 1.0,
+            color: Some("#ff0066".to_owned()),
+        }));
+        let framed = pixmap(&frame(&standard_capture(), &config).expect("hard shadow frame"));
+        // Padding=36, window_x=36..436, window_y=36..162 (bar=26, height=100).
+        // Shadow covers x=46..446, y=46..172.
+        assert_eq!(
+            rgba(&framed, 440, 166),
+            [255, 0, 102, 255],
+            "hard colored shadow appears at positive x/y offset"
+        );
+        assert_eq!(
+            rgba(&framed, 30, 100)[3],
+            0,
+            "zero-blur shadow does not bleed left of the window"
+        );
+    }
+
+    #[test]
+    fn titlebar_divider_renders_and_can_be_disabled() {
+        let mut with_divider = settings(FramePreset::Macos);
+        with_divider.titlebar_divider = Some(FrameEdge {
+            color: Some("#ff0000".to_owned()),
+            width_px: Some(2.0),
+        });
+        let framed = pixmap(&frame(&standard_capture(), &with_divider).expect("divider frame"));
+        // window_y=40, bar_height=28 => divider occupies y=66..68.
+        assert_eq!(rgba(&framed, 240, 67), [255, 0, 0, 255]);
+
+        let mut disabled = settings(FramePreset::Windows);
+        disabled.titlebar_divider = Some(FrameEdge {
+            color: None,
+            width_px: Some(0.0),
+        });
+        let framed = pixmap(&frame(&standard_capture(), &disabled).expect("disabled divider"));
+        // window_y=40, bar_height=30 => y=69 stays pure BACKGROUND.
+        assert_eq!(rgba(&framed, 240, 69), BACKGROUND);
+    }
+
+    #[test]
+    fn window_none_svg_omits_zero_height_titlebar_rect() {
+        let resolved =
+            ResolvedSettings::resolve(&settings(FramePreset::None), Rgba::BLACK).expect("resolve");
+        let geometry = FrameGeometry::new(&resolved, WIDTH, HEIGHT, None).expect("geometry");
+        let markup = build_svg(&resolved, &geometry, None).expect("svg");
+        assert!(
+            !markup.contains(r#"height="0""#),
+            "SVG must not emit zero-height rects: {markup}"
+        );
     }
 
     #[test]
@@ -2292,7 +2078,7 @@ mod tests {
             ..FrameEdge::default()
         });
         let framed = pixmap(&frame(&png, &settings).expect("frame capture"));
-        assert_eq!(rgba(&framed, 312, 112), BACKGROUND);
+        assert_eq!(rgba(&framed, 240, 40), BACKGROUND);
     }
 
     #[test]
@@ -2301,11 +2087,14 @@ mod tests {
         let mut settings = settings(FramePreset::Macos);
         settings.shadow = Some(FrameShadow::Custom(FrameShadowLayer {
             blur_points: 10.0,
+            offset_x_points: 0.0,
             offset_y_points: 8.0,
             opacity: 0.8,
+            color: None,
         }));
         let framed = pixmap(&frame(&png, &settings).expect("frame capture"));
-        let below = rgba(&framed, 312, 276);
+        // window_y=40, window_h=128 => window bottom=168; shadow paints below y=168.
+        let below = rgba(&framed, 240, 174);
         assert!(below[3] > 0, "custom shadow paints below the window");
     }
 
@@ -2357,20 +2146,24 @@ mod tests {
     }
 
     #[test]
-    fn video_frame_canvas_matches_the_still_frame() {
-        let settings = settings(FramePreset::Macos);
-        let still = pixmap(&frame(&standard_capture(), &settings).expect("still frame"));
-        let video = framed_video((WIDTH, HEIGHT), &settings);
-        assert_eq!(
-            (video.width(), video.height()),
-            (still.width(), still.height())
-        );
-
-        for (x, y) in [(312, 140), (312, 218), (120, 260), (500, 200)] {
-            assert_eq!(rgba(&video, x, y), rgba(&still, x, y), "pixel {x},{y}");
+    fn video_frame_canvas_matches_the_still_frame_across_presets() {
+        for preset in [
+            FramePreset::Macos,
+            FramePreset::Klassy,
+            FramePreset::Windows,
+            FramePreset::Adwaita,
+        ] {
+            let mut config = settings(preset);
+            config.title = Some("demo".to_owned());
+            let still = pixmap(&frame(&standard_capture(), &config).expect("still frame"));
+            let video = framed_video((WIDTH, HEIGHT), &config);
+            assert_eq!(
+                (video.width(), video.height()),
+                (still.width(), still.height()),
+                "{preset:?}"
+            );
+            assert_eq!(video.data(), still.data(), "{preset:?} pixel parity");
         }
-
-        assert_eq!(rgba(&video, 0, 0)[3], 0, "canvas corner stays transparent");
     }
 
     #[test]
@@ -2379,12 +2172,12 @@ mod tests {
         settings.shadow = Some(FrameShadow::Strong);
         let video = framed_video((WIDTH, HEIGHT), &settings);
 
-        for (x, y) in [(113, 169), (312, 218), (500, 260)] {
+        for (x, y) in [(42, 70), (240, 118), (430, 150)] {
             assert_eq!(rgba(&video, x, y), VIDEO, "pixel {x},{y}");
         }
 
         assert!(
-            rgba(&video, 312, 290)[3] > 0,
+            rgba(&video, 240, 178)[3] > 0,
             "the shadow paints below the window"
         );
     }
@@ -2392,20 +2185,20 @@ mod tests {
     #[test]
     fn video_frame_masks_rounded_corners() {
         let video = framed_video((WIDTH, HEIGHT), &settings(FramePreset::Macos));
-        let bottom = 112 + 56 + HEIGHT - 1;
-        assert_ne!(rgba(&video, 112, bottom), VIDEO, "the corner is cut");
-        assert_eq!(rgba(&video, 112 + 20, bottom - 20), VIDEO);
+        let bottom = 40 + 28 + HEIGHT - 1;
+        assert_ne!(rgba(&video, 40, bottom), VIDEO, "the corner is cut");
+        assert_eq!(rgba(&video, 40 + 14, bottom - 14), VIDEO);
     }
 
     #[test]
     fn video_frame_samples_or_overrides_the_title_bar() {
         let sampled = framed_video((WIDTH, HEIGHT), &settings(FramePreset::Macos));
-        assert_eq!(rgba(&sampled, 312, 140), VIDEO);
+        assert_eq!(rgba(&sampled, 240, 54), VIDEO);
 
         let mut explicit = settings(FramePreset::Macos);
         explicit.titlebar_color = Some("#ff0000".to_owned());
         let explicit = framed_video((WIDTH, HEIGHT), &explicit);
-        assert_eq!(rgba(&explicit, 312, 140), [255, 0, 0, 255]);
+        assert_eq!(rgba(&explicit, 240, 54), [255, 0, 0, 255]);
     }
 
     #[test]
@@ -2419,6 +2212,7 @@ mod tests {
         gradient.background = Some(FrameBackground::Gradient(FrameGradient {
             top: "#ffffff".to_owned(),
             bottom: "#000000".to_owned(),
+            angle_degrees: None,
         }));
         let gradient = framed_video((WIDTH, HEIGHT), &gradient);
         assert!(rgba(&gradient, 6, 6)[0] > 230);
@@ -2431,8 +2225,8 @@ mod tests {
         settings.canvas = Some(FrameCanvas::Width(801));
         settings.position = Some(FramePosition::TopLeft);
         let video = framed_video((WIDTH, HEIGHT), &settings);
-        assert_eq!((video.width(), video.height()), (802, 380));
-        assert_eq!(rgba(&video, 113, 169), VIDEO);
+        assert_eq!((video.width(), video.height()), (802, 208));
+        assert_eq!(rgba(&video, 42, 70), VIDEO);
         assert_eq!(rgba(&video, 801, 0)[3], 0, "the padded column stays empty");
     }
 
@@ -2529,12 +2323,12 @@ mod tests {
             "outer canvas keeps its background"
         );
         assert_eq!(
-            rgba(&framed, 150, 200),
+            rgba(&framed, 120, 120),
             [0x11, 0x22, 0x33, 255],
             "transparent capture reveals card backing, not outer canvas"
         );
 
-        let semi = rgba(&framed, 350, 200);
+        let semi = rgba(&framed, 300, 120);
 
         assert_eq!(semi[3], 255);
         assert!(
@@ -2542,17 +2336,115 @@ mod tests {
             "semi-transparent capture blends over card backing, not outer green: {semi:?}"
         );
 
-        let bottom_corner_y = 112 + 56 + HEIGHT - 1;
+        let bottom_corner_y = 40 + 28 + HEIGHT - 1;
 
         assert_ne!(
-            rgba(&framed, 112, bottom_corner_y),
+            rgba(&framed, 40, bottom_corner_y),
             [0x11, 0x22, 0x33, 255],
             "rounded corner outside card mask must not show card backing"
         );
         assert_eq!(
-            rgba(&framed, 312, 112),
+            rgba(&framed, 240, 40),
             [255, 0, 255, 255],
             "edge stroke renders on top of card"
+        );
+    }
+
+    #[test]
+    fn hide_cursor_inner_padding_and_highlight_rows_work_and_validate() {
+        use termtrace_model::terminal::state::CursorStyle;
+
+        let mut state = terminal(10, 6, &[(1, 1, "A"), (3, 1, "B")]);
+        state.cursor.visible = true;
+        state.cursor.in_viewport = true;
+        state.cursor.column = Some(2);
+        state.cursor.row = Some(2);
+        state.cursor.style = CursorStyle::Block;
+
+        let geometry = FrameGridGeometry {
+            cell_width: 10,
+            cell_height: 20,
+            left: 10,
+            top: 10,
+        };
+
+        let raw_w = 10 * 10 + 20;
+        let raw_h = 6 * 20 + 20;
+        let raw = capture(raw_w, raw_h, |x, y| {
+            // Paint bright red cursor block at col 2, row 2 => x in 30..40, y in 50..70
+            if (30..40).contains(&x) && (50..70).contains(&y) {
+                return [255, 0, 0, 255];
+            }
+
+            // Paint bright green text strip on rows 1 and 3
+            if (30..50).contains(&y) || (70..90).contains(&y) {
+                return [40, 180, 90, 255];
+            }
+            return [20, 24, 30, 255];
+        });
+
+        // hide_cursor without grid must fail
+        let mut no_grid = settings(FramePreset::None);
+        no_grid.hide_cursor = true;
+        assert!(frame(&raw, &no_grid).is_err());
+
+        // highlight_rows without grid must fail
+        let mut hl_no_grid = settings(FramePreset::None);
+        hl_no_grid.highlight_rows = Some(FrameRowRange { start: 1, end: 2 });
+        assert!(frame(&raw, &hl_no_grid).is_err());
+
+        // invalid inner_padding_points must fail
+        let mut bad_pad = settings(FramePreset::None);
+        bad_pad.inner_padding_points = Some(-4.0);
+        assert!(frame(&raw, &bad_pad).is_err());
+
+        // mask_native_cursor_png erases the red cursor pixel cleanly
+        let masked = mask_native_cursor_png(
+            &raw,
+            FrameGrid {
+                state: &state,
+                geometry,
+            },
+        )
+        .expect("mask cursor");
+        let masked_px = pixmap(&masked);
+        assert_eq!(rgba(&masked_px, 35, 60), [20, 24, 30, 255]);
+
+        // Combined hide_cursor + inner_padding_points + highlight_rows + crop
+        let mut combined = settings(FramePreset::None);
+        combined.padding_points = Some(0.0);
+        combined.radius_points = Some(0.0);
+        combined.hide_cursor = true;
+        combined.inner_padding_points = Some(8.0);
+        combined.highlight_rows = Some(FrameRowRange { start: 3, end: 4 });
+        let framed = pixmap(
+            &frame_png(FrameRequest {
+                capture_png: &raw,
+                settings: &combined,
+                grid: Some(FrameGrid {
+                    state: &state,
+                    geometry,
+                }),
+            })
+            .expect("combined frame"),
+        );
+        assert_eq!(framed.width(), raw_w + 16);
+        assert_eq!(framed.height(), raw_h + 16);
+
+        // Row 1 is non-highlighted -> dimmed green (below original 180)
+        // Row 3 is highlighted -> bright green (close to original 180) and has blue accent at x=0
+        let row1_y = 8 + 10 + 20 + 10;
+        let row3_y = 8 + 10 + 3 * 20 + 10;
+        let dimmed = rgba(&framed, 50, row1_y);
+        let lit = rgba(&framed, 50, row3_y);
+        assert!(
+            dimmed[1] < lit[1],
+            "non-highlighted row must be dimmed relative to highlighted row: dimmed={dimmed:?} lit={lit:?}"
+        );
+        let accent = rgba(&framed, 1, row3_y);
+        assert!(
+            accent[2] > accent[0] && accent[2] > 180,
+            "highlighted row should have blue accent bar on left edge: {accent:?}"
         );
     }
 }

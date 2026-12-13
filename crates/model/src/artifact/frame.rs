@@ -6,7 +6,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{json, Value};
-use std::{fmt, marker::PhantomData};
+use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 const SHORTHAND_EXTENSION: &str = "x-termtrace-shorthand";
 
@@ -18,6 +18,22 @@ pub enum FramePreset {
     Macos,
     /// macOS window with hollow traffic-light rings.
     MacosRings,
+    /// macOS window with muted monochrome traffic lights.
+    MacosMuted,
+    /// macOS window with traffic lights and an active title tab pill.
+    MacosTab,
+    /// GNOME Libadwaita header bar with a right-side circular close button.
+    Adwaita,
+    /// Windows 11 Fluent header bar with left title and right window controls.
+    Windows,
+    /// KDE Breeze title bar with right chevron and close controls.
+    Breeze,
+    /// KDE Klassy Fluent title bar with bold left title, right controls, and contrast outline.
+    Klassy,
+    /// OS-neutral slim header bar with no window buttons.
+    Minimal,
+    /// Frameless tiling-WM card with a crisp accent border.
+    Tiling,
     /// No window chrome or decoration.
     None,
 }
@@ -30,8 +46,32 @@ pub enum FrameWindow {
     Macos,
     /// Title bar with hollow traffic-light rings.
     MacosRings,
+    /// Title bar with monochrome muted traffic lights.
+    MacosMuted,
+    /// Title bar with macOS traffic lights and an active title tab pill.
+    MacosTab,
+    /// GNOME Libadwaita header bar with a right circular close button.
+    Adwaita,
+    /// Windows 11 Fluent header bar with right minimize, maximize, and close icons.
+    Windows,
+    /// KDE Breeze header bar with right minimize, maximize, and close icons.
+    Breeze,
+    /// KDE Klassy Fluent header bar with bold left title and right controls.
+    Klassy,
+    /// Slim header bar with no window buttons.
+    Minimal,
     /// No title bar and no buttons.
     None,
+}
+
+/// Title horizontal alignment inside the title bar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrameTitleAlign {
+    /// Center the title across the window width.
+    Center,
+    /// Align the title to the left after any left-side controls.
+    Left,
 }
 
 /// Title text font.
@@ -68,12 +108,18 @@ pub struct FrameEdge {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameShadowLayer {
-    /// Gaussian blur radius in points.
+    /// Gaussian blur radius in points; zero renders a hard offset shadow.
     pub blur_points: f32,
+    /// Horizontal offset in points; defaults to zero.
+    #[serde(default)]
+    pub offset_x_points: f32,
     /// Downward offset in points.
     pub offset_y_points: f32,
-    /// Black shadow opacity from 0 through 1.
+    /// Shadow opacity from 0 through 1.
     pub opacity: f32,
+    /// `#RRGGBB` or `#RRGGBBAA` shadow color; defaults to `#000000`.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 /// Shadow cast by the window.
@@ -92,27 +138,30 @@ pub enum FrameShadow {
     Custom(FrameShadowLayer),
 }
 
-/// Vertical two-color background gradient.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// Two-color linear background gradient.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameGradient {
-    /// Top `#RRGGBB` or `#RRGGBBAA` color.
+    /// Start `#RRGGBB` or `#RRGGBBAA` color.
     pub top: String,
-    /// Bottom `#RRGGBB` or `#RRGGBBAA` color.
+    /// End `#RRGGBB` or `#RRGGBBAA` color.
     pub bottom: String,
+    /// CSS linear-gradient angle in degrees (`180` is top-to-bottom, `90` is left-to-right).
+    #[serde(default)]
+    pub angle_degrees: Option<f32>,
 }
 
 /// Canvas fill around the window.
 ///
 /// Input also accepts the bare string `"transparent"` or a `#RRGGBB`/`#RRGGBBAA` color.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum FrameBackground {
     /// Leave the canvas transparent.
     Transparent,
     /// Solid `#RRGGBB` or `#RRGGBBAA` color.
     Color(String),
-    /// Vertical gradient.
+    /// Two-color linear gradient.
     Gradient(FrameGradient),
 }
 
@@ -185,6 +234,29 @@ pub struct FrameCrop {
     pub rows: Option<FrameRowRange>,
 }
 
+/// Capture renderer used when framing a session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrameRenderer {
+    /// Capture real Ghostty pixels on a headless display.
+    #[default]
+    Native,
+    /// Render deterministically from the recorded semantic grid without Ghostty.
+    Semantic,
+}
+
+/// Reusable user defaults and named presets loaded from `frame.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrameUserConfig {
+    /// Base frame settings applied before named presets and explicit overrides.
+    #[serde(default)]
+    pub defaults: Option<FrameSettings>,
+    /// Named user presets selectable by name.
+    #[serde(default)]
+    pub presets: BTreeMap<String, FrameSettings>,
+}
+
 /// Everything that controls one framed capture.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -195,25 +267,43 @@ pub struct FrameSettings {
     /// Window chrome, overriding the preset's chrome.
     #[serde(default)]
     pub window: Option<FrameWindow>,
-    /// Title text; omitted draws no title.
+    /// Title text; omitted draws no title unless `auto_title` is set.
     #[serde(default)]
     pub title: Option<String>,
+    /// Populate the title from the session's recorded OSC window title when `title` is omitted.
+    #[serde(default)]
+    pub auto_title: bool,
+    /// Title horizontal alignment inside the title bar.
+    #[serde(default)]
+    pub title_align: Option<FrameTitleAlign>,
     /// Title font, overriding the preset's font.
     #[serde(default)]
     pub title_font: Option<FrameTitleFont>,
     /// Title bar fill; omitted samples the capture background.
     #[serde(default)]
     pub titlebar_color: Option<String>,
+    /// Title bar height in points, overriding the window style's default.
+    #[serde(default)]
+    pub titlebar_height_points: Option<f32>,
+    /// Horizontal divider line between the title bar and terminal content.
+    #[serde(default)]
+    pub titlebar_divider: Option<FrameEdge>,
     /// Window corner radius in points.
     #[serde(default)]
     pub radius_points: Option<f32>,
     /// Inside edge highlight.
     #[serde(default)]
     pub edge: Option<FrameEdge>,
+    /// Outer hairline border around the window perimeter.
+    #[serde(default)]
+    pub outer_edge: Option<FrameEdge>,
     /// Shadow under the window.
     #[serde(default)]
     #[schemars(schema_with = "shadow_input")]
     pub shadow: Option<FrameShadow>,
+    /// Extra terminal-background padding added around the capture before framing, in points.
+    #[serde(default)]
+    pub inner_padding_points: Option<f32>,
     /// Empty canvas margin in points.
     #[serde(default)]
     pub padding_points: Option<f32>,
@@ -231,6 +321,12 @@ pub struct FrameSettings {
     /// Capture DPI used to turn points into pixels.
     #[serde(default)]
     pub dpi: Option<u32>,
+    /// Hide or mask the terminal cursor using canonical cursor geometry.
+    #[serde(default)]
+    pub hide_cursor: bool,
+    /// Dim recorded rows outside this half-open range; requires a session grid.
+    #[serde(default)]
+    pub highlight_rows: Option<FrameRowRange>,
     /// Recording grid crop.
     #[serde(default)]
     pub crop: Option<FrameCrop>,
@@ -534,13 +630,36 @@ mod tests {
         round_trip(
             &FrameShadow::Custom(FrameShadowLayer {
                 blur_points: 12.0,
+                offset_x_points: 2.0,
                 offset_y_points: 4.0,
                 opacity: 0.5,
+                color: Some("#112233".to_owned()),
             }),
             &json!({
                 "kind": "custom",
-                "value": {"blur_points": 12.0, "offset_y_points": 4.0, "opacity": 0.5},
+                "value": {
+                    "blur_points": 12.0,
+                    "offset_x_points": 2.0,
+                    "offset_y_points": 4.0,
+                    "opacity": 0.5,
+                    "color": "#112233",
+                },
             }),
+        );
+
+        assert_eq!(
+            serde_json::from_value::<FrameShadow>(json!({
+                "kind": "custom",
+                "value": {"blur_points": 12.0, "offset_y_points": 4.0, "opacity": 0.5},
+            }))
+            .unwrap(),
+            FrameShadow::Custom(FrameShadowLayer {
+                blur_points: 12.0,
+                offset_x_points: 0.0,
+                offset_y_points: 4.0,
+                opacity: 0.5,
+                color: None,
+            })
         );
 
         round_trip(
@@ -557,8 +676,25 @@ mod tests {
             &FrameBackground::Gradient(FrameGradient {
                 top: "#000000".to_owned(),
                 bottom: "#ffffff".to_owned(),
+                angle_degrees: Some(135.0),
             }),
-            &json!({"kind": "gradient", "value": {"top": "#000000", "bottom": "#ffffff"}}),
+            &json!({
+                "kind": "gradient",
+                "value": {"top": "#000000", "bottom": "#ffffff", "angle_degrees": 135.0}
+            }),
+        );
+
+        assert_eq!(
+            serde_json::from_value::<FrameBackground>(json!({
+                "kind": "gradient",
+                "value": {"top": "#000000", "bottom": "#ffffff"},
+            }))
+            .unwrap(),
+            FrameBackground::Gradient(FrameGradient {
+                top: "#000000".to_owned(),
+                bottom: "#ffffff".to_owned(),
+                angle_degrees: None,
+            })
         );
 
         round_trip(&FrameCanvas::Auto, &json!({"kind": "auto"}));

@@ -66,8 +66,37 @@ pub fn native_capture_target(
     session: &Path,
     viewport: Option<CaptureTarget>,
 ) -> Result<(CaptureTarget, Option<GeometrySolveReport>)> {
+    return native_capture_target_with_dpi(helper, session, viewport, None);
+}
+
+/// Resolve the native capture viewport with an optional display DPI override for unprofiled
+/// sessions (for example, `192` for 2x `HiDPI` captures).
+///
+/// # Errors
+///
+/// Returns an error when `dpi_override` disagrees with a recorded native visual profile DPI,
+/// the session manifest or Ghostty profile cannot be restored, or no viewport reproduces the
+/// session's canonical terminal grid.
+pub fn native_capture_target_with_dpi(
+    helper: &Path,
+    session: &Path,
+    viewport: Option<CaptureTarget>,
+    dpi_override: Option<u32>,
+) -> Result<(CaptureTarget, Option<GeometrySolveReport>)> {
     let manifest = read_manifest(session)?;
-    let profile_dpi = manifest.native_profile_dpi();
+    let recorded_dpi = manifest.native_profile_dpi();
+    if let (Some(recorded), Some(requested)) = (recorded_dpi, dpi_override)
+        && recorded != requested
+    {
+        return Err(Error::InvalidReplay {
+            reason: format!(
+                "recorded session DPI is {recorded}, but requested DPI {requested} disagrees"
+            ),
+            source: None,
+        });
+    }
+
+    let profile_dpi = recorded_dpi.or(dpi_override);
 
     if let Some(target) = viewport
         && profile_dpi.is_none()
@@ -75,7 +104,7 @@ pub fn native_capture_target(
         return Ok((target, None));
     }
 
-    let initial = manifest
+    let mut initial = manifest
         .geometry_provenance
         .capture_target
         .unwrap_or_else(|| {
@@ -92,6 +121,21 @@ pub fn native_capture_target(
                     .max(MIN_VIEWPORT_HEIGHT),
             );
         });
+
+    if recorded_dpi.is_none()
+        && let Some(dpi) = dpi_override
+        && dpi > 96
+    {
+        let scale_dim = |value: u16| -> u16 {
+            let scaled = (u32::from(value).saturating_mul(dpi)).div_ceil(96);
+            return u16::try_from(scaled).unwrap_or(u16::MAX);
+        };
+        initial = CaptureTarget {
+            width: scale_dim(initial.width).max(MIN_VIEWPORT_WIDTH),
+            height: scale_dim(initial.height).max(MIN_VIEWPORT_HEIGHT),
+            padding: initial.padding,
+        };
+    }
 
     let profile = if let Some(provenance) = &manifest.ghostty_visual {
         if provenance.replay_profile != layout::GHOSTTY_REPLAY_PROFILE {
@@ -112,7 +156,7 @@ pub fn native_capture_target(
         resolve_ghostty_profile(None, GhosttyVisualOverrides::default())?
     };
 
-    if profile_dpi.is_some() {
+    if recorded_dpi.is_some() {
         verify_profile_fonts(&profile.replay_config, &profile.effective_config)?;
     }
 
@@ -136,7 +180,7 @@ pub fn native_capture_target(
         return Ok((target, None));
     }
 
-    let report = solve_ghostty_geometry(
+    let report = solve_ghostty_geometry_with_dpi(
         helper,
         manifest.geometry.cols,
         manifest.geometry.rows,
@@ -146,6 +190,7 @@ pub fn native_capture_target(
             .visual_profile
             .as_ref()
             .and_then(|recorded| return recorded.profile.native.as_ref()),
+        profile_dpi,
     )?;
 
     return Ok((report.selected, Some(report)));
@@ -382,6 +427,26 @@ pub fn solve_ghostty_geometry(
     native: Option<&NativeVisualProfile>,
 ) -> Result<GeometrySolveReport> {
     let dpi = native.map(NativeVisualProfile::resolved_dpi);
+    return solve_ghostty_geometry_with_dpi(
+        helper,
+        required_cols,
+        required_rows,
+        initial,
+        profile,
+        native,
+        dpi,
+    );
+}
+
+fn solve_ghostty_geometry_with_dpi(
+    helper: &Path,
+    required_cols: u16,
+    required_rows: u16,
+    initial: CaptureTarget,
+    profile: &ResolvedGhosttyProfile,
+    native: Option<&NativeVisualProfile>,
+    dpi: Option<u32>,
+) -> Result<GeometrySolveReport> {
     let padding = if native.is_some_and(|native| return native.padding_points.is_some()) {
         PaddingSearch::Fixed
     } else {
@@ -654,6 +719,24 @@ pub(super) fn validate_capture(
     viewport_width: u16,
     viewport_height: u16,
 ) -> Result<()> {
+    return validate_capture_with_scaling(
+        expected,
+        source,
+        reported,
+        viewport_width,
+        viewport_height,
+        false,
+    );
+}
+
+pub(super) fn validate_capture_with_scaling(
+    expected: SessionGeometry,
+    source: GeometrySource,
+    reported: TerminalGeometryReport,
+    viewport_width: u16,
+    viewport_height: u16,
+    dpi_overridden: bool,
+) -> Result<()> {
     validate_report(reported)?;
 
     if (reported.cols, reported.rows) != (expected.cols, expected.rows) {
@@ -665,7 +748,8 @@ pub(super) fn validate_capture(
         });
     }
 
-    if source == GeometrySource::GhosttyFit
+    if !dpi_overridden
+        && source == GeometrySource::GhosttyFit
         && (reported.text_width, reported.text_height)
             != (expected.pixel_width, expected.pixel_height)
     {

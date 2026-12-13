@@ -21,7 +21,10 @@ mod video;
 
 pub use compare::CompareOutcome;
 pub use compare_video::{CompareVideoMarkers, CompareVideoOutcome};
-pub use frame::FrameOutcome;
+pub use frame::{
+    encode_png_as_webp, frame_grid_for_native_capture, write_image_output, FrameCaptureOptions,
+    FrameOutcome,
+};
 pub use frame_video::{FrameVideoOptions, FrameVideoOutcome};
 pub use termtrace_media::presentation::{output_frames_for_source_frame, source_for_output_frame};
 pub use video::{

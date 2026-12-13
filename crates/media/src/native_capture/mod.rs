@@ -22,7 +22,8 @@ pub use crate::{Error, Result};
 pub use capability::native_capabilities;
 pub use capture::{capture, check_video_source, resolve_display_scaling, DisplayScaling};
 pub use geometry::{
-    native_capture_target, preflight_visual_profile, probe_ghostty_geometry, solve_ghostty_geometry,
+    native_capture_target, native_capture_target_with_dpi, preflight_visual_profile,
+    probe_ghostty_geometry, solve_ghostty_geometry,
 };
 pub use original::{
     capture_original, verify_original_capture, OriginalCapture, OriginalCaptureBackend,

@@ -124,8 +124,8 @@ pub mod artifacts {
     pub use termtrace_model::artifact::derivative::{DerivativeFormat, GifLoop};
     pub use termtrace_model::artifact::frame::{
         FrameAspect, FrameBackground, FrameCanvas, FrameCrop, FrameEdge, FrameGradient,
-        FramePosition, FramePreset, FrameRowRange, FrameSettings, FrameShadow, FrameShadowLayer,
-        FrameTitleFont, FrameWindow,
+        FramePosition, FramePreset, FrameRenderer, FrameRowRange, FrameSettings, FrameShadow,
+        FrameShadowLayer, FrameTitleAlign, FrameTitleFont, FrameUserConfig, FrameWindow,
     };
     pub use termtrace_model::artifact::presentation::{
         AnnotationAnchor, AnnotationPosition, AnnotationScope, AnnotationStyle, CaptionLayout,
@@ -141,9 +141,9 @@ pub mod artifacts {
     pub use termtrace_model::terminal::replay::StateSelection;
     pub use termtrace_service::artifacts::{
         output_frames_for_source_frame, source_for_output_frame, ArtifactService, CompareOutcome,
-        CompareVideoMarkers, CompareVideoOutcome, CursorStyle, EditSource, FrameOutcome,
-        FrameVideoOptions, FrameVideoOutcome, VideoMode, VideoOptions, VideoOutcome, VideoPreset,
-        VideoPreview, VideoRender, VideoRenderer, VideoRequest,
+        CompareVideoMarkers, CompareVideoOutcome, CursorStyle, EditSource, FrameCaptureOptions,
+        FrameOutcome, FrameVideoOptions, FrameVideoOutcome, VideoMode, VideoOptions, VideoOutcome,
+        VideoPreset, VideoPreview, VideoRender, VideoRenderer, VideoRequest,
     };
     pub use termtrace_service::client::{Evidence, Native};
 }

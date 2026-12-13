@@ -82,6 +82,33 @@ pub fn replay_endpoint_for_prefix(
     });
 }
 
+/// Resolve the latest presented semantic state within an explicitly captured canonical prefix.
+///
+/// # Errors
+/// Returns validation, replay, missing-prefix, or cancellation failures.
+pub fn semantic_state_for_prefix(
+    session: &Path,
+    boundary: &CanonicalBoundary,
+    cancelled: &AtomicBool,
+) -> Result<SemanticState> {
+    let (header, state) = inspect_latest_presented_prefix(
+        &SessionLayout::new(session).event_log(),
+        boundary,
+        cancelled,
+    )?;
+
+    let manifest = read_manifest(session)?;
+
+    if header.session_id != manifest.session_id
+        || header.session_manifest_hash != manifest_hash(&canonical_manifest_bytes(&manifest)?)
+    {
+        return Err(observation_error(
+            "prefix manifest does not match its canonical header",
+        ));
+    }
+    return Ok(state.state);
+}
+
 /// Resolve the exact byte endpoint for a native replay of a completed state.
 ///
 /// This retains one semantic state and uses the same authenticated caches as observation.

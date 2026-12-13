@@ -1,4 +1,4 @@
-use crate::cli::frame::args::{is_video_output, FrameStyleArgs, VideoOutputArgs};
+use crate::cli::frame::args::{is_video_output, FrameRendererArg, FrameStyleArgs, VideoOutputArgs};
 use clap::{Args, ValueEnum};
 use std::path::PathBuf;
 use termtrace_model::artifact::compare::{CompareCrop, CompareLayout, CompareSettings};
@@ -10,9 +10,9 @@ pub(in crate::cli) struct CompareArgs {
     pub(in crate::cli) before: PathBuf,
     /// Second capture PNG or completed session.
     pub(in crate::cli) after: PathBuf,
-    /// Comparison PNG, or `.mp4`, `.gif`, or `.webm` video of two sessions.
-    #[arg(short = 'o', long)]
-    pub(in crate::cli) out: PathBuf,
+    /// Comparison PNG/WebP, or `.mp4`, `.gif`, or `.webm` video of two sessions.
+    #[arg(short = 'o', long, required_unless_present = "clipboard")]
+    pub(in crate::cli) out: Option<PathBuf>,
     /// First session's state marker, or `end` for the latest presented state; PNG output only.
     #[arg(long = "a-at", value_name = "MARKER|end")]
     pub(in crate::cli) a_at: Option<String>,
@@ -106,7 +106,8 @@ impl From<CompareCropArg> for CompareCrop {
 
 impl CompareArgs {
     pub(in crate::cli) fn video_markers(&self) -> Result<Option<CompareVideoMarkers>, String> {
-        if !is_video_output(&self.out) {
+        let is_video = self.out.as_deref().is_some_and(is_video_output);
+        if !is_video {
             self.video.reject_for_png(&[
                 ("--a-from", self.a_from.is_some()),
                 ("--a-to", self.a_to.is_some()),
@@ -117,11 +118,39 @@ impl CompareArgs {
         }
 
         if self.a_at.is_some() || self.b_at.is_some() {
-            return Err("--a-at and --b-at apply only to PNG output; use --a-from, --a-to, --b-from, and --b-to for a video".to_owned());
+            return Err("--a-at and --b-at apply only to PNG/WebP output; use --a-from, --a-to, --b-from, and --b-to for a video".to_owned());
         }
 
         if self.collapse_blank.is_some() {
             return Err("video compare does not support --collapse-blank".to_owned());
+        }
+
+        if self.style.clipboard {
+            return Err("--clipboard applies only to still image output, not video".to_owned());
+        }
+
+        if self.style.renderer == FrameRendererArg::Semantic {
+            return Err("video compare does not support --renderer semantic".to_owned());
+        }
+
+        if self.style.scale.is_some() {
+            return Err("video compare does not support --scale".to_owned());
+        }
+
+        if self.style.system_fonts {
+            return Err("video compare does not support --system-fonts".to_owned());
+        }
+
+        if self.style.hide_cursor {
+            return Err("video compare does not support --hide-cursor".to_owned());
+        }
+
+        if self.style.inner_padding.is_some() {
+            return Err("video compare does not support --inner-padding".to_owned());
+        }
+
+        if self.style.auto_title {
+            return Err("video compare does not support --auto-title".to_owned());
         }
         return Ok(Some(CompareVideoMarkers {
             a_from: self.a_from.clone(),

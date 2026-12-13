@@ -4,7 +4,7 @@ use crate::{
     error::{frame_error, Result},
     frame::{
         cell_is_empty, point_scale, prepare_content_with_bands, render_canvas_background,
-        render_chrome, render_frame, FrameCard, FrameGrid, PreparedContent,
+        render_chrome, render_frame, FrameCard, FrameGrid, PreparedContent, DEFAULT_FRAME_DPI,
     },
     raster::encode_pixmap_png,
     video::{
@@ -404,7 +404,7 @@ fn layout(
     after: (&Pixmap, &FrameCard),
     settings: &CompareSettings,
 ) -> Result<Placement> {
-    let scale = point_scale(settings.frame.dpi.unwrap_or(144))?;
+    let scale = point_scale(settings.frame.dpi.unwrap_or(DEFAULT_FRAME_DPI))?;
     if !settings.gap_points.is_finite() || settings.gap_points < 0.0 {
         return Err(frame_error(format!(
             "compare gap must be a non-negative finite number of points, got {}",
@@ -912,7 +912,7 @@ mod tests {
             settings: &settings,
         };
         let framed = pixmap(&compare_captures(request).expect("trimmed comparison"));
-        assert_eq!(framed.width(), (3 * cell + padding * 2) * 2 + 48);
+        assert_eq!(framed.width(), (3 * cell + padding * 2) * 2 + 24);
         assert_eq!(framed.height(), 4 * cell + padding * 2);
         assert_eq!(rgba(&framed, 0, 0), [0, 0, 0, 255]);
         assert_eq!(rgba(&framed, padding, padding), [10, 10, 100, 255]);
@@ -948,7 +948,7 @@ mod tests {
             &settings,
         )
         .expect("video compare plan");
-        assert_eq!((plan.width(), plan.height()), (246, 50));
+        assert_eq!((plan.width(), plan.height()), (222, 50));
 
         let before = video_frame(99, 49, [16, 32, 48, 255]);
         let after = video_frame(99, 49, [80, 90, 100, 255]);
@@ -956,8 +956,8 @@ mod tests {
         let canvas = pixmap(&composed.png().expect("encode composed frame"));
         assert_eq!(rgba(&canvas, 0, 0), [16, 32, 48, 255]);
         assert_eq!(rgba(&canvas, 98, 48), [16, 32, 48, 255]);
-        assert_eq!(rgba(&canvas, 146, 0)[3], 0, "the gap stays empty");
-        assert_eq!(rgba(&canvas, 147, 0), [80, 90, 100, 255]);
+        assert_eq!(rgba(&canvas, 122, 0)[3], 0, "the gap stays empty");
+        assert_eq!(rgba(&canvas, 123, 0), [80, 90, 100, 255]);
         assert_eq!(rgba(&canvas, 0, 49)[3], 0, "the odd row is padded");
     }
 
@@ -1033,7 +1033,7 @@ mod tests {
         let framed = pixmap(&compare(&before, &after, &settings).expect("matched comparison"));
         assert_eq!(framed.height(), 80);
 
-        let right_card = 100 + 48;
+        let right_card = 100 + 24;
 
         assert_eq!(rgba(&framed, right_card + 50, 79), [80, 90, 100, 255]);
         assert_eq!(rgba(&framed, 50, 79), [16, 32, 48, 255]);
@@ -1044,10 +1044,10 @@ mod tests {
         let before = solid(100, 50, [16, 32, 48, 255]);
         let after = solid(100, 50, [80, 90, 100, 255]);
         let framed = pixmap(&compare(&before, &after, &settings()).expect("side comparison"));
-        assert_eq!((framed.width(), framed.height()), (248, 50));
+        assert_eq!((framed.width(), framed.height()), (224, 50));
         assert_eq!(rgba(&framed, 0, 0), [16, 32, 48, 255]);
-        assert_eq!(rgba(&framed, 147, 0)[3], 0, "the gap is empty");
-        assert_eq!(rgba(&framed, 148, 0), [80, 90, 100, 255]);
+        assert_eq!(rgba(&framed, 123, 0)[3], 0, "the gap is empty");
+        assert_eq!(rgba(&framed, 124, 0), [80, 90, 100, 255]);
     }
 
     #[test]
@@ -1059,10 +1059,10 @@ mod tests {
             ..settings()
         };
         let framed = pixmap(&compare(&before, &after, &settings).expect("stack comparison"));
-        assert_eq!((framed.width(), framed.height()), (100, 148));
+        assert_eq!((framed.width(), framed.height()), (100, 124));
         assert_eq!(rgba(&framed, 20, 0), [16, 32, 48, 255]);
         assert_eq!(rgba(&framed, 50, 50)[3], 0, "the gap is empty");
-        assert_eq!(rgba(&framed, 50, 98), [80, 90, 100, 255]);
+        assert_eq!(rgba(&framed, 50, 74), [80, 90, 100, 255]);
     }
 
     #[test]
@@ -1075,7 +1075,7 @@ mod tests {
             ..settings()
         };
         let framed = pixmap(&compare(&before, &after, &narrow).expect("narrow auto"));
-        assert_eq!((framed.width(), framed.height()), (100, 148));
+        assert_eq!((framed.width(), framed.height()), (100, 124));
 
         let wide = CompareSettings {
             layout: CompareLayout::Auto,
@@ -1083,7 +1083,7 @@ mod tests {
             ..settings()
         };
         let framed = pixmap(&compare(&before, &after, &wide).expect("wide auto"));
-        assert_eq!((framed.width(), framed.height()), (248, 50));
+        assert_eq!((framed.width(), framed.height()), (224, 50));
     }
 
     #[test]

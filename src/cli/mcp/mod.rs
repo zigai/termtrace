@@ -23,8 +23,9 @@ use std::{
 use termtrace_model::value::path_bytes::PathValue;
 use tokio::runtime::Builder;
 use tools::{
-    AnalyzeInput, BundleInput, GcInput, Invocation, RestartInput, ScreenInput, ScreenshotInput,
-    SendInput, StartInput, StatusInput, StopInput, Structure, WaitInput,
+    AnalyzeInput, BundleInput, CompareInput, FrameInput, GcInput, Invocation, RestartInput,
+    ScreenInput, ScreenshotInput, SendInput, StartInput, StatusInput, StopInput, Structure,
+    WaitInput,
 };
 
 mod execute;
@@ -35,9 +36,10 @@ mod tools;
 const INSTRUCTIONS: &str = "Termtrace records terminal programs and lets you drive them. \
 Call `start` to launch a program in a recorded terminal, `send` to type keys and wait for the \
 screen to react, `screen` or `wait` to read it, and `stop` when done. A completed session can \
-be relaunched with `restart`, and `gc` deletes old completed recordings. Completed sessions \
-support `analyze`, `screenshot`, and `bundle`. Sessions are shared with the `termtrace` CLI \
-by name, and each one is also readable as `termtrace://sessions/{session}` resources. \
+be relaunched with `restart`, and `gc` deletes old completed recordings. Sessions support \
+`screenshot`, `frame`, `compare`, and completed sessions also support `analyze` and `bundle`. \
+Sessions are shared with the `termtrace` CLI by name, and each one is also readable as \
+`termtrace://sessions/{session}` resources. \
 Use these tools instead of the `termtrace` CLI for everything they cover. \
 `start` and `send` results include the new screen, so they need no follow-up `screen` call. \
 Wait for the text you expect with `until` of kind `screen` instead of sleeping, and keep \
@@ -231,7 +233,7 @@ impl Server {
 
     #[tool(
         title = "Capture screenshot",
-        description = "Capture a PNG screenshot of a session and return the image.",
+        description = "Capture a PNG, SVG, or WebP screenshot of a live or completed session (optionally scaled, padded, cursor-hidden, or framed) and return the image.",
         output_schema = outputs::screenshot(),
         annotations(
             read_only_hint = false,
@@ -245,7 +247,45 @@ impl Server {
         Parameters(input): Parameters<ScreenshotInput>,
         context: RequestContext<RoleServer>,
     ) -> StdResult<CallToolResult, ErrorData> {
-        return call(Ok(input.invocation()), &context).await;
+        return call(input.invocation(), &context).await;
+    }
+
+    #[tool(
+        title = "Frame terminal capture",
+        description = "Wrap a capture PNG or a live/completed session state in window chrome, title bar, padding, shadows, optional row highlight, and background, returning the rendered image.",
+        output_schema = outputs::frame(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn frame(
+        &self,
+        Parameters(input): Parameters<FrameInput>,
+        context: RequestContext<RoleServer>,
+    ) -> StdResult<CallToolResult, ErrorData> {
+        return call(input.invocation(), &context).await;
+    }
+
+    #[tool(
+        title = "Compare terminal captures",
+        description = "Render a before/after side-by-side or stacked comparison of two capture PNGs or two live/completed session states, returning the rendered image.",
+        output_schema = outputs::compare(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn compare(
+        &self,
+        Parameters(input): Parameters<CompareInput>,
+        context: RequestContext<RoleServer>,
+    ) -> StdResult<CallToolResult, ErrorData> {
+        return call(input.invocation(), &context).await;
     }
 
     #[tool(
@@ -336,8 +376,8 @@ async fn call(
 
     let mut content = vec![ContentBlock::text(text)];
     if invocation.structure == Structure::Screenshot && completed.succeeded {
-        match screenshot_png(&structured) {
-            Ok(png) => content.push(ContentBlock::image(STANDARD.encode(png), "image/png")),
+        match screenshot_image(&structured) {
+            Ok((bytes, mime)) => content.push(ContentBlock::image(STANDARD.encode(bytes), mime)),
             Err(message) => return Ok(error_result(&message)),
         }
     }
@@ -359,12 +399,25 @@ fn error_result(message: &str) -> CallToolResult {
 }
 
 fn screenshot_png(output: &Value) -> StdResult<Vec<u8>, String> {
+    let (bytes, _) = screenshot_image(output)?;
+    return Ok(bytes);
+}
+
+fn screenshot_image(output: &Value) -> StdResult<(Vec<u8>, &'static str), String> {
     let path = output
         .get("image")
-        .ok_or_else(|| return "screenshot output has no image path".to_owned())?;
+        .or_else(|| return output.get("output"))
+        .ok_or_else(|| return "image output has no `image` or `output` path".to_owned())?;
 
     let path: PathValue =
         serde_json::from_value(path.clone()).map_err(|error| return error.to_string())?;
     let path = PathBuf::from(OsString::from_vec(path.into_bytes().into_bytes()));
-    return fs_err::read(path).map_err(|error| return error.to_string());
+    let mime = match path.extension().and_then(|ext| return ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => "image/webp",
+        Some(ext) if ext.eq_ignore_ascii_case("svg") => "image/svg+xml",
+        _ => "image/png",
+    };
+
+    let bytes = fs_err::read(path).map_err(|error| return error.to_string())?;
+    return Ok((bytes, mime));
 }

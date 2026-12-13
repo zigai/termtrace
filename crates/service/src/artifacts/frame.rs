@@ -10,22 +10,53 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
+    io::Write as _,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{atomic::AtomicBool, Arc},
+    thread,
 };
-use termtrace_engine::observation::semantic_state_for_session;
+use termtrace_engine::observation::{semantic_state_for_prefix, semantic_state_for_session};
 use termtrace_evidence::session::read_manifest;
 use termtrace_model::{
-    artifact::{frame::FrameSettings, visual::VisualManifest},
+    artifact::{
+        frame::{FrameRenderer, FrameSettings},
+        visual::VisualManifest,
+    },
     execution::session::SessionManifest,
     execution::visual_profile::{PaddingPoints, DEFAULT_PROFILE_DPI},
     terminal::{observation::StatePoint, state::SemanticState},
     value::ExactPath,
 };
 use termtrace_render::{
-    frame_png, png_dimensions, FrameGrid, FrameGridGeometry, FrameRequest, FRAME_PNG_RENDERER,
+    frame_png, png_dimensions, render_png_with_options, FrameGrid, FrameGridGeometry, FrameRequest,
+    SemanticRenderOptions, FRAME_PNG_RENDERER, SEMANTIC_CELL_HEIGHT, SEMANTIC_CELL_WIDTH,
 };
 use uuid::Uuid;
+
+/// Capture and output options for framing and comparison.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameCaptureOptions {
+    /// Capture backend for session inputs (`native` or `semantic`).
+    pub renderer: FrameRenderer,
+    /// Integer display scale (`1..=4`) applied to semantic rendering or unprofiled native captures.
+    pub scale: Option<u16>,
+    /// Allow installed system fonts as fallback for semantic rendering (CJK, emoji).
+    pub system_font_fallback: bool,
+    /// Replace an existing output file instead of failing when it already exists.
+    pub overwrite: bool,
+}
+
+impl Default for FrameCaptureOptions {
+    fn default() -> Self {
+        return Self {
+            renderer: FrameRenderer::Native,
+            scale: None,
+            system_font_fallback: false,
+            overwrite: true,
+        };
+    }
+}
 
 /// Result of framing one native capture PNG.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -63,6 +94,39 @@ impl ArtifactService {
         settings: &FrameSettings,
         at: Option<&str>,
     ) -> Result<FrameOutcome> {
+        return Self::frame_with_options(
+            binary,
+            input,
+            output,
+            settings,
+            at,
+            &FrameCaptureOptions::default(),
+        );
+    }
+
+    /// Frame one native capture PNG, or one state of a live or completed session, into `output`
+    /// (`.png` or `.webp`) using custom capture and output options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the input cannot be read or captured, the session selector or scale
+    /// is invalid, the settings are invalid, the title font family is missing, rendering or WebP
+    /// encoding fails, the output exists without `overwrite`, or the output cannot be written.
+    pub fn frame_with_options(
+        binary: &Path,
+        input: &Path,
+        output: &Path,
+        settings: &FrameSettings,
+        at: Option<&str>,
+        options: &FrameCaptureOptions,
+    ) -> Result<FrameOutcome> {
+        if !options.overwrite && output.exists() {
+            return Err(invalid(format!(
+                "output already exists: {}; pass --overwrite to replace it",
+                output.display()
+            )));
+        }
+
         let scratch_parent = output.parent().filter(|parent| {
             return !parent.as_os_str().is_empty();
         });
@@ -83,6 +147,28 @@ impl ArtifactService {
                 ));
             }
 
+            if options.renderer == FrameRenderer::Semantic {
+                return Err(invalid(
+                    "`renderer: semantic` requires a session input, not a PNG file",
+                ));
+            }
+
+            if options.scale.is_some() {
+                return Err(invalid("`scale` requires a session input, not a PNG file"));
+            }
+
+            if options.system_font_fallback {
+                return Err(invalid(
+                    "`system_font_fallback` requires a session input with semantic rendering",
+                ));
+            }
+
+            if effective.auto_title {
+                return Err(invalid(
+                    "`auto_title` reads the terminal title from a session input, not a PNG file",
+                ));
+            }
+
             let capture = fs_err::read(input).map_err(|source| {
                 return Error::Filesystem {
                     path: input.to_path_buf(),
@@ -93,24 +179,40 @@ impl ArtifactService {
             (framed, "png", None)
         } else {
             let at = at.unwrap_or("end");
-            let captured = capture_session(binary, input, at, scratch_parent, effective.dpi)?;
+            let captured = capture_session_with_options(
+                binary,
+                input,
+                at,
+                scratch_parent,
+                effective.dpi,
+                options,
+                effective.hide_cursor,
+                effective.inner_padding_points.is_some(),
+            )?;
             effective.dpi = Some(captured.dpi);
+            apply_auto_title(&mut effective, &captured.state);
+            let mut render_settings = effective.clone();
+
+            if options.renderer == FrameRenderer::Semantic {
+                // Semantic rendering already omitted the cursor cleanly without erasing glyphs.
+                render_settings.hide_cursor = false;
+            }
+
             let grid = FrameGrid {
                 state: &captured.state,
                 geometry: captured.geometry,
             };
-            let framed = render_frame(&captured.png, Some(grid), &effective)?;
+            let framed = render_frame(&captured.png, Some(grid), &render_settings)?;
             (framed, "session", Some(at.to_owned()))
         };
-
-        write_output(output, &framed)?;
+        let byte_count = write_image_output(output, &framed, options.overwrite)?;
 
         return Ok(FrameOutcome {
             renderer: FRAME_PNG_RENDERER.to_owned(),
             input_kind: input_kind.to_owned(),
             at: reported_at,
             output: ExactPath(output.to_path_buf()),
-            byte_count: framed.len() as u64,
+            byte_count,
             settings: effective,
         });
     }
@@ -130,7 +232,21 @@ fn render_frame(
     .map_err(Error::from);
 }
 
-pub(super) fn write_output(output: &Path, png: &[u8]) -> Result<()> {
+/// Write PNG bytes to `output`, encoding as lossless WebP via `ffmpeg` when `output` ends with
+/// `.webp`.
+///
+/// # Errors
+///
+/// Returns an error when `output` exists and `overwrite` is false, WebP encoding fails, or
+/// filesystem writes fail.
+pub fn write_image_output(output: &Path, png: &[u8], overwrite: bool) -> Result<u64> {
+    if !overwrite && output.exists() {
+        return Err(invalid(format!(
+            "output already exists: {}; pass --overwrite to replace it",
+            output.display()
+        )));
+    }
+
     if let Some(parent) = output
         .parent()
         .filter(|parent| return !parent.as_os_str().is_empty())
@@ -143,13 +259,115 @@ pub(super) fn write_output(output: &Path, png: &[u8]) -> Result<()> {
         })?;
     }
 
-    fs_err::write(output, png).map_err(|source| {
+    let is_webp = output
+        .extension()
+        .is_some_and(|extension| return extension.eq_ignore_ascii_case("webp"));
+
+    let encoded;
+    let payload: &[u8] = if is_webp {
+        encoded = encode_png_as_webp(png)?;
+
+        &encoded
+    } else {
+        png
+    };
+
+    fs_err::write(output, payload).map_err(|source| {
         return Error::Filesystem {
             path: output.to_path_buf(),
             source,
         };
     })?;
-    return Ok(());
+    return Ok(payload.len() as u64);
+}
+
+/// Convert PNG bytes into lossless WebP bytes using `ffmpeg`.
+///
+/// # Errors
+///
+/// Returns an error when `ffmpeg` cannot be spawned or returns a non-zero exit status.
+pub fn encode_png_as_webp(png: &[u8]) -> Result<Vec<u8>> {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "png_pipe",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libwebp",
+            "-lossless",
+            "1",
+            "-f",
+            "webp",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| {
+            return Error::InvalidOperation {
+                reason: format!("spawn ffmpeg for WebP encoding: {source}"),
+                source: None,
+            };
+        })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| return invalid("ffmpeg stdin pipe unavailable for WebP encoding"))?;
+
+    let (write_result, output_result) = thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let result = stdin.write_all(png);
+            drop(stdin);
+            return result;
+        });
+
+        let output = child.wait_with_output();
+        let written = writer.join();
+        return (written, output);
+    });
+
+    let output = output_result.map_err(|source| {
+        return invalid(format!("wait for ffmpeg WebP encoding: {source}"));
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+
+        return Err(invalid(format!(
+            "ffmpeg WebP encoding failed ({}): {stderr}",
+            output.status
+        )));
+    }
+
+    if let Ok(Err(source)) = write_result {
+        return Err(invalid(format!(
+            "write PNG bytes to ffmpeg stdin: {source}"
+        )));
+    }
+
+    if output.stdout.is_empty() {
+        return Err(invalid("ffmpeg produced an empty WebP output"));
+    }
+    return Ok(output.stdout);
+}
+
+fn apply_auto_title(settings: &mut FrameSettings, state: &SemanticState) {
+    if settings.auto_title && settings.title.is_none() {
+        let title = String::from_utf8_lossy(state.metadata.title.as_bytes())
+            .trim()
+            .to_owned();
+
+        if !title.is_empty() {
+            settings.title = Some(title);
+        }
+    }
 }
 
 pub(super) fn is_png(input: &Path) -> bool {
@@ -177,33 +395,121 @@ impl Drop for Scratch {
     }
 }
 
-pub(super) fn capture_session(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal session capture helper takes explicit binary, session, selector, scratch, dpi, and capture flags"
+)]
+pub(super) fn capture_session_with_options(
     binary: &Path,
     session: &Path,
     at: &str,
     scratch_parent: &Path,
     requested_dpi: Option<u32>,
+    options: &FrameCaptureOptions,
+    hide_cursor: bool,
+    has_explicit_inner_padding: bool,
 ) -> Result<SessionCapture> {
-    let point = state_point(at);
-    let session_manifest = read_manifest(session)?;
-    let dpi = resolve_dpi(recording_dpi(&session_manifest), requested_dpi)?;
-    let attached = Session::attach(session, binary.to_path_buf())?;
-    if !matches!(attached.status()?, SessionStatus::Completed { .. }) {
-        return Err(invalid(
-            "frame and compare require a completed session; wait for the recording to finish or use PNG inputs",
-        ));
+    if let Some(scale) = options.scale
+        && !(1..=4).contains(&scale)
+    {
+        return Err(invalid(format!(
+            "scale must be between 1 and 4, got {scale}"
+        )));
     }
 
-    let state = semantic_state_for_session(session, &point, false)?;
+    let point = state_point(at);
+    let session_manifest = read_manifest(session)?;
+    let attached = Session::attach(session, binary.to_path_buf())?;
+    let status = attached.status()?;
+    let live_boundary = match &status {
+        SessionStatus::Completed { .. } => None,
+        SessionStatus::Live { boundaries, .. } => {
+            if at != "end" {
+                return Err(invalid(
+                    "live session framing supports only `--at end` (latest presented state); wait for completion to select a marker",
+                ));
+            }
+
+            Some(boundaries.durable.clone())
+        }
+    };
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let state = match &live_boundary {
+        None => semantic_state_for_session(session, &point, false)?,
+        Some(boundary) => semantic_state_for_prefix(session, boundary, &cancelled)?,
+    };
+
+    if options.renderer == FrameRenderer::Semantic {
+        let scale = options.scale.unwrap_or(1);
+        let default_dpi = DEFAULT_PROFILE_DPI.saturating_mul(u32::from(scale));
+        let dpi = requested_dpi.unwrap_or(default_dpi);
+        let pad_logical: u16 = if has_explicit_inner_padding { 0 } else { 12 };
+        let png = render_png_with_options(
+            &state,
+            &SemanticRenderOptions {
+                scale,
+                padding_px: pad_logical,
+                hide_cursor,
+                system_font_fallback: options.system_font_fallback,
+                ..SemanticRenderOptions::default()
+            },
+        )
+        .map_err(termtrace_media::Error::Render)?;
+
+        let scaled_pad = u32::from(pad_logical).saturating_mul(u32::from(scale));
+        let geometry = FrameGridGeometry {
+            cell_width: SEMANTIC_CELL_WIDTH.saturating_mul(scale),
+            cell_height: SEMANTIC_CELL_HEIGHT.saturating_mul(scale),
+            left: scaled_pad,
+            top: scaled_pad,
+        };
+
+        return Ok(SessionCapture {
+            png,
+            state,
+            geometry,
+            dpi,
+        });
+    }
+
+    let scale_dpi = options
+        .scale
+        .map(|scale| return DEFAULT_PROFILE_DPI.saturating_mul(u32::from(scale)));
+
+    if let (Some(req), Some(scaled)) = (requested_dpi, scale_dpi)
+        && req != scaled
+    {
+        return Err(invalid(format!(
+            "requested DPI {req} disagrees with --scale {} ({scaled} DPI)",
+            options.scale.unwrap_or(1)
+        )));
+    }
+
+    let effective_requested_dpi = requested_dpi.or(scale_dpi);
+    let dpi = resolve_dpi(recording_dpi(&session_manifest), effective_requested_dpi)?;
+    let dpi_override = if recording_dpi(&session_manifest).is_none() { scale_dpi } else { None };
+
     let destination = scratch_parent.join(format!(".termtrace-frame-{}", Uuid::now_v7()));
     let scratch = Scratch(destination.clone());
-    let capture = attached.native().screenshot(
-        &point,
-        &destination,
-        None,
-        Arc::new(AtomicBool::new(false)),
-        NATIVE_REPLAY_TIMEOUT,
-    )?;
+    let capture = match &live_boundary {
+        None => attached.native().screenshot_with_dpi(
+            &point,
+            &destination,
+            None,
+            dpi_override,
+            cancelled,
+            NATIVE_REPLAY_TIMEOUT,
+        )?,
+        Some(boundary) => attached.native().screenshot_live_with_dpi(
+            boundary,
+            &destination,
+            None,
+            dpi_override,
+            cancelled,
+            NATIVE_REPLAY_TIMEOUT,
+        )?,
+    };
 
     let png = fs_err::read(&capture.screenshot).map_err(|source| {
         return Error::Filesystem {
@@ -255,7 +561,7 @@ pub(super) fn capture_session(
         &png,
         padding,
         balance,
-        capture_dpi(&session_manifest),
+        dpi_override.unwrap_or_else(|| return capture_dpi(&session_manifest)),
     )?;
 
     return Ok(SessionCapture {
@@ -264,6 +570,61 @@ pub(super) fn capture_session(
         geometry,
         dpi,
     });
+}
+
+/// Derive the terminal cell grid geometry for an existing native screenshot capture directory.
+///
+/// # Errors
+///
+/// Returns an error when the session manifest, visual manifest, or Ghostty config cannot be read
+/// or disagrees with the capture PNG and semantic state.
+pub fn frame_grid_for_native_capture(
+    session: &Path,
+    capture_dir: &Path,
+    state: &SemanticState,
+    png: &[u8],
+    dpi_override: Option<u32>,
+) -> Result<(FrameGridGeometry, u32)> {
+    let session_manifest = read_manifest(session)?;
+    let manifest_path = capture_dir.join("manifest.json");
+    let manifest: VisualManifest =
+        serde_json::from_slice(&fs_err::read(&manifest_path).map_err(|source| {
+            return Error::Filesystem {
+                path: manifest_path.clone(),
+                source,
+            };
+        })?)
+        .map_err(|source| {
+            return Error::InvalidJson {
+                path: manifest_path,
+                json_path: "$".to_owned(),
+                source,
+            };
+        })?;
+
+    let config_path = capture_dir.join("ghostty-effective-config.txt");
+    let effective_config = fs_err::read_to_string(&config_path).map_err(|source| {
+        return Error::Filesystem {
+            path: config_path,
+            source,
+        };
+    })?;
+
+    let padding = configured_padding(
+        &manifest.ghostty_overrides,
+        &effective_config,
+        session_manifest
+            .visual_profile
+            .as_ref()
+            .and_then(|recorded| return recorded.profile.native.as_ref())
+            .and_then(|native| return native.padding_points),
+    )?;
+
+    let balance = padding_balance(&manifest.ghostty_overrides, &effective_config)?;
+    let effective_dpi = dpi_override.unwrap_or_else(|| return capture_dpi(&session_manifest));
+    let geometry = grid_geometry(&manifest, state, png, padding, balance, effective_dpi)?;
+    let dpi = resolve_dpi(recording_dpi(&session_manifest), dpi_override)?;
+    return Ok((geometry, dpi));
 }
 
 fn recording_dpi(manifest: &SessionManifest) -> Option<u32> {
@@ -292,7 +653,7 @@ fn resolve_dpi(recorded: Option<u32>, requested: Option<u32>) -> Result<u32> {
         ))),
         (Some(recorded), _) => Ok(recorded),
         (None, Some(requested)) => Ok(requested),
-        (None, None) => Ok(144),
+        (None, None) => Ok(DEFAULT_PROFILE_DPI),
     };
 }
 

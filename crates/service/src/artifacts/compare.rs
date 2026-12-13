@@ -1,7 +1,7 @@
-//! Before/after comparisons of native captures.
+//! Before/after comparisons of terminal captures.
 
 use super::{
-    frame::{capture_session, is_png, write_output},
+    frame::{capture_session_with_options, is_png, write_image_output, FrameCaptureOptions},
     ArtifactService,
 };
 use crate::{Error, Result};
@@ -9,14 +9,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use termtrace_model::{
-    artifact::compare::{CompareCrop, CompareLayout, CompareSettings},
+    artifact::{
+        compare::{CompareCrop, CompareLayout, CompareSettings},
+        frame::FrameRenderer,
+    },
     value::ExactPath,
 };
 use termtrace_render::{
     compare_captures, ComparePane, CompareRequest, FrameGrid, COMPARE_PNG_RENDERER,
 };
 
-/// Result of comparing two native captures.
+/// Result of comparing two captures.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompareOutcome {
@@ -24,9 +27,9 @@ pub struct CompareOutcome {
     pub renderer: String,
     /// Input kind: `png` or `session`.
     pub input_kind: String,
-    /// Written PNG path.
+    /// Written image path.
     pub output: ExactPath,
-    /// Written PNG size in bytes.
+    /// Written image size in bytes.
     pub byte_count: u64,
     /// Window arrangement.
     pub layout: CompareLayout,
@@ -37,7 +40,7 @@ pub struct CompareOutcome {
 }
 
 impl ArtifactService {
-    /// Compare two native capture PNGs, or two states of completed sessions, into `output`.
+    /// Compare two native capture PNGs, or two states of sessions, into `output`.
     ///
     /// Session inputs capture the selected states and use their recording grids for
     /// `crop: changed`. The private capture directories are removed.
@@ -56,6 +59,48 @@ impl ArtifactService {
         before_at: Option<&str>,
         after_at: Option<&str>,
     ) -> Result<CompareOutcome> {
+        return Self::compare_with_options(
+            binary,
+            before,
+            after,
+            output,
+            settings,
+            before_at,
+            after_at,
+            &FrameCaptureOptions::default(),
+        );
+    }
+
+    /// Compare two capture PNGs, or two states of live or completed sessions, into `output`
+    /// (`.png` or `.webp`) using custom capture and output options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the inputs mix PNGs and sessions, a state selector or semantic/scale
+    /// option is used with a PNG, `crop: changed` has no session grids, a capture cannot be
+    /// produced, the settings are invalid, rendering or WebP encoding fails, the output exists
+    /// without `overwrite`, or the output cannot be written.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors compare() inputs with explicit before/after paths, selectors, and options"
+    )]
+    pub fn compare_with_options(
+        binary: &Path,
+        before: &Path,
+        after: &Path,
+        output: &Path,
+        settings: &CompareSettings,
+        before_at: Option<&str>,
+        after_at: Option<&str>,
+        options: &FrameCaptureOptions,
+    ) -> Result<CompareOutcome> {
+        if !options.overwrite && output.exists() {
+            return Err(invalid(format!(
+                "output already exists: {}; pass --overwrite to replace it",
+                output.display()
+            )));
+        }
+
         let before_is_png = is_png(before);
         let after_is_png = is_png(after);
 
@@ -82,6 +127,28 @@ impl ArtifactService {
             if before_at.is_some() || after_at.is_some() {
                 return Err(invalid(
                     "`a_at` and `b_at` select session states and require session inputs",
+                ));
+            }
+
+            if options.renderer == FrameRenderer::Semantic {
+                return Err(invalid(
+                    "`renderer: semantic` requires session inputs, not PNG files",
+                ));
+            }
+
+            if options.scale.is_some() {
+                return Err(invalid("`scale` requires session inputs, not PNG files"));
+            }
+
+            if options.system_font_fallback {
+                return Err(invalid(
+                    "`system_font_fallback` requires session inputs with semantic rendering",
+                ));
+            }
+
+            if effective.frame.auto_title {
+                return Err(invalid(
+                    "`auto_title` reads terminal titles from session inputs, not PNG files",
                 ));
             }
 
@@ -118,20 +185,27 @@ impl ArtifactService {
                 &effective,
             )?
         } else {
-            let before_capture = capture_session(
+            let has_explicit_inner_padding = effective.frame.inner_padding_points.is_some();
+            let before_capture = capture_session_with_options(
                 binary,
                 before,
                 before_at.unwrap_or("end"),
                 scratch_parent,
                 effective.frame.dpi,
+                options,
+                effective.frame.hide_cursor,
+                has_explicit_inner_padding,
             )?;
 
-            let after_capture = capture_session(
+            let after_capture = capture_session_with_options(
                 binary,
                 after,
                 after_at.unwrap_or("end"),
                 scratch_parent,
                 effective.frame.dpi,
+                options,
+                effective.frame.hide_cursor,
+                has_explicit_inner_padding,
             )?;
 
             if before_capture.dpi != after_capture.dpi {
@@ -142,6 +216,38 @@ impl ArtifactService {
             }
 
             effective.frame.dpi = Some(before_capture.dpi);
+
+            if effective.frame.auto_title {
+                if effective.before_title.is_empty() || effective.before_title == "Before" {
+                    let title =
+                        String::from_utf8_lossy(before_capture.state.metadata.title.as_bytes())
+                            .trim()
+                            .to_owned();
+
+                    if !title.is_empty() {
+                        effective.before_title = title;
+                    }
+                }
+
+                if effective.after_title.is_empty() || effective.after_title == "After" {
+                    let title =
+                        String::from_utf8_lossy(after_capture.state.metadata.title.as_bytes())
+                            .trim()
+                            .to_owned();
+
+                    if !title.is_empty() {
+                        effective.after_title = title;
+                    }
+                }
+            }
+
+            let semantic_settings = (options.renderer == FrameRenderer::Semantic
+                && effective.frame.hide_cursor)
+                .then(|| {
+                    let mut copy = effective.clone();
+                    copy.frame.hide_cursor = false;
+                    return copy;
+                });
 
             render_comparison(
                 ComparePane {
@@ -158,17 +264,17 @@ impl ArtifactService {
                         geometry: after_capture.geometry,
                     }),
                 },
-                &effective,
+                semantic_settings.as_ref().unwrap_or(&effective),
             )?
         };
 
-        write_output(output, &png)?;
+        let byte_count = write_image_output(output, &png, options.overwrite)?;
 
         return Ok(CompareOutcome {
             renderer: COMPARE_PNG_RENDERER.to_owned(),
             input_kind: if before_is_png { "png" } else { "session" }.to_owned(),
             output: ExactPath(output.to_path_buf()),
-            byte_count: png.len() as u64,
+            byte_count,
             layout: effective.layout,
             crop: effective.crop,
             settings: effective,
