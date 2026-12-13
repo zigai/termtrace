@@ -613,9 +613,9 @@ export type CompareCrop = "none" | "changed"
 /** Arrangement of the two compared windows. */
 export type CompareLayout = "side" | "stack" | "auto"
 
-/** Result of comparing two native captures. */
+/** Result of comparing two captures. */
 export interface CompareOutcome {
-  /** Written PNG size in bytes. */
+  /** Written image size in bytes. */
   byte_count: bigint
   /** Shared grid crop. */
   crop: CompareCrop
@@ -623,7 +623,7 @@ export interface CompareOutcome {
   input_kind: string
   /** Window arrangement. */
   layout: CompareLayout
-  /** Written PNG path. */
+  /** Written image path. */
   output: ExactPath
   /** Stable comparison renderer identity. */
   renderer: string
@@ -1493,7 +1493,7 @@ export interface FrameBackgroundColor {
   value: string
 }
 
-/** Vertical gradient. */
+/** Two-color linear gradient. */
 export interface FrameBackgroundGradient {
   kind: "gradient"
   value: FrameGradient
@@ -1547,11 +1547,13 @@ export interface FrameEdge {
   width_px?: number | null
 }
 
-/** Vertical two-color background gradient. */
+/** Two-color linear background gradient. */
 export interface FrameGradient {
-  /** Bottom `#RRGGBB` or `#RRGGBBAA` color. */
+  /** CSS linear-gradient angle in degrees (`180` is top-to-bottom, `90` is left-to-right). */
+  angle_degrees?: number | null
+  /** End `#RRGGBB` or `#RRGGBBAA` color. */
   bottom: string
-  /** Top `#RRGGBB` or `#RRGGBBAA` color. */
+  /** Start `#RRGGBB` or `#RRGGBBAA` color. */
   top: string
 }
 
@@ -1575,7 +1577,7 @@ export interface FrameOutcome {
 export type FramePosition = "center" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
 
 /** Preset that supplies the default frame chrome, colors, and spacing. */
-export type FramePreset = "macos" | "macos-rings" | "none"
+export type FramePreset = "macos" | "macos-rings" | "macos-muted" | "macos-tab" | "adwaita" | "windows" | "breeze" | "klassy" | "minimal" | "tiling" | "none"
 
 /** Half-open inclusive-start, exclusive-end row range. */
 export interface FrameRowRange {
@@ -1587,6 +1589,8 @@ export interface FrameRowRange {
 
 /** Everything that controls one framed capture. */
 export interface FrameSettings {
+  /** Populate the title from the session's recorded OSC window title when `title` is omitted. */
+  auto_title?: boolean
   /** Canvas fill. */
   background?: "transparent" | string | FrameBackground | null
   /** Canvas sizing rule. */
@@ -1597,6 +1601,14 @@ export interface FrameSettings {
   dpi?: number | null
   /** Inside edge highlight. */
   edge?: FrameEdge | null
+  /** Hide or mask the terminal cursor using canonical cursor geometry. */
+  hide_cursor?: boolean
+  /** Dim recorded rows outside this half-open range; requires a session grid. */
+  highlight_rows?: FrameRowRange | null
+  /** Extra terminal-background padding added around the capture before framing, in points. */
+  inner_padding_points?: number | null
+  /** Outer hairline border around the window perimeter. */
+  outer_edge?: FrameEdge | null
   /** Empty canvas margin in points. */
   padding_points?: number | null
   /** Window placement on a fixed canvas. */
@@ -1607,12 +1619,18 @@ export interface FrameSettings {
   radius_points?: number | null
   /** Shadow under the window. */
   shadow?: "none" | "soft" | "strong" | FrameShadow | null
-  /** Title text; omitted draws no title. */
+  /** Title text; omitted draws no title unless `auto_title` is set. */
   title?: string | null
+  /** Title horizontal alignment inside the title bar. */
+  title_align?: FrameTitleAlign | null
   /** Title font, overriding the preset's font. */
   title_font?: FrameTitleFont | null
   /** Title bar fill; omitted samples the capture background. */
   titlebar_color?: string | null
+  /** Horizontal divider line between the title bar and terminal content. */
+  titlebar_divider?: FrameEdge | null
+  /** Title bar height in points, overriding the window style's default. */
+  titlebar_height_points?: number | null
   /** Window chrome, overriding the preset's chrome. */
   window?: FrameWindow | null
 }
@@ -1628,11 +1646,15 @@ export interface FrameShadowCustom {
 
 /** One custom shadow layer. */
 export interface FrameShadowLayer {
-  /** Gaussian blur radius in points. */
+  /** Gaussian blur radius in points; zero renders a hard offset shadow. */
   blur_points: number
+  /** `#RRGGBB` or `#RRGGBBAA` shadow color; defaults to `#000000`. */
+  color?: string | null
+  /** Horizontal offset in points; defaults to zero. */
+  offset_x_points?: number
   /** Downward offset in points. */
   offset_y_points: number
-  /** Black shadow opacity from 0 through 1. */
+  /** Shadow opacity from 0 through 1. */
   opacity: number
 }
 
@@ -1650,6 +1672,9 @@ export interface FrameShadowSoft {
 export interface FrameShadowStrong {
   kind: "strong"
 }
+
+/** Title horizontal alignment inside the title bar. */
+export type FrameTitleAlign = "center" | "left"
 
 /** Title text font. */
 export interface FrameTitleFont {
@@ -1706,7 +1731,7 @@ export interface FrameVideoOutcome {
 }
 
 /** Window chrome drawn around one capture. */
-export type FrameWindow = "macos" | "macos-rings" | "none"
+export type FrameWindow = "macos" | "macos-rings" | "macos-muted" | "macos-tab" | "adwaita" | "windows" | "breeze" | "klassy" | "minimal" | "none"
 
 /** One completed, unregistered state-root recording eligible for explicit deletion. */
 export interface GarbageCollectionCandidate {

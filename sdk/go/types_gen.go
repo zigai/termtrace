@@ -1010,9 +1010,9 @@ const (
 	CompareLayoutAuto  CompareLayout = "auto"
 )
 
-// Result of comparing two native captures.
+// Result of comparing two captures.
 type CompareOutcome struct {
-	// Written PNG size in bytes.
+	// Written image size in bytes.
 	ByteCount uint64 `json:"byte_count"`
 	// Shared grid crop.
 	Crop CompareCrop `json:"crop"`
@@ -1020,7 +1020,7 @@ type CompareOutcome struct {
 	InputKind string `json:"input_kind"`
 	// Window arrangement.
 	Layout CompareLayout `json:"layout"`
-	// Written PNG path.
+	// Written image path.
 	Output Path `json:"output"`
 	// Stable comparison renderer identity.
 	Renderer string `json:"renderer"`
@@ -2535,7 +2535,7 @@ func (v FrameBackgroundColor) MarshalJSONTo(enc *jsontext.Encoder) error {
 	}{jsontext.Value(`"color"`), plain(v)})
 }
 
-// Vertical gradient.
+// Two-color linear gradient.
 type FrameBackgroundGradient struct {
 	Value FrameGradient `json:"value"`
 }
@@ -2651,11 +2651,13 @@ type FrameEdge struct {
 	WidthPx *float64 `json:"width_px,omitzero"` //exhaustruct:optional
 }
 
-// Vertical two-color background gradient.
+// Two-color linear background gradient.
 type FrameGradient struct {
-	// Bottom `#RRGGBB` or `#RRGGBBAA` color.
+	// CSS linear-gradient angle in degrees (`180` is top-to-bottom, `90` is left-to-right).
+	AngleDegrees *float64 `json:"angle_degrees,omitzero"` //exhaustruct:optional
+	// End `#RRGGBB` or `#RRGGBBAA` color.
 	Bottom string `json:"bottom"`
-	// Top `#RRGGBB` or `#RRGGBBAA` color.
+	// Start `#RRGGBB` or `#RRGGBBAA` color.
 	Top string `json:"top"`
 }
 
@@ -2698,6 +2700,14 @@ type FramePreset string
 const (
 	FramePresetMacos      FramePreset = "macos"
 	FramePresetMacosRings FramePreset = "macos-rings"
+	FramePresetMacosMuted FramePreset = "macos-muted"
+	FramePresetMacosTab   FramePreset = "macos-tab"
+	FramePresetAdwaita    FramePreset = "adwaita"
+	FramePresetWindows    FramePreset = "windows"
+	FramePresetBreeze     FramePreset = "breeze"
+	FramePresetKlassy     FramePreset = "klassy"
+	FramePresetMinimal    FramePreset = "minimal"
+	FramePresetTiling     FramePreset = "tiling"
 	FramePresetNone       FramePreset = "none"
 )
 
@@ -2719,6 +2729,8 @@ type FrameRowRange struct {
 
 // Everything that controls one framed capture.
 type FrameSettings struct {
+	// Populate the title from the session's recorded OSC window title when `title` is omitted.
+	AutoTitle bool `json:"auto_title,omitzero"` //exhaustruct:optional
 	// Canvas fill.
 	Background FrameBackground `json:"background,omitzero"` //exhaustruct:optional
 	// Canvas sizing rule.
@@ -2729,6 +2741,14 @@ type FrameSettings struct {
 	DPI *int `json:"dpi,omitzero"` //exhaustruct:optional
 	// Inside edge highlight.
 	Edge *FrameEdge `json:"edge,omitzero"` //exhaustruct:optional
+	// Hide or mask the terminal cursor using canonical cursor geometry.
+	HideCursor bool `json:"hide_cursor,omitzero"` //exhaustruct:optional
+	// Dim recorded rows outside this half-open range; requires a session grid.
+	HighlightRows *FrameRowRange `json:"highlight_rows,omitzero"` //exhaustruct:optional
+	// Extra terminal-background padding added around the capture before framing, in points.
+	InnerPaddingPoints *float64 `json:"inner_padding_points,omitzero"` //exhaustruct:optional
+	// Outer hairline border around the window perimeter.
+	OuterEdge *FrameEdge `json:"outer_edge,omitzero"` //exhaustruct:optional
 	// Empty canvas margin in points.
 	PaddingPoints *float64 `json:"padding_points,omitzero"` //exhaustruct:optional
 	// Window placement on a fixed canvas.
@@ -2739,12 +2759,18 @@ type FrameSettings struct {
 	RadiusPoints *float64 `json:"radius_points,omitzero"` //exhaustruct:optional
 	// Shadow under the window.
 	Shadow FrameShadow `json:"shadow,omitzero"` //exhaustruct:optional
-	// Title text; omitted draws no title.
+	// Title text; omitted draws no title unless `auto_title` is set.
 	Title *string `json:"title,omitzero"` //exhaustruct:optional
+	// Title horizontal alignment inside the title bar.
+	TitleAlign *FrameTitleAlign `json:"title_align,omitzero"` //exhaustruct:optional
 	// Title font, overriding the preset's font.
 	TitleFont *FrameTitleFont `json:"title_font,omitzero"` //exhaustruct:optional
 	// Title bar fill; omitted samples the capture background.
 	TitlebarColor *string `json:"titlebar_color,omitzero"` //exhaustruct:optional
+	// Horizontal divider line between the title bar and terminal content.
+	TitlebarDivider *FrameEdge `json:"titlebar_divider,omitzero"` //exhaustruct:optional
+	// Title bar height in points, overriding the window style's default.
+	TitlebarHeightPoints *float64 `json:"titlebar_height_points,omitzero"` //exhaustruct:optional
 	// Window chrome, overriding the preset's chrome.
 	Window *FrameWindow `json:"window,omitzero"` //exhaustruct:optional
 }
@@ -2774,11 +2800,15 @@ func (v FrameShadowCustom) MarshalJSONTo(enc *jsontext.Encoder) error {
 
 // One custom shadow layer.
 type FrameShadowLayer struct {
-	// Gaussian blur radius in points.
+	// Gaussian blur radius in points; zero renders a hard offset shadow.
 	BlurPoints float64 `json:"blur_points"`
+	// `#RRGGBB` or `#RRGGBBAA` shadow color; defaults to `#000000`.
+	Color *string `json:"color,omitzero"` //exhaustruct:optional
+	// Horizontal offset in points; defaults to zero.
+	OffsetXPoints float64 `json:"offset_x_points,omitzero"` //exhaustruct:optional
 	// Downward offset in points.
 	OffsetYPoints float64 `json:"offset_y_points"`
-	// Black shadow opacity from 0 through 1.
+	// Shadow opacity from 0 through 1.
 	Opacity float64 `json:"opacity"`
 }
 
@@ -2826,6 +2856,14 @@ func (v FrameShadowStrong) MarshalJSONTo(enc *jsontext.Encoder) error {
 		plain
 	}{jsontext.Value(`"strong"`), plain(v)})
 }
+
+// Title horizontal alignment inside the title bar.
+type FrameTitleAlign string
+
+const (
+	FrameTitleAlignCenter FrameTitleAlign = "center"
+	FrameTitleAlignLeft   FrameTitleAlign = "left"
+)
 
 // Title text font.
 type FrameTitleFont struct {
@@ -2887,6 +2925,13 @@ type FrameWindow string
 const (
 	FrameWindowMacos      FrameWindow = "macos"
 	FrameWindowMacosRings FrameWindow = "macos-rings"
+	FrameWindowMacosMuted FrameWindow = "macos-muted"
+	FrameWindowMacosTab   FrameWindow = "macos-tab"
+	FrameWindowAdwaita    FrameWindow = "adwaita"
+	FrameWindowWindows    FrameWindow = "windows"
+	FrameWindowBreeze     FrameWindow = "breeze"
+	FrameWindowKlassy     FrameWindow = "klassy"
+	FrameWindowMinimal    FrameWindow = "minimal"
 	FrameWindowNone       FrameWindow = "none"
 )
 

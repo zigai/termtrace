@@ -59,7 +59,7 @@
           "type": "object"
         },
         {
-          "description": "Vertical gradient.",
+          "description": "Two-color linear gradient.",
           "properties": {
             "kind": {
               "const": "gradient",
@@ -198,14 +198,23 @@
     },
     "FrameGradient": {
       "additionalProperties": false,
-      "description": "Vertical two-color background gradient.",
+      "description": "Two-color linear background gradient.",
       "properties": {
+        "angle_degrees": {
+          "default": null,
+          "description": "CSS linear-gradient angle in degrees (`180` is top-to-bottom, `90` is left-to-right).",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "bottom": {
-          "description": "Bottom `#RRGGBB` or `#RRGGBBAA` color.",
+          "description": "End `#RRGGBB` or `#RRGGBBAA` color.",
           "type": "string"
         },
         "top": {
-          "description": "Top `#RRGGBB` or `#RRGGBBAA` color.",
+          "description": "Start `#RRGGBB` or `#RRGGBBAA` color.",
           "type": "string"
         }
       },
@@ -256,6 +265,46 @@
         {
           "const": "macos-rings",
           "description": "macOS window with hollow traffic-light rings.",
+          "type": "string"
+        },
+        {
+          "const": "macos-muted",
+          "description": "macOS window with muted monochrome traffic lights.",
+          "type": "string"
+        },
+        {
+          "const": "macos-tab",
+          "description": "macOS window with traffic lights and an active title tab pill.",
+          "type": "string"
+        },
+        {
+          "const": "adwaita",
+          "description": "GNOME Libadwaita header bar with a right-side circular close button.",
+          "type": "string"
+        },
+        {
+          "const": "windows",
+          "description": "Windows 11 Fluent header bar with left title and right window controls.",
+          "type": "string"
+        },
+        {
+          "const": "breeze",
+          "description": "KDE Breeze title bar with right chevron and close controls.",
+          "type": "string"
+        },
+        {
+          "const": "klassy",
+          "description": "KDE Klassy Fluent title bar with bold left title, right controls, and contrast outline.",
+          "type": "string"
+        },
+        {
+          "const": "minimal",
+          "description": "OS-neutral slim header bar with no window buttons.",
+          "type": "string"
+        },
+        {
+          "const": "tiling",
+          "description": "Frameless tiling-WM card with a crisp accent border.",
           "type": "string"
         },
         {
@@ -356,7 +405,21 @@
       "description": "One custom shadow layer.",
       "properties": {
         "blur_points": {
-          "description": "Gaussian blur radius in points.",
+          "description": "Gaussian blur radius in points; zero renders a hard offset shadow.",
+          "format": "float",
+          "type": "number"
+        },
+        "color": {
+          "default": null,
+          "description": "`#RRGGBB` or `#RRGGBBAA` shadow color; defaults to `#000000`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offset_x_points": {
+          "default": 0.0,
+          "description": "Horizontal offset in points; defaults to zero.",
           "format": "float",
           "type": "number"
         },
@@ -366,7 +429,7 @@
           "type": "number"
         },
         "opacity": {
-          "description": "Black shadow opacity from 0 through 1.",
+          "description": "Shadow opacity from 0 through 1.",
           "format": "float",
           "type": "number"
         }
@@ -377,6 +440,21 @@
         "opacity"
       ],
       "type": "object"
+    },
+    "FrameTitleAlign": {
+      "description": "Title horizontal alignment inside the title bar.",
+      "oneOf": [
+        {
+          "const": "center",
+          "description": "Center the title across the window width.",
+          "type": "string"
+        },
+        {
+          "const": "left",
+          "description": "Align the title to the left after any left-side controls.",
+          "type": "string"
+        }
+      ]
     },
     "FrameTitleFont": {
       "additionalProperties": false,
@@ -435,6 +513,41 @@
           "type": "string"
         },
         {
+          "const": "macos-muted",
+          "description": "Title bar with monochrome muted traffic lights.",
+          "type": "string"
+        },
+        {
+          "const": "macos-tab",
+          "description": "Title bar with macOS traffic lights and an active title tab pill.",
+          "type": "string"
+        },
+        {
+          "const": "adwaita",
+          "description": "GNOME Libadwaita header bar with a right circular close button.",
+          "type": "string"
+        },
+        {
+          "const": "windows",
+          "description": "Windows 11 Fluent header bar with right minimize, maximize, and close icons.",
+          "type": "string"
+        },
+        {
+          "const": "breeze",
+          "description": "KDE Breeze header bar with right minimize, maximize, and close icons.",
+          "type": "string"
+        },
+        {
+          "const": "klassy",
+          "description": "KDE Klassy Fluent header bar with bold left title and right controls.",
+          "type": "string"
+        },
+        {
+          "const": "minimal",
+          "description": "Slim header bar with no window buttons.",
+          "type": "string"
+        },
+        {
           "const": "none",
           "description": "No title bar and no buttons.",
           "type": "string"
@@ -447,6 +560,11 @@
   "additionalProperties": false,
   "description": "Everything that controls one framed capture.",
   "properties": {
+    "auto_title": {
+      "default": false,
+      "description": "Populate the title from the session's recorded OSC window title when `title` is omitted.",
+      "type": "boolean"
+    },
     "background": {
       "anyOf": [
         {
@@ -529,6 +647,44 @@
       "default": null,
       "description": "Inside edge highlight."
     },
+    "hide_cursor": {
+      "default": false,
+      "description": "Hide or mask the terminal cursor using canonical cursor geometry.",
+      "type": "boolean"
+    },
+    "highlight_rows": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameRowRange"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Dim recorded rows outside this half-open range; requires a session grid."
+    },
+    "inner_padding_points": {
+      "default": null,
+      "description": "Extra terminal-background padding added around the capture before framing, in points.",
+      "format": "float",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "outer_edge": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameEdge"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Outer hairline border around the window perimeter."
+    },
     "padding_points": {
       "default": null,
       "description": "Empty canvas margin in points.",
@@ -586,11 +742,23 @@
     },
     "title": {
       "default": null,
-      "description": "Title text; omitted draws no title.",
+      "description": "Title text; omitted draws no title unless `auto_title` is set.",
       "type": [
         "string",
         "null"
       ]
+    },
+    "title_align": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameTitleAlign"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Title horizontal alignment inside the title bar."
     },
     "title_font": {
       "anyOf": [
@@ -609,6 +777,27 @@
       "description": "Title bar fill; omitted samples the capture background.",
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "titlebar_divider": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FrameEdge"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Horizontal divider line between the title bar and terminal content."
+    },
+    "titlebar_height_points": {
+      "default": null,
+      "description": "Title bar height in points, overriding the window style's default.",
+      "format": "float",
+      "type": [
+        "number",
         "null"
       ]
     },

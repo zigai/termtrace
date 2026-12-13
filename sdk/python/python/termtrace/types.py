@@ -569,7 +569,7 @@ CompareLayout: TypeAlias = "Literal['side', 'stack', 'auto']"
 
 
 class CompareOutcome(TypedDict):
-    "Result of comparing two native captures."
+    "Result of comparing two captures."
 
     byte_count: int
     crop: CompareCrop
@@ -1386,10 +1386,33 @@ class FrameBackgroundColor(TypedDict):
 
 
 class FrameBackgroundGradient(TypedDict):
-    "Vertical gradient."
+    "Two-color linear gradient."
 
     kind: Literal["gradient"]
     value: FrameGradient
+
+
+FrameBackgroundInput: TypeAlias = "FrameBackgroundInputTransparent | FrameBackgroundInputColor | FrameBackgroundInputGradient"
+
+
+class FrameBackgroundInputColor(TypedDict):
+    "Solid `#RRGGBB` or `#RRGGBBAA` color."
+
+    kind: Literal["color"]
+    value: str
+
+
+class FrameBackgroundInputGradient(TypedDict):
+    "Two-color linear gradient."
+
+    kind: Literal["gradient"]
+    value: FrameGradientInput
+
+
+class FrameBackgroundInputTransparent(TypedDict):
+    "Leave the canvas transparent."
+
+    kind: Literal["transparent"]
 
 
 class FrameBackgroundTransparent(TypedDict):
@@ -1457,8 +1480,17 @@ class FrameEdgeInput(TypedDict):
 
 
 class FrameGradient(TypedDict):
-    "Vertical two-color background gradient."
+    "Two-color linear background gradient."
 
+    angle_degrees: float | None
+    bottom: str
+    top: str
+
+
+class FrameGradientInput(TypedDict):
+    "Two-color linear background gradient."
+
+    angle_degrees: NotRequired[float | None]
     bottom: str
     top: str
 
@@ -1479,7 +1511,7 @@ FramePosition: TypeAlias = (
 )
 
 
-FramePreset: TypeAlias = "Literal['macos', 'macos-rings', 'none']"
+FramePreset: TypeAlias = "Literal['macos', 'macos-rings', 'macos-muted', 'macos-tab', 'adwaita', 'windows', 'breeze', 'klassy', 'minimal', 'tiling', 'none']"
 
 
 class FrameRowRange(TypedDict):
@@ -1492,38 +1524,54 @@ class FrameRowRange(TypedDict):
 class FrameSettings(TypedDict):
     "Everything that controls one framed capture."
 
+    auto_title: bool
     background: FrameBackground | None
     canvas: FrameCanvas | None
     crop: FrameCrop | None
     dpi: int | None
     edge: FrameEdge | None
+    hide_cursor: bool
+    highlight_rows: FrameRowRange | None
+    inner_padding_points: float | None
+    outer_edge: FrameEdge | None
     padding_points: float | None
     position: FramePosition | None
     preset: FramePreset
     radius_points: float | None
     shadow: FrameShadow | None
     title: str | None
+    title_align: FrameTitleAlign | None
     title_font: FrameTitleFont | None
     titlebar_color: str | None
+    titlebar_divider: FrameEdge | None
+    titlebar_height_points: float | None
     window: FrameWindow | None
 
 
 class FrameSettingsInput(TypedDict):
     "Everything that controls one framed capture."
 
-    background: NotRequired[Literal["transparent"] | str | FrameBackground | None]
+    auto_title: NotRequired[bool]
+    background: NotRequired[Literal["transparent"] | str | FrameBackgroundInput | None]
     canvas: NotRequired[Literal["auto"] | str | int | FrameCanvas | None]
     crop: NotRequired[FrameCropInput | None]
     dpi: NotRequired[int | None]
     edge: NotRequired[FrameEdgeInput | None]
+    hide_cursor: NotRequired[bool]
+    highlight_rows: NotRequired[FrameRowRange | None]
+    inner_padding_points: NotRequired[float | None]
+    outer_edge: NotRequired[FrameEdgeInput | None]
     padding_points: NotRequired[float | None]
     position: NotRequired[FramePosition | None]
     preset: NotRequired[FramePreset]
     radius_points: NotRequired[float | None]
-    shadow: NotRequired[Literal["none", "soft", "strong"] | FrameShadow | None]
+    shadow: NotRequired[Literal["none", "soft", "strong"] | FrameShadowInput | None]
     title: NotRequired[str | None]
+    title_align: NotRequired[FrameTitleAlign | None]
     title_font: NotRequired[FrameTitleFontInput | None]
     titlebar_color: NotRequired[str | None]
+    titlebar_divider: NotRequired[FrameEdgeInput | None]
+    titlebar_height_points: NotRequired[float | None]
     window: NotRequired[FrameWindow | None]
 
 
@@ -1539,10 +1587,50 @@ class FrameShadowCustom(TypedDict):
     value: FrameShadowLayer
 
 
+FrameShadowInput: TypeAlias = "FrameShadowInputNone | FrameShadowInputSoft | FrameShadowInputStrong | FrameShadowInputCustom"
+
+
+class FrameShadowInputCustom(TypedDict):
+    "One explicit layer."
+
+    kind: Literal["custom"]
+    value: FrameShadowLayerInput
+
+
+class FrameShadowInputNone(TypedDict):
+    "No shadow."
+
+    kind: Literal["none"]
+
+
+class FrameShadowInputSoft(TypedDict):
+    "Wide, soft shadow with a tight second layer."
+
+    kind: Literal["soft"]
+
+
+class FrameShadowInputStrong(TypedDict):
+    "Wider and darker shadow with a tight second layer."
+
+    kind: Literal["strong"]
+
+
 class FrameShadowLayer(TypedDict):
     "One custom shadow layer."
 
     blur_points: float
+    color: str | None
+    offset_x_points: float
+    offset_y_points: float
+    opacity: float
+
+
+class FrameShadowLayerInput(TypedDict):
+    "One custom shadow layer."
+
+    blur_points: float
+    color: NotRequired[str | None]
+    offset_x_points: NotRequired[float]
     offset_y_points: float
     opacity: float
 
@@ -1563,6 +1651,9 @@ class FrameShadowStrong(TypedDict):
     "Wider and darker shadow with a tight second layer."
 
     kind: Literal["strong"]
+
+
+FrameTitleAlign: TypeAlias = "Literal['center', 'left']"
 
 
 class FrameTitleFont(TypedDict):
@@ -1629,7 +1720,7 @@ FrameVideoOutcome = TypedDict(
 )
 
 
-FrameWindow: TypeAlias = "Literal['macos', 'macos-rings', 'none']"
+FrameWindow: TypeAlias = "Literal['macos', 'macos-rings', 'macos-muted', 'macos-tab', 'adwaita', 'windows', 'breeze', 'klassy', 'minimal', 'none']"
 
 
 class GarbageCollectionCandidate(TypedDict):
