@@ -32,6 +32,8 @@ env:
 jobs:
   # Builds libghostty-vt and the Ghostty app once per pinned revision; every other job restores it.
   ghostty:
+    # Release bump commits only update versions and lockfiles after CI already passed on the parent commit.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     outputs:
