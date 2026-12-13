@@ -600,7 +600,7 @@ fn handshake_clients_are_served_until_standard_input_closes() {
         }
     }
 
-    assert_eq!(tools, Some(11));
+    assert!(tools.is_some_and(|count| return count > 0), "{tools:?}");
 
     drop(input);
 

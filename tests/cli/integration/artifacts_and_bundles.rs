@@ -262,10 +262,10 @@ fn screenshots_serialize_non_utf8_output_paths_without_panicking() {
 
     assert_eq!(response["kind"], "semantic_screenshot");
 
-    let directory: ByteString = serde_json::from_value(response["directory"]["base64"].clone())
-        .expect("exact directory bytes");
-    assert_eq!(directory.as_bytes(), destination.as_os_str().as_bytes());
-    assert!(destination.join("screen.png").is_file());
+    let image: ByteString =
+        serde_json::from_value(response["image"]["base64"].clone()).expect("exact image bytes");
+    assert_eq!(image.as_bytes(), destination.as_os_str().as_bytes());
+    assert!(destination.is_file());
 }
 
 #[test]
