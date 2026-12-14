@@ -321,3 +321,23 @@ fn unauthenticated_validation_records_fall_back_to_full_validation() {
         validated.completion()
     );
 }
+
+#[test]
+fn prune_replay_cache_removes_native_capture_directories() {
+    use termtrace_evidence::artifact::create_private_directory;
+
+    let Some(source) = isolated_recording("printf 'CACHE\\n'") else {
+        return;
+    };
+    let _ = observe(&source);
+    let cache_dir = SessionLayout::new(&source).derived_cache();
+    let capture_dir = cache_dir.join("native-capture-deadbeef");
+    create_private_directory(&capture_dir).expect("capture cache dir");
+    write_secure(&capture_dir.join("screen.png"), b"png").expect("capture file");
+
+    assert!(capture_dir.is_dir());
+
+    let _ = prune_replay_cache(&source).expect("prune cache");
+
+    assert!(!capture_dir.exists());
+}

@@ -22,8 +22,8 @@ pub use error::{Error, Result};
 pub use font::{semantic_font_set, SemanticFontSet};
 pub use frame::{
     compose_single_video_frame, compose_single_video_frame_into, frame_png, mask_native_cursor_png,
-    plan_video_frame, png_background, png_dimensions, FrameGrid, FrameGridGeometry, FrameRequest,
-    VideoFramePlan, FRAME_PNG_RENDERER,
+    plan_video_frame, png_background, png_dimensions, video_frame_static_overlay, FrameGrid,
+    FrameGridGeometry, FrameRequest, StaticVideoFrameOverlay, VideoFramePlan, FRAME_PNG_RENDERER,
 };
 pub use raster::{
     render_png, render_png_with_options, render_png_with_profile, render_video_rgba,

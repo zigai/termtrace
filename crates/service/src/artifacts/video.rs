@@ -37,7 +37,7 @@ use termtrace_media::{
         capture, native_capture_target, CaptureKind, CaptureOptions, VISUAL_DIRECTORY,
     },
     presentation::{
-        export as export_presentation, export_derivatives, normalize_edit,
+        export as export_presentation, export_derivatives, export_framed_mp4, normalize_edit,
         plan_with_capture_directory, preview as preview_presentation, read_edit_plan,
         verify_source_selection, video_clip_ranges_session, video_clips, EditPlan, NormalizedEdit,
         PixelTransform, PresentationDelivery, PresentationPlan, PresentationSource,
@@ -533,6 +533,39 @@ impl ArtifactService {
         let mut artifact = None;
         let mut framing = None;
         let rendered = match (&request.frame, format) {
+            (Some(frame), None) if !request.sidecar => {
+                let dpi = session_dpi(session, frame.dpi)?;
+                progress(format_args!(
+                    "Framing {} frames...",
+                    plan.output_frame_count
+                ));
+
+                if let Some(framed_video) =
+                    export_framed_mp4(&plan, &staging.0, source_kind, frame, dpi)?
+                {
+                    framed_video
+                } else {
+                    let outcome =
+                        export_presentation(&scratch_pane_plan(&plan), &staging.0, source_kind)?;
+
+                    let scratch = Scratch(output_scratch(out, "termtrace-frame-video")?);
+                    let pane = Pane::probed(
+                        outcome.video,
+                        &staging.0.join("output-probe.json"),
+                        &plan,
+                        dpi,
+                    )?;
+
+                    let encoding = Encoding::same_rate(out, plan.fps, request.gif_loop)?;
+                    let result = scratch
+                        .0
+                        .join(format!("framed.{}", encoding.format.extension()));
+
+                    frame_pane(&pane, frame, &encoding, &result, out)?;
+                    framing = Some(scratch);
+                    result
+                }
+            }
             (Some(frame), _) => {
                 let outcome = if request.sidecar {
                     export_presentation(&plan, &staging.0, source_kind)?

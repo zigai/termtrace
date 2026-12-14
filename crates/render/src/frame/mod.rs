@@ -9,10 +9,10 @@ mod svg;
 
 use crate::{
     error::{frame_error, Result},
-    raster::encode_pixmap_png,
+    raster::{encode_pixmap_png, write_rgba_png},
     video::{
-        draw_framed_pane, even_dimension, hex, video_pane, VideoCanvas, VideoFrame, VideoLayout,
-        VideoPaneSpec,
+        draw_framed_pane, even_dimension, hex, static_overlay_rgba, video_pane, VideoCanvas,
+        VideoFrame, VideoLayout, VideoPanePlan, VideoPaneSpec,
     },
 };
 pub(crate) use crop::cell_is_empty;
@@ -375,17 +375,25 @@ impl VideoFramePlan {
     }
 }
 
-/// Plan the frame around one terminal video pane.
-///
-/// The canvas follows the still frame's canvas and position rules, then grows by at most one
-/// pixel on the right and bottom so its dimensions are even. Without `titlebar_color`, the title
-/// bar uses the pane's sampled background.
-///
-/// # Errors
-///
-/// Returns an error for a crop, invalid frame settings, a missing title font, or a canvas beyond
-/// 32768 pixels.
-pub fn plan_video_frame(pane: VideoPaneSpec, settings: &FrameSettings) -> Result<VideoFramePlan> {
+/// Static straight-alpha RGBA overlay for single-pass framed video composition.
+#[derive(Clone, Debug)]
+pub struct StaticVideoFrameOverlay {
+    /// PNG-encoded straight-alpha RGBA overlay matching the composed video canvas.
+    pub png: Vec<u8>,
+    /// Final composed video width in pixels (even).
+    pub width: u32,
+    /// Final composed video height in pixels (even).
+    pub height: u32,
+    /// Terminal pane X offset inside the canvas in pixels.
+    pub content_x: u32,
+    /// Terminal pane Y offset inside the canvas in pixels.
+    pub content_y: u32,
+}
+
+fn prepare_video_frame_parts(
+    pane: VideoPaneSpec,
+    settings: &FrameSettings,
+) -> Result<(u32, u32, Pixmap, VideoPanePlan)> {
     if settings.crop.is_some() {
         return Err(frame_error("video framing does not support crop"));
     }
@@ -401,11 +409,58 @@ pub fn plan_video_frame(pane: VideoPaneSpec, settings: &FrameSettings) -> Result
     let background = render_canvas_background(width, height, &effective)?;
     let pane = video_pane(chrome, pane, (0, 0), width, height)?;
 
+    return Ok((width, height, background, pane));
+}
+
+/// Plan the frame around one terminal video pane.
+///
+/// The canvas follows the still frame's canvas and position rules, then grows by at most one
+/// pixel on the right and bottom so its dimensions are even. Without `titlebar_color`, the title
+/// bar uses the pane's sampled background.
+///
+/// # Errors
+///
+/// Returns an error for a crop, invalid frame settings, a missing title font, or a canvas beyond
+/// 32768 pixels.
+pub fn plan_video_frame(pane: VideoPaneSpec, settings: &FrameSettings) -> Result<VideoFramePlan> {
+    let (width, height, background, pane) = prepare_video_frame_parts(pane, settings)?;
+
     return Ok(VideoFramePlan {
         width,
         height,
         layout: VideoLayout::new(background, vec![pane])?,
     });
+}
+
+/// Build a static PNG overlay equivalent to [`plan_video_frame`] for single-pass video framing.
+///
+/// Returns `Ok(None)` when the terminal pane does not lie wholly inside the output canvas,
+/// allowing callers to fall back to per-frame composition.
+///
+/// # Errors
+///
+/// Returns an error for a crop, invalid frame settings, a missing title font, a canvas beyond
+/// 32768 pixels, or PNG encoding failure.
+pub fn video_frame_static_overlay(
+    pane: VideoPaneSpec,
+    settings: &FrameSettings,
+) -> Result<Option<StaticVideoFrameOverlay>> {
+    let (width, height, background, pane) = prepare_video_frame_parts(pane, settings)?;
+    let Some((rgba, content_x, content_y)) = static_overlay_rgba(&background, &pane)? else {
+        return Ok(None);
+    };
+
+    let mut png = Vec::new();
+    write_rgba_png(&mut png, width, height, &rgba)
+        .map_err(|error| return frame_error(format!("encode static video overlay PNG: {error}")))?;
+
+    return Ok(Some(StaticVideoFrameOverlay {
+        png,
+        width,
+        height,
+        content_x,
+        content_y,
+    }));
 }
 
 /// Compose one framed output frame from one terminal video frame.
@@ -2446,5 +2501,116 @@ mod tests {
             accent[2] > accent[0] && accent[2] > 180,
             "highlighted row should have blue accent bar on left edge: {accent:?}"
         );
+    }
+
+    #[test]
+    fn static_video_frame_overlay_matches_per_frame_composition() {
+        let content_width = 160u32;
+        let content_height = 100u32;
+        let mut content_rgba = Vec::with_capacity((content_width * content_height * 4) as usize);
+        for y in 0..content_height {
+            for x in 0..content_width {
+                let r = u8::try_from((x * 255) / content_width).unwrap_or(0);
+                let g = u8::try_from((y * 255) / content_height).unwrap_or(0);
+                let b =
+                    u8::try_from(((x + y) * 127) / (content_width + content_height)).unwrap_or(0);
+                content_rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let terminal =
+            VideoFrame::from_rgba(content_width, content_height, &content_rgba).expect("frame");
+
+        let spec = VideoPaneSpec {
+            content_width,
+            content_height,
+            background: [24, 30, 42],
+        };
+
+        let cases = [
+            {
+                let mut s = settings(FramePreset::Klassy);
+                s.background = Some(FrameBackground::Color("#161b22".to_owned()));
+                s.title = Some("demo".to_owned());
+                s
+            },
+            {
+                use termtrace_model::artifact::frame::FrameGradient;
+
+                let mut s = settings(FramePreset::Macos);
+                s.background = Some(FrameBackground::Gradient(FrameGradient {
+                    top: "#1e293b".to_owned(),
+                    bottom: "#0f172a".to_owned(),
+                    angle_degrees: Some(135.0),
+                }));
+                s
+            },
+            settings(FramePreset::Macos),
+        ];
+
+        for case in &cases {
+            let plan = plan_video_frame(spec, case).expect("plan video frame");
+            let composed = compose_single_video_frame(&plan, &terminal).expect("compose frame");
+            let overlay = video_frame_static_overlay(spec, case)
+                .expect("overlay")
+                .expect("overlay present");
+            assert_eq!(overlay.width, plan.width());
+            assert_eq!(overlay.height, plan.height());
+
+            let overlay_decoder = png::Decoder::new(overlay.png.as_slice());
+            let mut reader = overlay_decoder.read_info().expect("overlay header");
+            let mut overlay_rgba = vec![0u8; reader.output_buffer_size()];
+            reader.next_frame(&mut overlay_rgba).expect("overlay frame");
+
+            let expected = composed.rgba();
+
+            let mut max_diff = 0u8;
+            for y in 0..overlay.height {
+                for x in 0..overlay.width {
+                    let idx = ((y * overlay.width + x) * 4) as usize;
+                    let (tr, tg, tb) = if x >= overlay.content_x
+                        && x < overlay.content_x + content_width
+                        && y >= overlay.content_y
+                        && y < overlay.content_y + content_height
+                    {
+                        let tidx = (((y - overlay.content_y) * content_width
+                            + (x - overlay.content_x))
+                            * 4) as usize;
+                        (
+                            content_rgba[tidx],
+                            content_rgba[tidx + 1],
+                            content_rgba[tidx + 2],
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+
+                    let oa = f32::from(overlay_rgba[idx + 3]) / 255.0;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "blended channel is clamped to 0..=255"
+                    )]
+                    let blend = |oc: u8, tc: u8| -> u8 {
+                        let out = f32::from(oc) * oa + f32::from(tc) * (1.0 - oa);
+                        return out.round().clamp(0.0, 255.0) as u8;
+                    };
+                    let got = [
+                        blend(overlay_rgba[idx], tr),
+                        blend(overlay_rgba[idx + 1], tg),
+                        blend(overlay_rgba[idx + 2], tb),
+                    ];
+
+                    for channel in 0..3 {
+                        max_diff = max_diff.max(got[channel].abs_diff(expected[idx + channel]));
+                    }
+                }
+            }
+
+            assert!(
+                max_diff <= 1,
+                "static overlay drifted from per-frame composition by {max_diff} LSB"
+            );
+        }
     }
 }

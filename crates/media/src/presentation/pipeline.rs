@@ -18,6 +18,7 @@ use crate::{Error, Result};
 use std::{
     fmt::Write as _,
     path::{self, Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::AtomicBool,
     thread,
     time::Duration,
@@ -26,12 +27,16 @@ use termtrace_evidence::artifact::{
     collect_artifact_members, commit_directory, create_private_directory, verify_artifact_members,
     write_secure,
 };
-use termtrace_model::artifact::presentation::{
-    CaptionLayout, ChangeSource, PresentationManifest, PresentationOutcome, PresentationPlan,
-    PresentationPreviewManifest, PresentationPreviewOutcome, PresentationSource, PreviewOptions,
-    PRESENTATION_FORMAT_VERSION,
+use termtrace_model::artifact::{
+    frame::FrameSettings,
+    presentation::{
+        CaptionLayout, ChangeSource, PresentationManifest, PresentationOutcome, PresentationPlan,
+        PresentationPreviewManifest, PresentationPreviewOutcome, PresentationSource,
+        PreviewOptions, PRESENTATION_FORMAT_VERSION,
+    },
+    sdk::ArtifactSourceKind,
 };
-use termtrace_model::artifact::sdk::ArtifactSourceKind;
+use termtrace_render::{video_frame_static_overlay, VideoPaneSpec};
 
 fn require_presentation_tools() -> Result<()> {
     command_version("ffmpeg")?;
@@ -338,13 +343,14 @@ pub(super) fn select_preview_frames(
     return Ok(selected);
 }
 
-/// Shared composition path. Derivatives use FFV1 RGB, never the documentation MP4.
-pub(super) fn compose_pixels(
-    plan: &PresentationPlan,
-    staging: &Path,
-    lossless: bool,
-    cancelled: Option<&AtomicBool>,
-) -> Result<Vec<String>> {
+struct CompositionGraph {
+    source_video: PathBuf,
+    settled_video: Option<PathBuf>,
+    filters: Vec<String>,
+    prior: String,
+}
+
+fn build_composition_graph(plan: &PresentationPlan, staging: &Path) -> Result<CompositionGraph> {
     if plan.fps == 0 || plan.output_frame_count == 0 || plan.clips.is_empty() {
         return Err(plan_error(
             "composition requires positive CFR FPS and frames",
@@ -367,7 +373,6 @@ pub(super) fn compose_pixels(
     };
 
     let aligned = settled.is_some();
-    let filter_path = staging.join("filter.txt");
     let mut filters = Vec::new();
     let captioned = plan.layout.caption != CaptionLayout::None
         && plan.clips.iter().any(|clip| return clip.caption.is_some());
@@ -449,14 +454,277 @@ pub(super) fn compose_pixels(
         prior = next;
     }
 
-    filters.push(format!("[{prior}]null[outv]"));
-    let filter = format!("{};\n", filters.join(";\n"));
+    return Ok(CompositionGraph {
+        source_video,
+        settled_video: settled.map(|item| return item.video),
+        filters,
+        prior,
+    });
+}
+
+fn sample_first_frame_background(
+    graph: &CompositionGraph,
+    staging: &Path,
+    width: u32,
+    height: u32,
+) -> Result<[u8; 3]> {
+    let probe_path = staging.join("probe-filter.txt");
+    let mut probe_filters = graph.filters.clone();
+    probe_filters.push(format!("[{}]null[outv]", graph.prior));
+    let filter_text = format!("{};\n", probe_filters.join(";\n"));
+    write_secure(&probe_path, filter_text.as_bytes())?;
+
+    let source_str = graph
+        .source_video
+        .to_str()
+        .ok_or_else(|| return plan_error("FFmpeg source path must be UTF-8"))?;
+    let output = Command::new("ffmpeg")
+        .current_dir(staging)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
+            "-i",
+            source_str,
+            filter_script_option()?,
+            "probe-filter.txt",
+            "-map",
+            "[outv]",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|source| {
+            return plan_error(format!(
+                "spawn ffmpeg to sample framed video background: {source}"
+            ));
+        })?;
+
+    let _removed = fs_err::remove_file(&probe_path);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+
+        return Err(plan_error(format!(
+            "ffmpeg background sample failed ({}): {stderr}",
+            output.status
+        )));
+    }
+
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| return w.checked_mul(usize::try_from(height).ok()?))
+        .and_then(|pixels| return pixels.checked_mul(3))
+        .ok_or_else(|| return plan_error("sampled frame size overflow"))?;
+
+    if output.stdout.len() < expected {
+        return Err(plan_error(format!(
+            "sampled frame returned {} bytes, expected {expected}",
+            output.stdout.len()
+        )));
+    }
+
+    let x = usize::try_from(width / 2).unwrap_or(0);
+    let y = usize::try_from(height.saturating_sub(2)).unwrap_or(0);
+    let stride = usize::try_from(width).unwrap_or(0);
+    let offset = (y * stride + x) * 3;
+    let rgb: [u8; 3] = output
+        .stdout
+        .get(offset..offset + 3)
+        .and_then(|slice| return slice.try_into().ok())
+        .ok_or_else(|| return plan_error("sampled background pixel out of bounds"))?;
+    return Ok(rgb);
+}
+
+/// Export a framed MP4 directly in a single FFmpeg pass when no unframed sidecar is requested.
+///
+/// Returns `Ok(None)` when the framed pane does not fit cleanly inside the output canvas and the
+/// caller should fall back to per-frame composition.
+///
+/// # Errors
+///
+/// Returns an error when the plan or source is invalid, presentation tools are unavailable,
+/// frame overlay generation fails, or FFmpeg encoding fails.
+pub fn export_framed_mp4(
+    plan: &PresentationPlan,
+    staging: &Path,
+    source_kind: ArtifactSourceKind,
+    frame: &FrameSettings,
+    dpi: u32,
+) -> Result<Option<PathBuf>> {
+    if plan.clips.is_empty() || plan.output_frame_count == 0 {
+        return Err(plan_error("presentation plan has no output frames"));
+    }
+
+    validate_planned_source(&plan.source)?;
+    let _source_truth_layer = presentation_source_truth_layer(&plan.source, source_kind)?;
+
+    require_presentation_tools()?;
+
+    if let Some(parent) = staging
+        .parent()
+        .filter(|path| return !path.as_os_str().is_empty())
+    {
+        fs_err::create_dir_all(parent).map_err(|source| {
+            return Error::Filesystem {
+                path: parent.to_path_buf(),
+                source,
+            };
+        })?;
+    }
+
+    create_private_directory(staging)?;
+    let mut graph = build_composition_graph(plan, staging)?;
+    let pane_width = u32::from(plan.output_width);
+    let pane_height = u32::from(plan.output_height);
+    let background = if frame.titlebar_color.is_some() {
+        [0, 0, 0]
+    } else {
+        sample_first_frame_background(&graph, staging, pane_width, pane_height)?
+    };
+
+    let mut effective = frame.clone();
+    if effective.dpi.is_none() {
+        effective.dpi = Some(dpi);
+    }
+
+    let Some(overlay) = video_frame_static_overlay(
+        VideoPaneSpec {
+            content_width: pane_width,
+            content_height: pane_height,
+            background,
+        },
+        &effective,
+    )?
+    else {
+        let _removed = fs_err::remove_dir_all(staging);
+        return Ok(None);
+    };
+
+    let overlay_path = staging.join("frame-overlay.png");
+    write_secure(&overlay_path, &overlay.png)?;
+
+    graph.filters.push(format!(
+        "[{}]pad={}:{}:{}:{}:color=black[framed_pad]",
+        graph.prior, overlay.width, overlay.height, overlay.content_x, overlay.content_y
+    ));
+    graph
+        .filters
+        .push("[framed_pad][1:v]overlay=0:0:format=rgb:eof_action=repeat[outv]".to_owned());
+
+    let filter_path = staging.join("filter.txt");
+
+    let filter = format!("{};\n", graph.filters.join(";\n"));
     write_secure(&filter_path, filter.as_bytes())?;
 
     if plan.change_visualization.as_ref().is_some_and(|change| {
         return change.source == ChangeSource::EncodedPixels;
     }) {
-        write_source_frame_hashes(&source_video, staging)?;
+        write_source_frame_hashes(&graph.source_video, staging)?;
+    }
+
+    let encoder = match plan.delivery.codec.as_str() {
+        "h264" => "libx264",
+        "h264_rgb" => "libx264rgb",
+        codec => {
+            return Err(plan_error(format!(
+                "unsupported presentation delivery codec `{codec}`"
+            )));
+        }
+    };
+
+    let ffmpeg_arguments = vec![
+        "-hide_banner".to_owned(),
+        "-nostdin".to_owned(),
+        "-threads".to_owned(),
+        "1".to_owned(),
+        "-filter_complex_threads".to_owned(),
+        "1".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        graph
+            .source_video
+            .to_str()
+            .ok_or_else(|| return plan_error("FFmpeg source path must be UTF-8"))?
+            .to_owned(),
+        "-i".to_owned(),
+        "frame-overlay.png".to_owned(),
+        filter_script_option()?.to_owned(),
+        "filter.txt".to_owned(),
+        "-map".to_owned(),
+        "[outv]".to_owned(),
+        "-an".to_owned(),
+        "-r".to_owned(),
+        plan.fps.to_string(),
+        "-frames:v".to_owned(),
+        plan.output_frame_count.to_string(),
+        "-c:v".to_owned(),
+        encoder.to_owned(),
+        "-threads".to_owned(),
+        "1".to_owned(),
+        "-preset".to_owned(),
+        plan.delivery.encoder_preset.clone(),
+        "-crf".to_owned(),
+        plan.delivery.crf.to_string(),
+        "-pix_fmt".to_owned(),
+        plan.delivery.pixel_format.clone(),
+        "-movflags".to_owned(),
+        "+faststart".to_owned(),
+        "presentation.mp4".to_owned(),
+    ];
+
+    super::ffmpeg::run_logged_command(
+        "ffmpeg",
+        &ffmpeg_arguments,
+        staging,
+        "composition",
+        None,
+        Duration::from_secs(86_400),
+    )?;
+
+    if let Some(settled_video) = &graph.settled_video {
+        fs_err::remove_file(settled_video).map_err(|source| {
+            return Error::Filesystem {
+                path: settled_video.clone(),
+                source,
+            };
+        })?;
+    }
+
+    validate_planned_source(&plan.source)?;
+    return Ok(Some(staging.join("presentation.mp4")));
+}
+
+/// Shared composition path. Derivatives use FFV1 RGB, never the documentation MP4.
+pub(super) fn compose_pixels(
+    plan: &PresentationPlan,
+    staging: &Path,
+    lossless: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<String>> {
+    let mut graph = build_composition_graph(plan, staging)?;
+    let filter_path = staging.join("filter.txt");
+    graph.filters.push(format!("[{}]null[outv]", graph.prior));
+    let filter = format!("{};\n", graph.filters.join(";\n"));
+    write_secure(&filter_path, filter.as_bytes())?;
+
+    if plan.change_visualization.as_ref().is_some_and(|change| {
+        return change.source == ChangeSource::EncodedPixels;
+    }) {
+        write_source_frame_hashes(&graph.source_video, staging)?;
     }
 
     let encoder = match plan.delivery.codec.as_str() {
@@ -478,7 +746,8 @@ pub(super) fn compose_pixels(
         "1".to_owned(),
         "-y".to_owned(),
         "-i".to_owned(),
-        source_video
+        graph
+            .source_video
             .to_str()
             .ok_or_else(|| return plan_error("FFmpeg source path must be UTF-8"))?
             .to_owned(),
@@ -539,10 +808,10 @@ pub(super) fn compose_pixels(
         Duration::from_secs(86_400),
     )?;
 
-    if let Some(settled) = &settled {
-        fs_err::remove_file(&settled.video).map_err(|source| {
+    if let Some(settled_video) = &graph.settled_video {
+        fs_err::remove_file(settled_video).map_err(|source| {
             return Error::Filesystem {
-                path: settled.video.clone(),
+                path: settled_video.clone(),
                 source,
             };
         })?;

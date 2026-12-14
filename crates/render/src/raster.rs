@@ -1227,7 +1227,12 @@ fn pad_pixmap(pixmap: Pixmap, padding_px: u16, scale: u16, background: Rgb) -> R
     return Ok(padded);
 }
 
-fn write_rgba_png(writer: impl Write, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+pub(crate) fn write_rgba_png(
+    writer: impl Write,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<()> {
     let mut encoder = png::Encoder::new(writer, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);

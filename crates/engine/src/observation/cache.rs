@@ -373,6 +373,24 @@ pub fn prune_replay_cache(session: &Path) -> Result<ReplayCachePruneReport> {
     }
 
     if directory.is_dir() {
+        if let Ok(items) = fs_err::read_dir(&directory) {
+            for item in items.flatten() {
+                let path = item.path();
+                if item
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b"native-capture-")
+                    && fs_err::symlink_metadata(&path).is_ok_and(|metadata| {
+                        return metadata.file_type().is_dir() && !metadata.file_type().is_symlink();
+                    })
+                {
+                    fs_err::remove_dir_all(&path).map_err(|source| {
+                        return Error::Filesystem { path, source };
+                    })?;
+                }
+            }
+        }
+
         sync_directory(&directory)?;
     }
 

@@ -240,6 +240,127 @@ pub(crate) fn draw_framed_pane(canvas: &mut Pixmap, pane: &VideoPanePlan, conten
     );
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "channel values are clamped to 0..=255 before casting to u8"
+)]
+fn round_channel(value: f32) -> u8 {
+    return (value * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+pub(crate) fn static_overlay_rgba(
+    background: &Pixmap,
+    pane: &VideoPanePlan,
+) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    let width = background.width();
+    let height = background.height();
+    let Ok(content_x) = u32::try_from(pane.content.0) else {
+        return Ok(None);
+    };
+
+    let Ok(content_y) = u32::try_from(pane.content.1) else {
+        return Ok(None);
+    };
+
+    let Some(content_x_end) = content_x.checked_add(pane.content_width) else {
+        return Ok(None);
+    };
+
+    let Some(content_y_end) = content_y.checked_add(pane.content_height) else {
+        return Ok(None);
+    };
+    if content_x_end > width || content_y_end > height {
+        return Ok(None);
+    }
+
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| return w.checked_mul(usize::try_from(height).ok()?))
+        .and_then(|pixels| return pixels.checked_mul(4))
+        .ok_or_else(|| return frame_error("static video overlay size overflow"))?;
+
+    let mut rgba = Vec::with_capacity(pixel_count);
+    let mask_data = pane.mask.as_ref().map(Mask::data);
+    let mask_stride = pane
+        .mask
+        .as_ref()
+        .and_then(|mask| return usize::try_from(mask.width()).ok())
+        .unwrap_or(0);
+
+    for y in 0..height {
+        let in_content_y = y >= content_y && y < content_y_end;
+        let row_offset = usize::try_from(y).unwrap_or(0).saturating_mul(mask_stride);
+        let chrome_y = i32::try_from(y)
+            .ok()
+            .and_then(|yi| return u32::try_from(yi.saturating_sub(pane.at.1)).ok());
+
+        for x in 0..width {
+            let bg = background
+                .pixel(x, y)
+                .ok_or_else(|| return frame_error("overlay background pixel out of bounds"))?;
+
+            let chrome = chrome_y.and_then(|cy| {
+                let cx = i32::try_from(x)
+                    .ok()
+                    .and_then(|xi| return u32::try_from(xi.saturating_sub(pane.at.0)).ok())?;
+                return pane.chrome.pixmap.pixel(cx, cy);
+            });
+
+            let mask_coverage = if in_content_y && x >= content_x && x < content_x_end {
+                mask_data.map_or(1.0, |data| {
+                    let raw = data
+                        .get(row_offset + usize::try_from(x).unwrap_or(0))
+                        .copied()
+                        .unwrap_or(0);
+                    return f32::from(raw) / 255.0;
+                })
+            } else {
+                0.0
+            };
+
+            let (cr, cg, cb, ca) = chrome.map_or((0.0, 0.0, 0.0, 0.0), |pixel| {
+                return (
+                    f32::from(pixel.red()) / 255.0,
+                    f32::from(pixel.green()) / 255.0,
+                    f32::from(pixel.blue()) / 255.0,
+                    f32::from(pixel.alpha()) / 255.0,
+                );
+            });
+
+            let inv_ca = 1.0 - ca;
+            let alpha_out = 1.0 - inv_ca * mask_coverage;
+            if alpha_out <= 0.0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+
+            let bg_weight = inv_ca * (1.0 - mask_coverage);
+            let pr = cr + bg_weight * (f32::from(bg.red()) / 255.0);
+            let pg = cg + bg_weight * (f32::from(bg.green()) / 255.0);
+            let pb = cb + bg_weight * (f32::from(bg.blue()) / 255.0);
+
+            if alpha_out >= 1.0 {
+                rgba.extend_from_slice(&[
+                    round_channel(pr),
+                    round_channel(pg),
+                    round_channel(pb),
+                    u8::MAX,
+                ]);
+            } else {
+                rgba.extend_from_slice(&[
+                    round_channel(pr / alpha_out),
+                    round_channel(pg / alpha_out),
+                    round_channel(pb / alpha_out),
+                    round_channel(alpha_out),
+                ]);
+            }
+        }
+    }
+
+    return Ok(Some((rgba, content_x, content_y)));
+}
+
 struct Interior {
     x: usize,
     frame_x: usize,

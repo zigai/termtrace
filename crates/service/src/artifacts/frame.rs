@@ -11,20 +11,26 @@ use serde::{Deserialize, Serialize};
 use std::{
     env,
     io::Write as _,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{atomic::AtomicBool, Arc},
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use termtrace_engine::observation::{semantic_state_for_prefix, semantic_state_for_session};
-use termtrace_evidence::session::read_manifest;
+use termtrace_evidence::{
+    artifact::{commit_directory, create_private_directory, write_secure_unsynced},
+    session::{read_completion, read_manifest},
+};
 use termtrace_model::{
     artifact::{
         frame::{FrameRenderer, FrameSettings},
         visual::VisualManifest,
     },
+    execution::layout::SessionLayout,
     execution::session::SessionManifest,
-    execution::visual_profile::{PaddingPoints, DEFAULT_PROFILE_DPI},
+    execution::visual_profile::{NativeProfileBase, PaddingPoints, DEFAULT_PROFILE_DPI},
     terminal::{observation::StatePoint, state::SemanticState},
     value::ExactPath,
 };
@@ -489,6 +495,32 @@ pub(super) fn capture_session_with_options(
     let effective_requested_dpi = requested_dpi.or(scale_dpi);
     let dpi = resolve_dpi(recording_dpi(&session_manifest), effective_requested_dpi)?;
     let dpi_override = if recording_dpi(&session_manifest).is_none() { scale_dpi } else { None };
+    let effective_dpi = dpi_override.unwrap_or_else(|| return capture_dpi(&session_manifest));
+
+    let cache_dir = if live_boundary.is_none() {
+        native_capture_cache_path(
+            session,
+            binary,
+            &session_manifest,
+            &point,
+            dpi_override,
+            effective_dpi,
+        )
+    } else {
+        None
+    };
+
+    if let Some(cached_dir) = cache_dir.as_deref()
+        && let Some((png, geometry)) =
+            load_cached_native_capture(cached_dir, &session_manifest, &state, effective_dpi)
+    {
+        return Ok(SessionCapture {
+            png,
+            state,
+            geometry,
+            dpi,
+        });
+    }
 
     let destination = scratch_parent.join(format!(".termtrace-frame-{}", Uuid::now_v7()));
     let scratch = Scratch(destination.clone());
@@ -519,20 +551,20 @@ pub(super) fn capture_session_with_options(
     })?;
 
     let manifest_path = capture.directory.join("manifest.json");
-    let manifest: VisualManifest =
-        serde_json::from_slice(&fs_err::read(&manifest_path).map_err(|source| {
-            return Error::Filesystem {
-                path: manifest_path.clone(),
-                source,
-            };
-        })?)
-        .map_err(|source| {
-            return Error::InvalidJson {
-                path: manifest_path,
-                json_path: "$".to_owned(),
-                source,
-            };
-        })?;
+    let manifest_bytes = fs_err::read(&manifest_path).map_err(|source| {
+        return Error::Filesystem {
+            path: manifest_path.clone(),
+            source,
+        };
+    })?;
+
+    let manifest: VisualManifest = serde_json::from_slice(&manifest_bytes).map_err(|source| {
+        return Error::InvalidJson {
+            path: manifest_path,
+            json_path: "$".to_owned(),
+            source,
+        };
+    })?;
 
     let config_path = capture.directory.join("ghostty-effective-config.txt");
     let effective_config = fs_err::read_to_string(&config_path).map_err(|source| {
@@ -555,14 +587,17 @@ pub(super) fn capture_session_with_options(
     )?;
 
     let balance = padding_balance(&manifest.ghostty_overrides, &effective_config)?;
-    let geometry = grid_geometry(
-        &manifest,
-        &state,
-        &png,
-        padding,
-        balance,
-        dpi_override.unwrap_or_else(|| return capture_dpi(&session_manifest)),
-    )?;
+    let geometry = grid_geometry(&manifest, &state, &png, padding, balance, effective_dpi)?;
+
+    if let Some(cached_dir) = cache_dir.as_deref() {
+        store_cached_native_capture(
+            session,
+            cached_dir,
+            &png,
+            &manifest_bytes,
+            effective_config.as_bytes(),
+        );
+    }
 
     return Ok(SessionCapture {
         png,
@@ -570,6 +605,221 @@ pub(super) fn capture_session_with_options(
         geometry,
         dpi,
     });
+}
+
+const NATIVE_CAPTURE_CACHE_VERSION: &str = "native-frame-capture-v1";
+const NATIVE_CAPTURE_CACHE_PREFIX: &str = "native-capture-";
+const MAX_NATIVE_CAPTURE_CACHE_ENTRIES: usize = 16;
+
+fn native_capture_cache_path(
+    session: &Path,
+    binary: &Path,
+    session_manifest: &SessionManifest,
+    point: &StatePoint,
+    dpi_override: Option<u32>,
+    effective_dpi: u32,
+) -> Option<PathBuf> {
+    let completion = read_completion(session).ok()?;
+    let encoded_point = serde_json::to_vec(point).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(NATIVE_CAPTURE_CACHE_VERSION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(completion.final_event_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&encoded_point);
+    hasher.update(b"\0");
+    hasher.update(&dpi_override.unwrap_or(0).to_le_bytes());
+    hasher.update(&effective_dpi.to_le_bytes());
+
+    if let Some(profile) = &session_manifest.visual_profile {
+        let encoded_profile = serde_json::to_vec(profile).ok()?;
+        hasher.update(&encoded_profile);
+    }
+
+    hasher.update(b"\0");
+    hash_file_stamp(&mut hasher, binary);
+
+    if let Ok(ghostty) = env::var("TERMTRACE_GHOSTTY") {
+        hasher.update(ghostty.as_bytes());
+        hash_file_stamp(&mut hasher, Path::new(&ghostty));
+    }
+
+    let reads_user_ghostty = session_manifest
+        .visual_profile
+        .as_ref()
+        .and_then(|recorded| return recorded.profile.native.as_ref())
+        .is_none_or(|native| return native.base == NativeProfileBase::User);
+
+    if reads_user_ghostty && let Some(config_dir) = user_ghostty_config_dir() {
+        hash_file_stamp(&mut hasher, &config_dir.join("config"));
+        hash_file_stamp(&mut hasher, &config_dir.join("config.ghostty"));
+    }
+
+    let key = hasher.finalize().to_hex();
+    return Some(
+        SessionLayout::new(session)
+            .derived_cache()
+            .join(format!("{NATIVE_CAPTURE_CACHE_PREFIX}{key}")),
+    );
+}
+
+fn user_ghostty_config_dir() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| return path.is_absolute())
+        .or_else(|| {
+            return env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| return path.is_absolute())
+                .map(|home| return home.join(".config"));
+        })?;
+    return Some(base.join("ghostty"));
+}
+
+fn hash_file_stamp(hasher: &mut blake3::Hasher, path: &Path) {
+    hasher.update(path.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+
+    if let Ok(metadata) = fs_err::metadata(path) {
+        hasher.update(&metadata.len().to_le_bytes());
+
+        if let Ok(modified) = metadata.modified()
+            && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+        {
+            hasher.update(&duration.as_nanos().to_le_bytes());
+        }
+    }
+}
+
+fn is_owner_only_dir(path: &Path) -> bool {
+    return fs_err::symlink_metadata(path).is_ok_and(|metadata| {
+        return metadata.file_type().is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.permissions().mode().trailing_zeros() >= 6;
+    });
+}
+
+fn read_owner_only_file(path: &Path) -> Option<Vec<u8>> {
+    let metadata = fs_err::symlink_metadata(path).ok()?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.permissions().mode().trailing_zeros() < 6
+    {
+        return None;
+    }
+    return fs_err::read(path).ok();
+}
+
+fn load_cached_native_capture(
+    cache_dir: &Path,
+    session_manifest: &SessionManifest,
+    state: &SemanticState,
+    effective_dpi: u32,
+) -> Option<(Vec<u8>, FrameGridGeometry)> {
+    if !is_owner_only_dir(cache_dir) {
+        return None;
+    }
+
+    let png = read_owner_only_file(&cache_dir.join("screen.png"))?;
+    let manifest_bytes = read_owner_only_file(&cache_dir.join("manifest.json"))?;
+    let config_bytes = read_owner_only_file(&cache_dir.join("ghostty-effective-config.txt"))?;
+    let effective_config = String::from_utf8(config_bytes).ok()?;
+    let manifest: VisualManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    let padding = configured_padding(
+        &manifest.ghostty_overrides,
+        &effective_config,
+        session_manifest
+            .visual_profile
+            .as_ref()
+            .and_then(|recorded| return recorded.profile.native.as_ref())
+            .and_then(|native| return native.padding_points),
+    )
+    .ok()?;
+
+    let balance = padding_balance(&manifest.ghostty_overrides, &effective_config).ok()?;
+    let geometry = grid_geometry(&manifest, state, &png, padding, balance, effective_dpi).ok()?;
+    return Some((png, geometry));
+}
+
+fn store_cached_native_capture(
+    session: &Path,
+    target: &Path,
+    png: &[u8],
+    manifest_bytes: &[u8],
+    effective_config: &[u8],
+) {
+    let cache_root = SessionLayout::new(session).derived_cache();
+    if !is_owner_only_dir(&cache_root)
+        && let Err(error) = create_private_directory(&cache_root)
+    {
+        tracing::debug!(path = %cache_root.display(), %error, "create native capture cache root");
+        return;
+    }
+
+    let staging = cache_root.join(format!(".native-capture-tmp-{}", Uuid::now_v7()));
+    let _cleanup = Scratch(staging.clone());
+
+    if let Err(error) = create_private_directory(&staging)
+        .and_then(|()| return write_secure_unsynced(&staging.join("screen.png"), png))
+        .and_then(|()| return write_secure_unsynced(&staging.join("manifest.json"), manifest_bytes))
+        .and_then(|()| {
+            return write_secure_unsynced(
+                &staging.join("ghostty-effective-config.txt"),
+                effective_config,
+            );
+        })
+        .and_then(|()| return commit_directory(&cache_root, &staging, target, true))
+    {
+        tracing::debug!(path = %target.display(), %error, "store native capture cache entry");
+        return;
+    }
+
+    prune_native_capture_cache(&cache_root, target);
+}
+
+fn prune_native_capture_cache(cache_root: &Path, preserve: &Path) {
+    let Ok(read_dir) = fs_err::read_dir(cache_root) else {
+        return;
+    };
+    let mut entries: Vec<(SystemTime, PathBuf)> = read_dir
+        .filter_map(|entry| return entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if !name
+                .as_encoded_bytes()
+                .starts_with(NATIVE_CAPTURE_CACHE_PREFIX.as_bytes())
+            {
+                return None;
+            }
+
+            let path = entry.path();
+
+            if path == preserve {
+                return None;
+            }
+
+            let modified = fs_err::symlink_metadata(&path)
+                .ok()
+                .and_then(|metadata| return metadata.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            return Some((modified, path));
+        })
+        .collect();
+
+    if entries.len() < MAX_NATIVE_CAPTURE_CACHE_ENTRIES {
+        return;
+    }
+
+    entries.sort_by_key(|(modified, _)| return *modified);
+    let remove_count = entries
+        .len()
+        .saturating_sub(MAX_NATIVE_CAPTURE_CACHE_ENTRIES - 1);
+
+    for (_, path) in entries.into_iter().take(remove_count) {
+        if let Err(error) = fs_err::remove_dir_all(&path) {
+            tracing::debug!(path = %path.display(), %error, "evict native capture cache entry");
+        }
+    }
 }
 
 /// Derive the terminal cell grid geometry for an existing native screenshot capture directory.
@@ -1021,5 +1271,40 @@ mod tests {
                 "`{value}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn native_capture_cache_stores_inside_existing_derived_cache_and_evicts_oldest() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("temp session");
+        let session = dir.path();
+        let cache_root = SessionLayout::new(session).derived_cache();
+        create_private_directory(&cache_root).expect("pre-existing derived cache");
+
+        let target = cache_root.join(format!("{NATIVE_CAPTURE_CACHE_PREFIX}first"));
+        store_cached_native_capture(session, &target, b"png-bytes", b"{}", b"");
+        assert!(is_owner_only_dir(&target));
+        assert_eq!(
+            read_owner_only_file(&target.join("screen.png")).as_deref(),
+            Some(b"png-bytes".as_slice())
+        );
+
+        for index in 0..=MAX_NATIVE_CAPTURE_CACHE_ENTRIES {
+            let entry = cache_root.join(format!("{NATIVE_CAPTURE_CACHE_PREFIX}entry-{index:02}"));
+            store_cached_native_capture(session, &entry, b"png", b"{}", b"");
+        }
+
+        let remaining = fs_err::read_dir(&cache_root)
+            .expect("read cache root")
+            .filter_map(|entry| return entry.ok())
+            .filter(|entry| {
+                return entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(NATIVE_CAPTURE_CACHE_PREFIX.as_bytes());
+            })
+            .count();
+        assert!(remaining <= MAX_NATIVE_CAPTURE_CACHE_ENTRIES);
     }
 }

@@ -18,7 +18,7 @@ mod validation;
 
 use crate::{Error, Result};
 pub use mapping::{output_frames_for_source_frame, source_for_output_frame};
-pub use pipeline::{export, preview};
+pub use pipeline::{export, export_framed_mp4, preview};
 pub use planning::{
     markers, plan, plan_with_capture_directory, plan_with_source, video_clip_ranges,
     video_clip_ranges_session, video_clips, VideoIdlePolicy,

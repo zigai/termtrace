@@ -7,7 +7,7 @@ use super::{
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{path::Path, thread};
 use termtrace_model::{
     artifact::{
         compare::{CompareCrop, CompareLayout, CompareSettings},
@@ -186,28 +186,40 @@ impl ArtifactService {
             )?
         } else {
             let has_explicit_inner_padding = effective.frame.inner_padding_points.is_some();
-            let before_capture = capture_session_with_options(
-                binary,
-                before,
-                before_at.unwrap_or("end"),
-                scratch_parent,
-                effective.frame.dpi,
-                options,
-                effective.frame.hide_cursor,
-                has_explicit_inner_padding,
-            )?;
+            let requested_dpi = effective.frame.dpi;
+            let hide_cursor = effective.frame.hide_cursor;
+            let (before_capture, after_capture) = thread::scope(|scope| {
+                let before_handle = scope.spawn(|| {
+                    return capture_session_with_options(
+                        binary,
+                        before,
+                        before_at.unwrap_or("end"),
+                        scratch_parent,
+                        requested_dpi,
+                        options,
+                        hide_cursor,
+                        has_explicit_inner_padding,
+                    );
+                });
 
-            let after_capture = capture_session_with_options(
-                binary,
-                after,
-                after_at.unwrap_or("end"),
-                scratch_parent,
-                effective.frame.dpi,
-                options,
-                effective.frame.hide_cursor,
-                has_explicit_inner_padding,
-            )?;
+                let after_result = capture_session_with_options(
+                    binary,
+                    after,
+                    after_at.unwrap_or("end"),
+                    scratch_parent,
+                    requested_dpi,
+                    options,
+                    hide_cursor,
+                    has_explicit_inner_padding,
+                );
 
+                let before_result = before_handle.join().unwrap_or_else(|_panic| {
+                    return Err(invalid("before capture thread panicked"));
+                });
+                return (before_result, after_result);
+            });
+            let before_capture = before_capture?;
+            let after_capture = after_capture?;
             if before_capture.dpi != after_capture.dpi {
                 return Err(invalid(format!(
                     "compare requires equal session DPIs, got {} and {}",
