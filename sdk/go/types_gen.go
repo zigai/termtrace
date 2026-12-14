@@ -2719,6 +2719,14 @@ type frameQueryParams struct {
 	Selection selection `json:"selection,omitzero"` //exhaustruct:optional
 }
 
+// Capture renderer used when framing a session.
+type FrameRenderer string
+
+const (
+	FrameRendererNative   FrameRenderer = "native"
+	FrameRendererSemantic FrameRenderer = "semantic"
+)
+
 // Half-open inclusive-start, exclusive-end row range.
 type FrameRowRange struct {
 	// First dropped row.

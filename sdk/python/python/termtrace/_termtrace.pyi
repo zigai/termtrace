@@ -2482,11 +2482,15 @@ class Termtrace:
         settings: types.FrameSettingsInput,
         *,
         at: builtins.str | None = None,
+        renderer: types.FrameRenderer | None = None,
+        scale: builtins.int | None = None,
+        system_font_fallback: builtins.bool = False,
     ) -> types.FrameOutcome:
         r"""
         Frame one native capture PNG, or one state of a completed session, into `output`.
         `settings` are the frame settings, with the `macos` preset applied first. `at` selects a
-        session marker or `end` and requires a session input.
+        session marker or `end` and requires a session input. `renderer`, `scale`, and
+        `system_font_fallback` control session capture.
 
         # Errors
 
@@ -2503,11 +2507,15 @@ class Termtrace:
         *,
         a_at: builtins.str | None = None,
         b_at: builtins.str | None = None,
+        renderer: types.FrameRenderer | None = None,
+        scale: builtins.int | None = None,
+        system_font_fallback: builtins.bool = False,
     ) -> types.CompareOutcome:
         r"""
-        Compare two native captures, each a PNG path or a completed session path, into `output`.
+        Compare two captures, each a PNG path or a completed session path, into `output`.
         `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
         frame settings. `a_at` and `b_at` select session markers or `end` and require sessions.
+        `renderer`, `scale`, and `system_font_fallback` control session capture.
 
         # Errors
 

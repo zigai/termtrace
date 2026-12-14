@@ -38,7 +38,7 @@ use termtrace_model::{
     artifact::{
         bundle::{BundleManifest, BundleProfile},
         compare::{CompareCrop, CompareLayout, CompareSettings},
-        frame::FrameSettings,
+        frame::{FrameRenderer, FrameSettings},
         original::OriginalCaptureStatus,
         presentation::{
             EditFailure, EditPlan, MarkerRecord, NormalizedEdit, OutputFrameSource,
@@ -167,6 +167,7 @@ catalog!(
     ExplainReport,
     FrameDetail,
     FrameOutcome,
+    FrameRenderer,
     FrameSettings,
     FrameVideoOptions,
     FrameVideoOutcome,

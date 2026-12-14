@@ -1514,6 +1514,9 @@ FramePosition: TypeAlias = (
 FramePreset: TypeAlias = "Literal['macos', 'macos-rings', 'macos-muted', 'macos-tab', 'adwaita', 'windows', 'breeze', 'klassy', 'minimal', 'tiling', 'none']"
 
 
+FrameRenderer: TypeAlias = "Literal['native', 'semantic']"
+
+
 class FrameRowRange(TypedDict):
     "Half-open inclusive-start, exclusive-end row range."
 

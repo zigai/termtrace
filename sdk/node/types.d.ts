@@ -1579,6 +1579,9 @@ export type FramePosition = "center" | "top-left" | "top-right" | "bottom-left" 
 /** Preset that supplies the default frame chrome, colors, and spacing. */
 export type FramePreset = "macos" | "macos-rings" | "macos-muted" | "macos-tab" | "adwaita" | "windows" | "breeze" | "klassy" | "minimal" | "tiling" | "none"
 
+/** Capture renderer used when framing a session. */
+export type FrameRenderer = "native" | "semantic"
+
 /** Half-open inclusive-start, exclusive-end row range. */
 export interface FrameRowRange {
   /** First dropped row. */

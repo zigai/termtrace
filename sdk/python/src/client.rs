@@ -16,15 +16,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use termtrace_model::artifact::bundle::{BundleProfile, BundleVerificationPolicy};
 use termtrace_model::artifact::compare::CompareSettings;
-use termtrace_model::artifact::frame::FrameSettings;
+use termtrace_model::artifact::frame::{FrameRenderer, FrameSettings};
 use termtrace_model::execution::event_log::RecoveryReport;
 use termtrace_model::execution::session::{VerificationLevel, VerificationReport};
 use termtrace_model::protocol::capability::CapabilityReport;
 use termtrace_model::registry::{GarbageCollectionReport, RegistryEntry, RegistryListEntry};
 use termtrace_model::scenario::ScenarioSuiteReport;
 use termtrace_sdk::artifacts::{
-    ArtifactService, CompareOutcome, CompareVideoMarkers, CompareVideoOutcome, FrameOutcome,
-    FrameVideoOptions, FrameVideoOutcome, GifLoop, PresentationPlan, PreviewOptions,
+    ArtifactService, CompareOutcome, CompareVideoMarkers, CompareVideoOutcome, FrameCaptureOptions,
+    FrameOutcome, FrameVideoOptions, FrameVideoOutcome, GifLoop, PresentationPlan, PreviewOptions,
     SemanticRasterProfile, VideoMode, VideoOptions, VideoOutcome, VideoPreview, VideoRender,
     VideoRenderer,
 };
@@ -395,14 +395,16 @@ impl PyTermtrace {
 
     /// Frame one native capture PNG, or one state of a completed session, into `output`.
     /// `settings` are the frame settings, with the `macos` preset applied first. `at` selects a
-    /// session marker or `end` and requires a session input.
+    /// session marker or `end` and requires a session input. `renderer`, `scale`, and
+    /// `system_font_fallback` control session capture.
     ///
     /// # Errors
     ///
     /// Raises `TermtraceError` when the input cannot be read or captured, the session is
     /// incomplete, the settings are invalid, the title font family is missing, rendering fails,
     /// or the output cannot be written.
-    #[pyo3(signature = (input, output, settings, *, at = None))]
+    #[pyo3(signature = (input, output, settings, *, at = None, renderer = None, scale = None, system_font_fallback = false))]
+    #[expect(clippy::too_many_arguments, reason = "Python keyword arguments")]
     pub fn frame(
         &self,
         py: Python<'_>,
@@ -410,31 +412,43 @@ impl PyTermtrace {
         output: PathArg,
         settings: Arg<FrameSettings>,
         at: Option<String>,
+        renderer: Option<Arg<FrameRenderer>>,
+        scale: Option<u16>,
+        system_font_fallback: bool,
     ) -> PyResult<Model<FrameOutcome>> {
         let binary = self.terminal.binary().to_path_buf();
+        let options = FrameCaptureOptions {
+            renderer: renderer.map_or(FrameRenderer::Native, |value| return value.0),
+            scale,
+            system_font_fallback,
+            ..FrameCaptureOptions::default()
+        };
         return py.detach(move || {
-            return ArtifactService::frame(
+            return ArtifactService::frame_with_options(
                 &binary,
                 &input.0,
                 &output.0,
                 &settings.0,
                 at.as_deref(),
+                &options,
             )
             .map(Model)
             .map_err(to_py_err);
         });
     }
 
-    /// Compare two native captures, each a PNG path or a completed session path, into `output`.
+    /// Compare two captures, each a PNG path or a completed session path, into `output`.
     /// `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
     /// frame settings. `a_at` and `b_at` select session markers or `end` and require sessions.
+    /// `renderer`, `scale`, and `system_font_fallback` control session capture.
     ///
     /// # Errors
     ///
     /// Raises `TermtraceError` when the inputs mix PNGs and sessions, a state selector is used
     /// with a PNG, `crop: changed` has no session grids, a session is incomplete, a capture
     /// fails, the settings are invalid, rendering fails, or the output cannot be written.
-    #[pyo3(signature = (a, b, output, settings, *, a_at = None, b_at = None))]
+    #[pyo3(signature = (a, b, output, settings, *, a_at = None, b_at = None, renderer = None, scale = None, system_font_fallback = false))]
+    #[expect(clippy::too_many_arguments, reason = "Python keyword arguments")]
     pub fn compare(
         &self,
         py: Python<'_>,
@@ -444,10 +458,19 @@ impl PyTermtrace {
         settings: Arg<CompareSettings>,
         a_at: Option<String>,
         b_at: Option<String>,
+        renderer: Option<Arg<FrameRenderer>>,
+        scale: Option<u16>,
+        system_font_fallback: bool,
     ) -> PyResult<Model<CompareOutcome>> {
         let binary = self.terminal.binary().to_path_buf();
+        let options = FrameCaptureOptions {
+            renderer: renderer.map_or(FrameRenderer::Native, |value| return value.0),
+            scale,
+            system_font_fallback,
+            ..FrameCaptureOptions::default()
+        };
         return py.detach(move || {
-            return ArtifactService::compare(
+            return ArtifactService::compare_with_options(
                 &binary,
                 &a.0,
                 &b.0,
@@ -455,6 +478,7 @@ impl PyTermtrace {
                 &settings.0,
                 a_at.as_deref(),
                 b_at.as_deref(),
+                &options,
             )
             .map(Model)
             .map_err(to_py_err);

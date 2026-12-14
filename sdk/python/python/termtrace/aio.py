@@ -2396,10 +2396,14 @@ class AsyncTermtrace(Wrapper):
         settings: types.FrameSettingsInput,
         *,
         at: builtins.str | None = None,
+        renderer: types.FrameRenderer | None = None,
+        scale: builtins.int | None = None,
+        system_font_fallback: builtins.bool = False,
     ) -> types.FrameOutcome:
         r"""Frame one native capture PNG, or one state of a completed session, into `output`.
         `settings` are the frame settings, with the `macos` preset applied first. `at` selects a
-        session marker or `end` and requires a session input.
+        session marker or `end` and requires a session input. `renderer`, `scale`, and
+        `system_font_fallback` control session capture.
 
         # Errors
 
@@ -2408,7 +2412,15 @@ class AsyncTermtrace(Wrapper):
         or the output cannot be written.
         """
         return await asyncio.to_thread(
-            lambda: self._sync.frame(input, output, settings, at=at)
+            lambda: self._sync.frame(
+                input,
+                output,
+                settings,
+                at=at,
+                renderer=renderer,
+                scale=scale,
+                system_font_fallback=system_font_fallback,
+            )
         )
 
     async def compare(
@@ -2420,10 +2432,14 @@ class AsyncTermtrace(Wrapper):
         *,
         a_at: builtins.str | None = None,
         b_at: builtins.str | None = None,
+        renderer: types.FrameRenderer | None = None,
+        scale: builtins.int | None = None,
+        system_font_fallback: builtins.bool = False,
     ) -> types.CompareOutcome:
-        r"""Compare two native captures, each a PNG path or a completed session path, into `output`.
+        r"""Compare two captures, each a PNG path or a completed session path, into `output`.
         `settings` cover layout, crop, context, match height, titles, gap, max width, and shared
         frame settings. `a_at` and `b_at` select session markers or `end` and require sessions.
+        `renderer`, `scale`, and `system_font_fallback` control session capture.
 
         # Errors
 
@@ -2432,7 +2448,17 @@ class AsyncTermtrace(Wrapper):
         fails, the settings are invalid, rendering fails, or the output cannot be written.
         """
         return await asyncio.to_thread(
-            lambda: self._sync.compare(a, b, output, settings, a_at=a_at, b_at=b_at)
+            lambda: self._sync.compare(
+                a,
+                b,
+                output,
+                settings,
+                a_at=a_at,
+                b_at=b_at,
+                renderer=renderer,
+                scale=scale,
+                system_font_fallback=system_font_fallback,
+            )
         )
 
     async def compare_video(
