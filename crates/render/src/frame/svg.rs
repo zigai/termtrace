@@ -19,13 +19,14 @@ pub(super) fn default_bar_height_points(window: FrameWindow) -> f32 {
 
 pub(super) fn default_title_align(window: FrameWindow) -> FrameTitleAlign {
     return match window {
-        FrameWindow::Windows | FrameWindow::Klassy | FrameWindow::Minimal => FrameTitleAlign::Left,
+        FrameWindow::Windows | FrameWindow::Minimal => FrameTitleAlign::Left,
         FrameWindow::Macos
         | FrameWindow::MacosRings
         | FrameWindow::MacosMuted
         | FrameWindow::MacosTab
         | FrameWindow::Adwaita
         | FrameWindow::Breeze
+        | FrameWindow::Klassy
         | FrameWindow::None => FrameTitleAlign::Center,
     };
 }
@@ -51,7 +52,7 @@ pub(super) fn control_clearances_points(window: FrameWindow) -> (f32, f32) {
         FrameWindow::Adwaita => (16.0, 42.0),
         FrameWindow::Windows => (14.0, 114.0),
         FrameWindow::Breeze => (14.0, 84.0),
-        FrameWindow::Klassy => (12.0, 212.0),
+        FrameWindow::Klassy => (12.0, 124.0),
         FrameWindow::Minimal => (14.0, 14.0),
         FrameWindow::None => (0.0, 0.0),
     };
@@ -573,91 +574,13 @@ fn draw_klassy_chrome(
     light_bar: bool,
 ) -> Result<()> {
     let glyph = if light_bar { Rgba::new(17, 24, 39, 224) } else { Rgba::new(252, 252, 252, 235) };
-    let muted_pin =
-        if light_bar { Rgba::new(17, 24, 39, 175) } else { Rgba::new(220, 224, 230, 200) };
-
     let stroke = rgb(&glyph);
     let opacity = glyph.opacity();
     let center_y = geometry.window_y + geometry.bar_height / 2.0;
     let stroke_width = 1.15 * scale;
 
-    // Right buttons (ButtonsOnRight=SFIAX, StyleFluent + BoldIconsFine + FullHeightWidthMargin=14).
+    // Right buttons (ButtonsOnRight=IAX, StyleFluent + BoldIconsFine + FullHeightWidthMargin=14).
     let right = geometry.window_x + geometry.window_width;
-
-    // On All Desktops (S): diagonal 45-degree pushpin pointing bottom-left.
-    let pin_x = right - 195.0 * scale;
-    let pin_color = rgb(&muted_pin);
-    let pin_opacity = muted_pin.opacity();
-    write!(
-        svg,
-        r#"<path d="M {},{} L {},{} L {},{} L {},{} L {},{} L {},{} L {},{} L {},{} Z" fill="{pin_color}" fill-opacity="{pin_opacity}"/>"#,
-        pin_x + 1.45 * scale,
-        center_y - 4.15 * scale,
-        pin_x + 4.15 * scale,
-        center_y - 1.45 * scale,
-        pin_x + 1.2 * scale,
-        center_y + 1.5 * scale,
-        pin_x + 2.15 * scale,
-        center_y + 2.45 * scale,
-        pin_x + 1.45 * scale,
-        center_y + 3.15 * scale,
-        pin_x - 3.15 * scale,
-        center_y - 1.45 * scale,
-        pin_x - 2.45 * scale,
-        center_y - 2.15 * scale,
-        pin_x - 1.5 * scale,
-        center_y - 1.2 * scale
-    )?;
-    write!(
-        svg,
-        r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{pin_color}" stroke-opacity="{pin_opacity}" stroke-width="{}" stroke-linecap="round"/>"#,
-        pin_x - 0.7 * scale,
-        center_y + 0.7 * scale,
-        pin_x - 4.0 * scale,
-        center_y + 4.0 * scale,
-        1.15 * scale
-    )?;
-
-    // Keep Above (F): three stacked bars on the left + upward arrow on the right.
-    let above_x = right - 151.0 * scale;
-    let bar_h = (1.15 * scale).max(1.0);
-    let left_x = above_x - 4.8 * scale;
-    write!(
-        svg,
-        r#"<rect x="{left_x}" y="{}" width="{}" height="{bar_h}" fill="{stroke}" fill-opacity="{opacity}"/>"#,
-        center_y - 4.1 * scale,
-        7.8 * scale
-    )?;
-    write!(
-        svg,
-        r#"<rect x="{left_x}" y="{}" width="{}" height="{bar_h}" fill="{stroke}" fill-opacity="{opacity}"/>"#,
-        center_y - 0.6 * scale,
-        4.4 * scale
-    )?;
-    write!(
-        svg,
-        r#"<rect x="{left_x}" y="{}" width="{}" height="{bar_h}" fill="{stroke}" fill-opacity="{opacity}"/>"#,
-        center_y + 2.9 * scale,
-        4.4 * scale
-    )?;
-
-    let arrow_x = above_x + 2.8 * scale;
-    write!(
-        svg,
-        r#"<line x1="{arrow_x}" y1="{}" x2="{arrow_x}" y2="{}" stroke="{stroke}" stroke-opacity="{opacity}" stroke-width="{stroke_width}" stroke-linecap="round"/>"#,
-        center_y + 4.0 * scale,
-        center_y - 1.6 * scale
-    )?;
-    write!(
-        svg,
-        r#"<polygon points="{},{} {},{} {},{}" fill="{stroke}" fill-opacity="{opacity}"/>"#,
-        arrow_x,
-        center_y - 2.6 * scale,
-        arrow_x - 2.3 * scale,
-        center_y + 0.2 * scale,
-        arrow_x + 2.3 * scale,
-        center_y + 0.2 * scale
-    )?;
 
     // Minimize (I): fine horizontal bar.
     let min_x = right - 107.0 * scale;

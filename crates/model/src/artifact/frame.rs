@@ -28,7 +28,7 @@ pub enum FramePreset {
     Windows,
     /// KDE Breeze title bar with right chevron and close controls.
     Breeze,
-    /// KDE Klassy Fluent title bar with bold left title, right controls, and contrast outline.
+    /// KDE Klassy Fluent title bar with bold centered title, right controls, and contrast outline.
     Klassy,
     /// OS-neutral slim header bar with no window buttons.
     Minimal,
@@ -56,7 +56,7 @@ pub enum FrameWindow {
     Windows,
     /// KDE Breeze header bar with right minimize, maximize, and close icons.
     Breeze,
-    /// KDE Klassy Fluent header bar with bold left title and right controls.
+    /// KDE Klassy Fluent header bar with bold centered title and right controls.
     Klassy,
     /// Slim header bar with no window buttons.
     Minimal,

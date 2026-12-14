@@ -863,7 +863,7 @@ fn preset(preset: FramePreset, scale: f32) -> Result<Preset> {
         }),
         FramePreset::Klassy => Ok(Preset {
             window: FrameWindow::Klassy,
-            title_align: Some(FrameTitleAlign::Left),
+            title_align: Some(FrameTitleAlign::Center),
             titlebar_divider: None,
             radius_points: 6.0,
             edge: Some((parse_color("edge.color", "#ffffff2a")?, 1.0)),

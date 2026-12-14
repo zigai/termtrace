@@ -294,7 +294,7 @@
         },
         {
           "const": "klassy",
-          "description": "KDE Klassy Fluent title bar with bold left title, right controls, and contrast outline.",
+          "description": "KDE Klassy Fluent title bar with bold centered title, right controls, and contrast outline.",
           "type": "string"
         },
         {
@@ -539,7 +539,7 @@
         },
         {
           "const": "klassy",
-          "description": "KDE Klassy Fluent header bar with bold left title and right controls.",
+          "description": "KDE Klassy Fluent header bar with bold centered title and right controls.",
           "type": "string"
         },
         {
