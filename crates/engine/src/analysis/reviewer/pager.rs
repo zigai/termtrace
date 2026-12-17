@@ -16,7 +16,7 @@ use std::{
 use termtrace_evidence::event_log::EventLogCursor;
 use termtrace_model::execution::layout::SessionLayout;
 use termtrace_model::{
-    execution::event::Event,
+    execution::event::{Event, InputKind},
     terminal::{replay::StateRecord, state::SemanticState},
 };
 
@@ -88,6 +88,15 @@ impl ReviewEntry {
     }
 }
 
+/// The marker or input a page was resolved from.
+#[derive(Clone, Debug)]
+pub struct ReviewEvent {
+    /// Source event monotonic timestamp.
+    pub monotonic_ns: u64,
+    /// Marker label, or a printable rendering of the input.
+    pub label: String,
+}
+
 /// Contiguous exact semantic entries; no sampled-away intermediate states.
 #[derive(Debug)]
 pub struct ReviewPage {
@@ -95,6 +104,8 @@ pub struct ReviewPage {
     pub entries: VecDeque<ReviewEntry>,
     /// Selected stream position.
     pub selected: u64,
+    /// Source event selected by a marker or input query.
+    pub event: Option<ReviewEvent>,
 }
 
 /// A bounded page query. Long scans can always be cancelled by the caller.
@@ -124,7 +135,7 @@ pub enum ReviewQuery {
     },
     /// First state at or after the uniquely named marker.
     Marker(String),
-    /// Next/previous marker or input boundary relative to a source timestamp.
+    /// Next/previous marker or input boundary relative to a source timestamp; sleeps are not inputs.
     Event {
         /// Exclusive source monotonic timestamp in nanoseconds for the event lookup.
         from_ns: u64,
@@ -157,15 +168,15 @@ pub fn load_review_page(
         super::validate_query(query)?;
     }
 
-    let event_time = match query {
+    let event = match query {
         ReviewQuery::Marker(_) | ReviewQuery::Event { .. } => {
-            let Some(time) = event_target(session, query, cancelled)? else {
+            let Some(event) = event_target(session, query, cancelled)? else {
                 validated.check()?;
 
                 return Ok(None);
             };
 
-            Some(time)
+            Some(event)
         }
         _ => None,
     };
@@ -176,7 +187,9 @@ pub fn load_review_page(
         _ => None,
     };
 
-    let mut finder = TargetFinder::new(query, event_time);
+    let mut finder =
+        TargetFinder::new(query, event.as_ref().map(|event| return event.monotonic_ns));
+
     let mut window = PageWindow::default();
 
     visit_validated_states_while(&validated, seed, cancelled, |record, state| {
@@ -221,7 +234,11 @@ pub fn load_review_page(
             "review state {selected} does not exist"
         )));
     }
-    return Ok(Some(ReviewPage { entries, selected }));
+    return Ok(Some(ReviewPage {
+        entries,
+        selected,
+        event,
+    }));
 }
 
 // A checkpoint at least a page before the selected state, so the replay skips states that cannot
@@ -598,7 +615,7 @@ fn event_target(
     session: &Path,
     query: &ReviewQuery,
     cancelled: &AtomicBool,
-) -> Result<Option<u64>> {
+) -> Result<Option<ReviewEvent>> {
     let mut cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
     let mut selected = None;
     let mut matches = 0_u64;
@@ -611,7 +628,10 @@ fn event_target(
             ReviewQuery::Marker(label) => {
                 if matches!(&record.event, Event::Marker { label: value, .. } if value == label) {
                     matches = matches.saturating_add(1);
-                    selected = Some(record.monotonic_ns);
+                    selected = Some(ReviewEvent {
+                        monotonic_ns: record.monotonic_ns,
+                        label: label.clone(),
+                    });
                 }
             }
             ReviewQuery::Event {
@@ -619,20 +639,28 @@ fn event_target(
                 forward,
                 marker,
             } => {
-                let eligible = if *marker {
-                    matches!(record.event, Event::Marker { .. })
-                } else {
-                    matches!(record.event, Event::InputIntent { .. })
+                let label = match &record.event {
+                    Event::Marker { label, .. } if *marker => label.clone(),
+                    Event::InputIntent {
+                        input_kind,
+                        semantic_input,
+                        data,
+                        ..
+                    } if !*marker && *input_kind != InputKind::Sleep => {
+                        input_label(*input_kind, semantic_input.as_deref(), data.as_bytes())
+                    }
+                    _ => continue,
                 };
 
-                if eligible
-                    && if *forward {
-                        record.monotonic_ns > *from_ns
-                    } else {
-                        record.monotonic_ns < *from_ns
-                    }
-                {
-                    selected = Some(record.monotonic_ns);
+                if if *forward {
+                    record.monotonic_ns > *from_ns
+                } else {
+                    record.monotonic_ns < *from_ns
+                } {
+                    selected = Some(ReviewEvent {
+                        monotonic_ns: record.monotonic_ns,
+                        label,
+                    });
 
                     if *forward {
                         break;
@@ -655,6 +683,26 @@ fn event_target(
         )));
     }
     return Ok(selected);
+}
+
+fn input_label(input_kind: InputKind, semantic_input: Option<&str>, data: &[u8]) -> String {
+    const MAX_CHARS: usize = 32;
+
+    if input_kind == InputKind::Keys
+        && let Some(keys) = semantic_input
+    {
+        return keys.chars().take(MAX_CHARS).collect();
+    }
+
+    let escaped: String = String::from_utf8_lossy(data)
+        .chars()
+        .flat_map(char::escape_debug)
+        .collect();
+
+    if escaped.chars().count() <= MAX_CHARS {
+        return escaped;
+    }
+    return escaped.chars().take(MAX_CHARS).chain(['…']).collect();
 }
 
 #[cfg(test)]

@@ -33,7 +33,8 @@ use termtrace_model::{
 mod pager;
 
 pub use pager::{
-    load_review_page, ReviewEntry, ReviewPage, ReviewQuery, ReviewViewport, REVIEW_PAGE_STATES,
+    load_review_page, ReviewEntry, ReviewEvent, ReviewPage, ReviewQuery, ReviewViewport,
+    REVIEW_PAGE_STATES,
 };
 
 /// Load and summarize a validated completed session without changing it.
