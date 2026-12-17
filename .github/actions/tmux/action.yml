@@ -1,0 +1,30 @@
+name: Install tmux
+description: Build and install the oldest tmux release Termtrace supports, replacing the distribution's tmux.
+
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: echo "key=tmux-3.7c-$ImageOS-$(uname -m)" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/tmux-build
+        key: ${{ steps.key.outputs.key }}
+    # Needs bison, libevent-dev, libncurses-dev, and pkg-config from the job's packages.
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p ~/.cache/tmux-build
+        curl --fail --location --output "$RUNNER_TEMP/tmux.tar.gz" https://github.com/tmux/tmux/releases/download/3.7c/tmux-3.7c.tar.gz
+        echo "7c60cae9a0e25288e2e24750aafc9e8800fc7fd4555e447e1b29ee4201cfb3bf  $RUNNER_TEMP/tmux.tar.gz" | sha256sum --check
+        tar --extract --gzip --file "$RUNNER_TEMP/tmux.tar.gz" --directory ~/.cache/tmux-build
+        cd ~/.cache/tmux-build/tmux-3.7c && ./configure --prefix=/usr && make --jobs "$(nproc)"
+    - shell: bash
+      run: |
+        if dpkg-query --show tmux >/dev/null 2>&1; then
+          sudo apt-get remove --yes tmux
+        fi
+        sudo make -C ~/.cache/tmux-build/tmux-3.7c install
+        tmux -V

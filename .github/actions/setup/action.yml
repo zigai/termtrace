@@ -1,5 +1,5 @@
 name: Set up Termtrace
-description: Install system packages, toolchains, caches, and the prebuilt Ghostty from the ghostty job.
+description: Install system packages, tmux, toolchains, caches, and the prebuilt Ghostty from the ghostty job.
 
 inputs:
   packages:
@@ -30,6 +30,7 @@ runs:
     - uses: ./.github/actions/apt
       with:
         packages: ${{ inputs.packages }}
+    - uses: ./.github/actions/tmux
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: vendor/ghostty/zig-out
