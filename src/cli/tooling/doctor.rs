@@ -634,7 +634,7 @@ fn tmux_integration_check(tools: &[Tool], home: Option<&Path>) -> Option<DoctorC
 
     if let Err(error) = client.require_supported_version() {
         return Some(DoctorCheck {
-            fix: Some(manual("Install tmux 3.6 or newer")),
+            fix: Some(manual("Install tmux 3.7 or newer")),
             ..check(STATE, NAME, DoctorStatus::Fail, error.to_string())
         });
     }

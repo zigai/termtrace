@@ -42,24 +42,27 @@ fn watchdog_keeps_tmux_format_expressions_in_executable_paths() {
         TmuxSocket::Path(server.socket_path()),
     );
 
-    let command = setup.watchdog_command();
     client
-        .run([OsStr::new("run-shell"), command.as_os_str()])
+        .run_shell_background(&setup.watchdog_command())
         .expect("consume watchdog command");
-
     let mut expected = setup.tmux.as_os_str().as_bytes().to_vec();
     expected.extend_from_slice(b"\0tmux\0watchdog\0-q\0");
-    assert_eq!(
-        fs_err::read(root.join("literal-#{pid}-.result")).expect("literal executable ran"),
-        expected
-    );
+
+    let result = root.join("literal-#{pid}-.result");
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while fs_err::read(&result).ok().as_ref() != Some(&expected) {
+        assert!(Instant::now() < deadline, "literal executable did not run");
+
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
-fn tmux_commands_reject_tmux_older_than_3_6() {
+fn tmux_commands_reject_tmux_older_than_3_7() {
     let temporary = TempDir::new().expect("temporary directory");
     let tmux = temporary.path().join("tmux");
-    fs_err::write(&tmux, b"#!/bin/sh\nprintf 'tmux 3.5a\\n'\n").expect("write old tmux");
+    fs_err::write(&tmux, b"#!/bin/sh\nprintf 'tmux 3.6a\\n'\n").expect("write old tmux");
     fs_err::set_permissions(&tmux, Permissions::from_mode(0o700)).expect("executable permissions");
 
     termtrace_in(temporary.path())
@@ -68,6 +71,6 @@ fn tmux_commands_reject_tmux_older_than_3_6() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "tmux 3.5a is too old; Termtrace needs tmux 3.6 or newer",
+            "tmux 3.6a is too old; Termtrace needs tmux 3.7 or newer",
         ));
 }

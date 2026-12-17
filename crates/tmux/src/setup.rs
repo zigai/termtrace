@@ -300,21 +300,11 @@ impl PreparedTmuxSetup {
         return OsString::from_vec(command);
     }
 
-    /// tmux-format-escaped background command that starts the observer watchdog.
+    /// Shell command that starts the observer watchdog.
     pub fn watchdog_command(&self) -> OsString {
         let mut command = self.env_prefix();
         command.extend_from_slice(b" tmux watchdog -q");
-
-        let mut escaped = Vec::new();
-
-        for byte in command {
-            escaped.push(byte);
-            if byte == b'#' {
-                escaped.push(byte);
-            }
-        }
-
-        return OsString::from_vec(escaped);
+        return OsString::from_vec(command);
     }
 
     fn env_prefix(&self) -> Vec<u8> {
@@ -357,7 +347,7 @@ set-option -gF @termtrace-original-default-shell \"#{default-shell}\"\n\
         writeln!(
             output,
             "run-shell -b {}",
-            config_quote(self.watchdog_command().as_bytes()),
+            config_quote(&format_literal(self.watchdog_command().as_bytes())),
         )
         .map_err(config_format_error)?;
 
@@ -616,6 +606,18 @@ fn remove(client: &TmuxClient, original_command: &[u8]) -> Result<()> {
     }
 
     return Ok(());
+}
+
+// `run-shell` expands formats in its command, where `##` stands for `#`.
+fn format_literal(bytes: &[u8]) -> Vec<u8> {
+    let mut escaped = Vec::with_capacity(bytes.len());
+    for byte in bytes {
+        escaped.push(*byte);
+        if *byte == b'#' {
+            escaped.push(*byte);
+        }
+    }
+    return escaped;
 }
 
 fn config_format_error(source: fmt::Error) -> Error {

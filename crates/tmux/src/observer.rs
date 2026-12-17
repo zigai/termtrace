@@ -15,6 +15,7 @@ use crate::{
     status::{self, Integration, PaneCoverage},
 };
 use nix::unistd::geteuid;
+use rstmux::{ChannelWait, DEFAULT_COMMAND_TIMEOUT};
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
     io::Errno,
@@ -31,7 +32,7 @@ use std::{
         unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
     },
     path::{Path, PathBuf},
-    process::{self, Child, Command, Stdio},
+    process::{self, Command},
     result::Result as StdResult,
     thread,
     time::{Duration, Instant},
@@ -372,10 +373,7 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
     let mut suspects = BTreeMap::new();
     let mut watchdog_restarted = None;
     let mut previous_processes: Option<BTreeSet<(String, u32)>> = None;
-    let mut waiter = ChannelWaiter {
-        client,
-        child: None,
-    };
+    let mut waiter = ChannelWaiter { client, wait: None };
 
     loop {
         let Ok(values) = client.options(Integration::OPTIONS) else {
@@ -483,33 +481,18 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
 /// A `tmux wait-for` client blocked on the observer channel.
 struct ChannelWaiter<'client> {
     client: &'client TmuxClient,
-    child: Option<Child>,
+    wait: Option<ChannelWait>,
 }
 
 impl ChannelWaiter<'_> {
     fn wait(&mut self, processes: &[OwnedFd], deadline: Option<Instant>) -> Result<()> {
-        let child = match &mut self.child {
-            Some(child) => child,
-            None => self.child.insert(
-                self.client
-                    .observer_wait_command()
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|error| {
-                        return Error::tmux_with_source("could not wait for tmux changes", error);
-                    })?,
-            ),
+        let wait = match &mut self.wait {
+            Some(wait) => wait,
+            None => self.wait.insert(self.client.observer_wait()?),
         };
 
-        let channel = child
-            .stdout
-            .as_ref()
-            .ok_or_else(|| return Error::tmux("tmux wait-for has no output pipe"))?;
-
         let mut fds = Vec::with_capacity(processes.len() + 1);
-        fds.push(PollFd::new(channel, PollFlags::IN));
+        fds.push(PollFd::new(&*wait, PollFlags::IN));
         fds.extend(
             processes
                 .iter()
@@ -537,25 +520,15 @@ impl ChannelWaiter<'_> {
             return Ok(());
         }
 
-        let status = child.wait().map_err(|error| {
-            return Error::tmux_with_source("could not wait for tmux wait-for", error);
-        })?;
+        drop(fds);
 
-        self.child = None;
-
-        if !status.success() {
-            return Err(Error::tmux(format!("tmux wait-for exited with {status}")));
-        }
-        return Ok(());
-    }
-}
-
-impl Drop for ChannelWaiter<'_> {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _kill = child.kill();
-            let _wait = child.wait();
-        }
+        // tmux closes or writes the waiter's stderr only as it exits, so a short deadline suffices.
+        let Some(wait) = self.wait.take() else {
+            return Ok(());
+        };
+        return wait
+            .wait(Instant::now() + DEFAULT_COMMAND_TIMEOUT)
+            .map_err(|error| return Error::tmux_with_source("tmux wait-for failed", error));
     }
 }
 

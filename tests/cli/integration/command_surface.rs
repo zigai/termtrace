@@ -424,33 +424,22 @@ fn doctor_suggests_a_working_repair_for_dash_prefixed_state() {
 
 #[test]
 fn doctor_tmux_integration_applicability_preserves_diagnostics() {
+    // Wraps the real tmux so a case can fail reads that tmux itself would answer.
     let script = r#"#!/bin/sh
-if [ "$1" = "-V" ]; then
-    printf 'tmux 3.6\n'
-    exit 0
+if [ "$1" != "-V" ]; then
+    case "$FAKE_TMUX_CASE" in
+        read-error) printf 'fixture read error\n' >&2; exit 1 ;;
+        hook-error)
+            case "$*" in
+                *@termtrace-recording-version*) ;;
+                *) printf 'fixture hook error\n' >&2; exit 1 ;;
+            esac ;;
+    esac
 fi
-if [ "$1" = "-u" ]; then
-    shift
-fi
-if [ "$1 $2" != 'show-options -gqv' ]; then
-    printf 'unexpected fake tmux arguments\n' >&2
-    exit 2
-fi
-case "$FAKE_TMUX_CASE" in
-    disabled) exit 0 ;;
-    no-server) printf 'no server running on fixture\n' >&2; exit 1 ;;
-    read-error) printf 'fixture read error\n' >&2; exit 1 ;;
-esac
-if [ "$3" = '@termtrace-recording-version' ]; then
-    if [ "$FAKE_TMUX_CASE" = mismatch ]; then printf '999\n'; else printf '1\n'; fi
-elif [ "$FAKE_TMUX_CASE" = hook-error ]; then
-    printf 'fixture hook error\n' >&2; exit 1
-elif [ "$FAKE_TMUX_CASE" = broken ]; then
-    printf '%s/missing-hook\n' "$HOME"
-else
-    printf '/bin/sh\n'
-fi
+exec "$REAL_TMUX" "$@"
 "#;
+
+    let real_tmux = which_tmux();
 
     for (case, expected) in [
         ("disabled", None),
@@ -478,6 +467,27 @@ fi
         fs::write(&tmux, script).expect("fake tmux script");
         fs::set_permissions(&tmux, Permissions::from_mode(0o755)).expect("fake executable");
 
+        let tmux_tmpdir = temporary.path().join("tmux");
+        fs::create_dir_all(&tmux_tmpdir).expect("private tmux directory");
+
+        let _server = (!matches!(case, "missing" | "no-server")).then(|| {
+            let hook =
+                if case == "broken" { home.join("missing-hook") } else { PathBuf::from("/bin/sh") };
+            let version = if case == "mismatch" { "999" } else { "1" };
+
+            let mut options = Vec::new();
+
+            if case != "disabled" {
+                options.extend([
+                    ("@termtrace-recording-version", PathBuf::from(version)),
+                    ("@termtrace-executable", hook.clone()),
+                    ("@termtrace-tmux-executable", hook),
+                ]);
+            }
+
+            return DoctorServer::start(&real_tmux, &tmux_tmpdir, &options);
+        });
+
         for fix in [false, true] {
             let command = || {
                 let mut command = Command::cargo_bin("termtrace").expect("binary should build");
@@ -491,6 +501,8 @@ fi
                     .env("TMPDIR", temporary.path())
                     .env("TERMTRACE_STATE_DIR", &state)
                     .env("FAKE_TMUX_CASE", case)
+                    .env("REAL_TMUX", &real_tmux)
+                    .env("TMUX_TMPDIR", &tmux_tmpdir)
                     .env("NO_COLOR", "1")
                     .env("TERM", "dumb")
                     .args(["doctor", "--require", "semantic"]);
@@ -565,6 +577,69 @@ fi
             );
             assert_eq!(text.status.code(), json.status.code());
         }
+    }
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the doctor test stops when no tmux is installed"
+)]
+fn which_tmux() -> PathBuf {
+    // A tmux wrapper script on PATH would need tools the doctor's PATH leaves out.
+    if Path::new("/usr/bin/tmux").is_file() {
+        return PathBuf::from("/usr/bin/tmux");
+    }
+
+    let output = Command::new("/bin/sh")
+        .args(["-c", "command -v tmux"])
+        .output()
+        .expect("locate tmux");
+    assert!(output.status.success(), "tmux is not installed");
+    return PathBuf::from(String::from_utf8(output.stdout).expect("tmux path").trim());
+}
+
+struct DoctorServer {
+    tmux: PathBuf,
+    tmux_tmpdir: PathBuf,
+}
+
+impl DoctorServer {
+    fn start(tmux: &Path, tmux_tmpdir: &Path, options: &[(&str, PathBuf)]) -> Self {
+        let server = Self {
+            tmux: tmux.to_path_buf(),
+            tmux_tmpdir: tmux_tmpdir.to_path_buf(),
+        };
+
+        server
+            .command()
+            .args(["new-session", "-d", "-s", "doctor", "/bin/sleep", "60"])
+            .assert()
+            .success();
+
+        for (name, value) in options {
+            server
+                .command()
+                .args(["set-option", "-g", name])
+                .arg(value)
+                .assert()
+                .success();
+        }
+        return server;
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.tmux);
+        command
+            .args(["-L", "default"])
+            .env_remove("TMUX")
+            .env("TMUX_TMPDIR", &self.tmux_tmpdir);
+        return command;
+    }
+}
+
+impl Drop for DoctorServer {
+    fn drop(&mut self) {
+        let _killed = self.command().arg("kill-server").output();
     }
 }
 
