@@ -1,22 +1,23 @@
 use super::{
-    capture_io::{check_cancelled, external_error},
+    capture_io::check_cancelled,
     media::{validate_screenshot_probe, validate_video_probe},
     process::{
         ghostty_overrides, probe_output_with_check, spawn_xvfb, wait_while_running, DisplayLease,
         ManagedChild,
     },
-    Result,
+    Error, Result,
 };
 use std::{
     env, fs,
     path::Path,
     process::{Command, Stdio},
     result::Result as StdResult,
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, Arc},
     thread,
     time::{Duration, Instant},
 };
 use termtrace_evidence::artifact::{create_private_directory, write_secure};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::execution::session::WindowPadding;
 use termtrace_model::protocol::capability::{
     Capability, CapabilityStatus, NATIVE_SCREENSHOT_CAPABILITY, NATIVE_SCREENSHOT_TOOLS,
@@ -31,7 +32,7 @@ const HEIGHT: u16 = 400;
 const FPS: u16 = 10;
 const PROBE: &str = "native readiness probe";
 
-type ProbeResult = StdResult<(), String>;
+type ProbeResult = StdResult<(), Arc<Error>>;
 
 /// Probe native dependencies and perform bounded private-display capture in stable report order.
 ///
@@ -104,7 +105,8 @@ fn capability(id: &str, missing: &[String], result: ProbeResult) -> Capability {
             },
             Some("install the listed native tools; native capture has no fallback".to_owned()),
         )
-    } else if let Err(reason) = result {
+    } else if let Err(error) = result {
+        let reason: String = format_error_chain(&error).chars().take(2048).collect();
         (
             CapabilityStatus::Blocked,
             if video { "native_video_probe_failed" } else { "native_screenshot_probe_failed" },
@@ -145,15 +147,15 @@ fn operational_probe(screenshot: bool, video: bool, cancelled: &AtomicBool) -> [
     let result = probe_staged(&staging, deadline, screenshot, video, cancelled);
     let cleanup = fs::remove_dir_all(&staging);
     if let Err(error) = cleanup {
-        return failed_probes(external_error("native probe cleanup", error));
+        return failed_probes(Error::external_with_source("native probe cleanup", error));
     }
     return result.unwrap_or_else(failed_probes);
 }
 
-fn failed_probes(error: super::Error) -> [ProbeResult; 2] {
-    let detail: String = error.to_string().chars().take(2048).collect();
+fn failed_probes(error: Error) -> [ProbeResult; 2] {
+    let shared = Arc::new(error);
 
-    return [Err(detail.clone()), Err(detail)];
+    return [Err(Arc::clone(&shared)), Err(shared)];
 }
 
 fn probe_staged(
@@ -200,7 +202,7 @@ fn probe_staged(
     ghostty.check_running()?;
 
     let screenshot_result = if screenshot {
-        probe_capture(staging, &display, &probe, false).map_err(|error| return error.to_string())
+        probe_capture(staging, &display, &probe, false).map_err(Arc::new)
     } else {
         Ok(())
     };
@@ -208,7 +210,7 @@ fn probe_staged(
     xvfb.check_running()?;
 
     let video_result = if video {
-        probe_capture(staging, &display, &probe, true).map_err(|error| return error.to_string())
+        probe_capture(staging, &display, &probe, true).map_err(Arc::new)
     } else {
         Ok(())
     };
@@ -235,7 +237,7 @@ impl Probe<'_> {
         return self
             .deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| return external_error(PROBE, "20 second deadline expired"));
+            .ok_or_else(|| return Error::external(PROBE, "20 second deadline expired"));
     }
 
     fn remaining(&self) -> Result<Duration> {
@@ -318,7 +320,7 @@ fn wait_for_painted_frame(display: &str, probe: &Probe<'_>, video: bool) -> Resu
         }
 
         if Instant::now() >= deadline {
-            return Err(external_error(
+            return Err(Error::external(
                 "Ghostty frame readiness",
                 "controlled background was not painted before the deadline",
             ));
@@ -395,7 +397,7 @@ fn probe_capture(staging: &Path, display: &str, probe: &Probe<'_>, video: bool) 
             .arg(&path),
     )?;
     let report: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| return external_error("ffprobe report", error))?;
+        .map_err(|error| return Error::external_with_source("ffprobe report", error))?;
 
     if video {
         validate_video_probe(&report, FPS, WIDTH, HEIGHT)?;
@@ -404,7 +406,7 @@ fn probe_capture(staging: &Path, display: &str, probe: &Probe<'_>, video: bool) 
             .and_then(|value| return value.as_str())
             != Some("h264")
         {
-            return Err(external_error("ffprobe video", "expected H.264 codec"));
+            return Err(Error::external("ffprobe video", "expected H.264 codec"));
         }
     } else {
         validate_screenshot_probe(&report, WIDTH, HEIGHT)?;

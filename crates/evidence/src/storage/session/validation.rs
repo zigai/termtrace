@@ -4,6 +4,7 @@ use crate::storage::{
     CompletionIntegrityError, CompletionIntegrityKind, Error, Result,
 };
 use std::{fs, path::Path};
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::event::Event,
     execution::layout::{self, SessionLayout},
@@ -129,7 +130,7 @@ pub(super) fn validate_completion_with_loaded(
         return Error::InvalidJson {
             path: SessionLayout::new(session_directory).event_log(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -341,9 +342,9 @@ pub(super) fn validate_manifest(manifest: &SessionManifest) -> Result<()> {
     }
 
     if let Some(recorded) = &manifest.visual_profile {
-        recorded
-            .validate()
-            .map_err(|error| return Error::invalid(error.to_string()))?;
+        recorded.validate().map_err(|error| {
+            return Error::invalid_with_source("invalid manifest visual profile", error);
+        })?;
         let expected = recorded
             .profile
             .native
@@ -443,9 +444,7 @@ pub(super) fn validate_manifest(manifest: &SessionManifest) -> Result<()> {
     }
 
     manifest.child_environment.validate().map_err(|error| {
-        return Error::invalid(format!(
-            "invalid manifest child environment policy: {error}"
-        ));
+        return Error::invalid_with_source("invalid manifest child environment policy", error);
     })?;
 
     return Ok(());

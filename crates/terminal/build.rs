@@ -3,7 +3,7 @@
 use std::{
     env,
     error::Error,
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
 };
@@ -290,16 +290,40 @@ fn check_zig(crate_root: &Path) -> Result<(), Box<dyn Error>> {
     .into());
 }
 
+struct CommandSpawnError {
+    program: String,
+    source: io::Error,
+}
+
+// A failing build script prints its error through `Debug`, so it must read as the full message.
+impl fmt::Debug for CommandSpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return write!(f, "could not run {}: {}", self.program, self.source);
+    }
+}
+
+impl fmt::Display for CommandSpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return write!(f, "could not run {}", self.program);
+    }
+}
+
+impl Error for CommandSpawnError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        return Some(&self.source);
+    }
+}
+
 // Child output goes to stderr so that a line starting with `cargo:` is not read as a directive.
 fn run(command: &mut Command) -> Result<(), Box<dyn Error>> {
     let status = command
         .stdout(Stdio::from(io::stderr()))
         .status()
-        .map_err(|error| {
-            return format!(
-                "could not run {}: {error}",
-                command.get_program().to_string_lossy()
-            );
+        .map_err(|source| {
+            return CommandSpawnError {
+                program: command.get_program().to_string_lossy().into_owned(),
+                source,
+            };
         })?;
 
     if !status.success() {

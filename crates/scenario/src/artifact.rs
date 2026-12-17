@@ -4,7 +4,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    fmt::Display,
+    error::Error as StdError,
     io::Write as _,
     path::{Path, PathBuf},
 };
@@ -16,6 +16,7 @@ use termtrace_evidence::{
     artifact::{commit_directory, create_private_directory, finish_writer, secure_writer},
     session::SessionSnapshot,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::scenario::{Scenario, ScenarioReport};
 use termtrace_model::{
     protocol::control::ControlPayload, terminal::analysis::DiagnosticCheck,
@@ -99,24 +100,15 @@ fn populate_failure(
         {
             write_bytes(temporary.join("final-screen.txt"), viewport_text.as_bytes())?;
 
-            match decode_all(semantic_state_zstd.as_bytes())
-                .map_err(|error| return error.to_string())
-                .and_then(|json| {
-                    return serde_json::from_slice::<SemanticState>(&json)
-                        .map_err(|error| return error.to_string());
-                })
-                .and_then(|state| {
-                    return termtrace_render::render_png(&state)
-                        .map_err(|error| return error.to_string());
-                }) {
-                Ok(png) => {
+            match render_final_screen_png(semantic_state_zstd.as_bytes()) {
+                Some(png) => {
                     if write_bytes(temporary.join("final-screen.png"), &png).is_err() {
                         let _remove = fs_err::remove_file(temporary.join("final-screen.png"));
 
                         derivation_errors.push("semantic image unavailable".to_owned());
                     }
                 }
-                Err(_) => derivation_errors.push("semantic image unavailable".to_owned()),
+                None => derivation_errors.push("semantic image unavailable".to_owned()),
             }
         }
     }
@@ -166,6 +158,12 @@ fn populate_failure(
     return Ok(derivation_errors);
 }
 
+fn render_final_screen_png(encoded: &[u8]) -> Option<Vec<u8>> {
+    let json = decode_all(encoded).ok()?;
+    let state: SemanticState = serde_json::from_slice(&json).ok()?;
+    return termtrace_render::render_png(&state).ok();
+}
+
 const MAX_SCENARIO_FAILURE_TIMELINE_ENTRIES: usize = 1_000;
 
 fn write_timeline(snapshot: &SessionSnapshot, path: &Path) -> Result<()> {
@@ -211,10 +209,10 @@ fn write_timeline(snapshot: &SessionSnapshot, path: &Path) -> Result<()> {
     return write;
 }
 
-fn timeline_error(error: impl Display) -> EngineError {
+fn timeline_error(error: impl StdError + Send + Sync + 'static) -> EngineError {
     return EngineError::InvalidReplay {
-        reason: format!("write scenario timeline: {error}"),
-        source: None,
+        reason: "write scenario timeline".to_owned(),
+        source: Some(Box::new(error)),
     };
 }
 
@@ -229,7 +227,7 @@ pub(crate) fn write_json(path: PathBuf, value: &impl Serialize) -> Result<()> {
         return Error::InvalidJson {
             path: path.clone(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
     encoded.push(b'\n');

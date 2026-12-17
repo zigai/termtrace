@@ -17,6 +17,7 @@ use nix::{
     unistd::{geteuid, Pid},
 };
 use std::{
+    error::Error as StdError,
     ffi::OsString,
     fs::{File, Metadata, OpenOptions},
     io::Read as _,
@@ -37,6 +38,7 @@ use termtrace_control::{observe_phase, read_completed};
 use termtrace_engine::recording::resolve_visual_profile;
 use termtrace_evidence::session::read_manifest;
 use termtrace_media::native_capture::verify_original_capture;
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::{
         original::{
@@ -234,6 +236,7 @@ impl OriginalLaunchSpec {
                 return Err(Error::Engine(termtrace_engine::Error::VisualProfile {
                     failure: VisualProfileFailure::InvalidVisualProfile,
                     reason: "original capture requires a native visual profile section".to_owned(),
+                    source: None,
                 }));
             }
         }
@@ -251,10 +254,9 @@ impl OriginalLaunchSpec {
             }
         }
 
-        return self
-            .environment
-            .validate()
-            .map_err(|source| return client_error(source.to_string()));
+        return self.environment.validate().map_err(|source| {
+            return Error::invalid_operation_with_source("invalid launch environment", source);
+        });
     }
 
     fn supervisor_arguments(&self, session: &Path) -> Vec<OsString> {
@@ -453,7 +455,7 @@ fn parse_status(session: &Path, path: &Path, file: &mut File) -> Result<Original
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -577,6 +579,25 @@ fn session_capture_failed(
     );
 }
 
+fn session_capture_failed_with_source(
+    session: &Session,
+    code: Option<OriginalCaptureFailure>,
+    reason: impl Into<String>,
+    cleanup: Option<String>,
+    source: impl StdError + Send + Sync + 'static,
+) -> Error {
+    return Error::OriginalCaptureFailed {
+        facts: Box::new(capture_facts(
+            session.path(),
+            bound_status(session).ok().as_ref(),
+            code,
+            reason.into(),
+            cleanup,
+        )),
+        source: Some(Box::new(source)),
+    };
+}
+
 fn capture_failed_with(
     session: &Path,
     status: Option<OriginalCaptureStatus>,
@@ -592,6 +613,7 @@ fn capture_failed_with(
             reason.into(),
             cleanup,
         )),
+        source: None,
     };
 }
 
@@ -609,40 +631,45 @@ fn finished_capture(session: &Session, completion: SessionCompletion) -> Result<
             OriginalCaptureFailure::SupervisorAbandoned
         };
 
-        return session_capture_failed(
+        return session_capture_failed_with_source(
             session,
             Some(code),
-            format!("original capture status is unavailable for this session: {error}"),
+            "original capture status is unavailable for this session",
             None,
+            error,
         );
     })?;
 
     return match (status.state, status.result) {
         (OriginalCaptureState::Published, Some(capture)) => {
-            let verified = if completion.session_id == session.session_id() {
-                verify_original_capture(session.path(), &completion, &capture)
-                    .map_err(|error| return error.to_string())
-            } else {
-                Err(format!(
-                    "canonical completion names session {}, not {}",
-                    completion.session_id,
-                    session.session_id()
-                ))
-            };
-
-            match verified {
-                Ok(()) => Ok(OriginalRecording {
-                    canonical_success: canonical_success(&completion),
-                    completion,
-                    capture,
-                }),
-                Err(reason) => Err(session_capture_failed(
+            if completion.session_id != session.session_id() {
+                return Err(session_capture_failed(
                     session,
                     Some(OriginalCaptureFailure::PublicationFailed),
-                    format!("the published capture does not verify for this session: {reason}"),
+                    format!(
+                        "the published capture does not verify for this session: canonical completion names session {}, not {}",
+                        completion.session_id,
+                        session.session_id()
+                    ),
                     None,
-                )),
+                ));
             }
+
+            verify_original_capture(session.path(), &completion, &capture).map_err(|error| {
+                return session_capture_failed_with_source(
+                    session,
+                    Some(OriginalCaptureFailure::PublicationFailed),
+                    "the published capture does not verify for this session",
+                    None,
+                    error,
+                );
+            })?;
+
+            Ok(OriginalRecording {
+                canonical_success: canonical_success(&completion),
+                completion,
+                capture,
+            })
         }
         (OriginalCaptureState::Abandoned, _) => Err(session_capture_failed(
             session,
@@ -739,6 +766,7 @@ fn prepare_original(spec: &OriginalLaunchSpec, cancelled: &AtomicBool) -> Result
             cleanup: None,
             reason: "cancelled before the capture started".to_owned(),
         }),
+        source: None,
     });
 }
 
@@ -804,7 +832,7 @@ impl super::Terminal {
             return Error::InvalidJson {
                 path: PathBuf::from("<environment-spec-stdin>"),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 
@@ -940,6 +968,7 @@ impl super::Terminal {
                         cleanup.map_or_else(String::new, |cleanup| return format!(", cleanup: {cleanup}")),
                         log_reason()
                     ),
+                    source: None,
                 });
             }
 
@@ -1176,9 +1205,10 @@ impl OriginalSession {
                                 Some(&status),
                                 (status.state == OriginalCaptureState::Abandoned)
                                     .then_some(OriginalCaptureFailure::SupervisorAbandoned),
-                                format!("original capture did not publish: {error}"),
+                                "original capture did not publish".to_owned(),
                                 None,
                             )),
+                            source: Some(Box::new(error)),
                         })
                     }
                     // The supervisor is gone, so nothing can publish; canonical completion may be
@@ -1189,9 +1219,10 @@ impl OriginalSession {
                                 path,
                                 Some(&status),
                                 Some(OriginalCaptureFailure::SupervisorAbandoned),
-                                format!("the capture supervisor is gone: {error}"),
+                                "the capture supervisor is gone".to_owned(),
                                 None,
                             )),
+                            source: Some(Box::new(error)),
                         })
                     }
                     _ => Err(error),

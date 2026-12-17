@@ -15,6 +15,7 @@ use termtrace_media::{
     native_capture::native_capabilities,
 };
 use termtrace_model::artifact::derivative::{DerivativeFormat, GifLoop};
+use termtrace_model::error::JsonError;
 use termtrace_model::protocol::capability::{
     Capability, CapabilityReport, CapabilityStatus, GIF_DELIVERY_CAPABILITY,
     NATIVE_SCREENSHOT_CAPABILITY, NATIVE_VIDEO_CAPABILITY, PRESENTATION_CAPABILITY,
@@ -178,7 +179,7 @@ impl SystemService {
             return Error::InvalidJson {
                 path: name.into(),
                 json_path: "$".into(),
-                source,
+                source: JsonError::new(source),
             };
         });
     }

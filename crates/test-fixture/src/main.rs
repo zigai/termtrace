@@ -252,8 +252,8 @@ fn write_output_events(
         let length = base + u64::from(index < larger_events);
         let length = usize::try_from(length).map_err(|error| {
             return termtrace_evidence::Error::InvalidEvidence {
-                reason: format!("fixture output chunk does not fit in memory: {error}"),
-                source: None,
+                reason: "fixture output chunk does not fit in memory".to_owned(),
+                source: Some(Box::new(error)),
             };
         })?;
 

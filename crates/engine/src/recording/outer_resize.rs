@@ -20,9 +20,9 @@ use super::{
     inbox::RuntimeSender,
     input::apply_resize,
     model::{ResponseSender, RuntimeMessage, TerminalGeometry},
-    support::{actor_boundaries, control_error_response, deliver_response, terminal_error},
+    support::{actor_boundaries, control_error_response, deliver_response},
 };
-use crate::Result;
+use crate::{Error, Result};
 use nix::{
     sys::socket::{getsockopt, sockopt::PeerCredentials},
     unistd::Uid,
@@ -106,7 +106,7 @@ impl Worker {
                 }
             })
             .map_err(|error| {
-                return terminal_error("spawn outer-resize dispatcher", error.to_string());
+                return Error::terminal_failed("spawn outer-resize dispatcher", error);
             })?;
 
         return Ok(Self { requests });
@@ -293,7 +293,7 @@ impl SessionActor<'_> {
             pixel_height,
         } = request.command
         else {
-            return Err(terminal_error(
+            return Err(Error::terminal(
                 "admit outer-terminal resize",
                 "command is not a resize",
             ));
@@ -345,7 +345,7 @@ impl SessionActor<'_> {
         }
 
         let outer = self.outer_resize.as_mut().ok_or_else(|| {
-            return terminal_error("admit outer-terminal resize", "no outer terminal");
+            return Error::terminal("admit outer-terminal resize", "no outer terminal");
         })?;
 
         // A late request is no longer correlated once the caller moves on to a new one.

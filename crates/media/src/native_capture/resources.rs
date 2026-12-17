@@ -1,8 +1,4 @@
-use super::{
-    capture_io::{external_error, unix_now_ns},
-    process::ManagedChild,
-    Error, Result,
-};
+use super::{capture_io::unix_now_ns, process::ManagedChild, Error, Result};
 #[cfg(target_os = "linux")]
 use nix::sys::stat::makedev;
 use serde::{Deserialize, Serialize};
@@ -106,16 +102,12 @@ pub(super) fn snapshot_mapped(
     }
 
     if cancelled.load(Ordering::Relaxed) {
-        return Err(external_error("original capture", "capture cancelled"));
+        return Err(Error::external("original capture", "capture cancelled"));
     }
 
     let path = staging.join("native-resources.json");
     let bytes = serde_json::to_vec_pretty(&report).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.clone(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path.clone(), "$", source);
     })?;
 
     return write_secure(&path, &bytes).map_err(Error::from);

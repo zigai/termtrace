@@ -6,7 +6,7 @@ use crate::cli::parsers::parse_stability_duration;
 pub(super) fn parse_atom(atom: &str) -> Result<InputAtom> {
     if let Some(duration) = atom.strip_prefix("sleep:") {
         return Ok(InputAtom::Sleep(
-            parse_stability_duration(duration).map_err(|error| miette::miette!("{error}"))?,
+            parse_stability_duration(duration).into_diagnostic()?,
         ));
     }
 

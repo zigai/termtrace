@@ -17,9 +17,8 @@ mod session;
 pub(crate) use cache::publish_endpoint_checkpoint;
 use cache::{load_checkpoint, publish_checkpoint, CachedSemanticState};
 pub use cache::{prune_replay_cache, replay_cache_status};
-use model::observation_error;
 pub use model::state_text;
-use model::{frame_from_state, frame_hash};
+use model::{frame_from_state, frame_hash, OBSERVE_OPERATION};
 pub use session::{
     observation_from_live_frame, observation_from_live_snapshot, observe_completed_with_formats,
     observe_session, observe_session_with_options, observe_validated_prefix,

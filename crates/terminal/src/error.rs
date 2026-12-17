@@ -45,11 +45,8 @@ impl fmt::Display for Error {
             Self::InvalidVtStream { reason } => {
                 return write!(f, "invalid VT stream: {reason}");
             }
-            Self::InvalidUtf8 { operation, source } => {
-                return write!(
-                    f,
-                    "libghostty-vt {operation} returned invalid UTF-8: {source}"
-                );
+            Self::InvalidUtf8 { operation, .. } => {
+                return write!(f, "libghostty-vt {operation} returned invalid UTF-8");
             }
         }
     }

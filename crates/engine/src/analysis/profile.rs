@@ -11,6 +11,7 @@ use termtrace_model::{
 };
 use termtrace_terminal::GhosttyVt;
 
+const PROFILE_OPERATION: &str = "resolve Ghostty profile";
 static BUILTIN_TERMINAL_COLORS: OnceLock<TerminalColors> = OnceLock::new();
 
 /// Canonical Ghostty configuration resolved for one recording.
@@ -39,19 +40,21 @@ impl ResolvedGhosttyProfile {
     /// either persisted hash disagrees with the recorded provenance.
     pub fn validate(&self) -> Result<()> {
         if self.provenance.replay_profile != GHOSTTY_REPLAY_PROFILE {
-            return Err(profile_error(format!(
+            return Err(Error::terminal(PROFILE_OPERATION, format!(
                 "recorded Ghostty replay profile must be the canonical root artifact `{GHOSTTY_REPLAY_PROFILE}`"
             )));
         }
 
         if hash(&self.replay_config) != self.provenance.replay_profile_hash {
-            return Err(profile_error(
+            return Err(Error::terminal(
+                PROFILE_OPERATION,
                 "recorded Ghostty replay profile hash does not match provenance",
             ));
         }
 
         if self.effective_config_hash() != self.provenance.effective_config_hash {
-            return Err(profile_error(
+            return Err(Error::terminal(
+                PROFILE_OPERATION,
                 "recorded Ghostty effective configuration hash does not match provenance",
             ));
         }
@@ -104,13 +107,14 @@ pub fn restore(
     resolve_effective: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<ResolvedGhosttyProfile> {
     if provenance.replay_profile != GHOSTTY_REPLAY_PROFILE {
-        return Err(profile_error(format!(
+        return Err(Error::terminal(PROFILE_OPERATION, format!(
             "recorded Ghostty replay profile must be the canonical root artifact `{GHOSTTY_REPLAY_PROFILE}`"
         )));
     }
 
     if hash(&replay_config) != provenance.replay_profile_hash {
-        return Err(profile_error(
+        return Err(Error::terminal(
+            PROFILE_OPERATION,
             "recorded Ghostty replay profile hash does not match provenance",
         ));
     }
@@ -158,10 +162,13 @@ pub fn builtin_terminal_colors() -> Result<TerminalColors> {
     let mut terminal = GhosttyVt::new(1, 1, 0)?;
     let state = terminal.snapshot()?;
     if state.colors.palette.len() != 256 {
-        return Err(profile_error(format!(
-            "pinned libghostty returned {} palette entries instead of 256",
-            state.colors.palette.len()
-        )));
+        return Err(Error::terminal(
+            PROFILE_OPERATION,
+            format!(
+                "pinned libghostty returned {} palette entries instead of 256",
+                state.colors.palette.len()
+            ),
+        ));
     }
 
     let colors = TerminalColors {
@@ -270,15 +277,25 @@ fn apply_config(colors: &mut TerminalColors, config: &[u8]) -> Result<()> {
             }
             "palette" => {
                 let Some((index, color)) = value.split_once('=') else {
-                    return Err(profile_error(format!("invalid palette entry `{value}`")));
+                    return Err(Error::terminal(
+                        PROFILE_OPERATION,
+                        format!("invalid palette entry `{value}`"),
+                    ));
                 };
                 let index = index.parse::<u8>().map_err(|error| {
-                    return profile_error(format!("invalid palette index: {error}"));
+                    return Error::terminal_with_source(
+                        PROFILE_OPERATION,
+                        "invalid palette index",
+                        error,
+                    );
                 })?;
 
                 let parsed = parse_rgb(color, "palette")?;
                 let slot = colors.palette.get_mut(usize::from(index)).ok_or_else(|| {
-                    return profile_error("terminal profile has an incomplete palette");
+                    return Error::terminal(
+                        PROFILE_OPERATION,
+                        "terminal profile has an incomplete palette",
+                    );
                 })?;
                 *slot = parsed;
             }
@@ -291,18 +308,24 @@ fn apply_config(colors: &mut TerminalColors, config: &[u8]) -> Result<()> {
 
 fn parse_rgb(value: &str, field: &str) -> Result<[u8; 3]> {
     let Some(hex) = value.strip_prefix('#').filter(|hex| return hex.len() == 6) else {
-        return Err(profile_error(format!(
-            "{field} must be a six-digit RGB color, got `{value}`"
-        )));
+        return Err(Error::terminal(
+            PROFILE_OPERATION,
+            format!("{field} must be a six-digit RGB color, got `{value}`"),
+        ));
     };
 
     let component = |range| {
-        let digits = hex
-            .get(range)
-            .ok_or_else(|| return profile_error(format!("invalid {field} color width")))?;
+        let digits = hex.get(range).ok_or_else(|| {
+            return Error::terminal(PROFILE_OPERATION, format!("invalid {field} color width"));
+        })?;
 
-        return u8::from_str_radix(digits, 16)
-            .map_err(|error| return profile_error(format!("invalid {field} color: {error}")));
+        return u8::from_str_radix(digits, 16).map_err(|error| {
+            return Error::terminal_with_source(
+                PROFILE_OPERATION,
+                format!("invalid {field} color"),
+                error,
+            );
+        });
     };
 
     return Ok([component(0..2)?, component(2..4)?, component(4..6)?]);
@@ -314,13 +337,6 @@ fn rgb_array(rgb: Rgb) -> [u8; 3] {
 
 fn hash(bytes: &[u8]) -> String {
     return blake3::hash(bytes).to_hex().to_string();
-}
-
-fn profile_error(reason: impl Into<String>) -> Error {
-    return Error::TerminalOperation {
-        operation: "resolve Ghostty profile",
-        reason: reason.into(),
-    };
 }
 
 #[cfg(test)]

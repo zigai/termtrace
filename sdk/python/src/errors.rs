@@ -8,9 +8,12 @@
 use crate::actions::PyActionResult;
 use crate::host::to_python;
 use crate::screen::PyFrame;
-use pyo3::exceptions::{PyAssertionError, PyBaseException, PyException};
+use pyo3::exceptions::{PyAssertionError, PyBaseException, PyException, PyValueError};
 use pyo3::prelude::*;
+use std::error::Error as StdError;
+use std::fmt;
 use std::sync::Arc;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::protocol::mutation::MutationEffect;
 use termtrace_sdk::locator::{LocatorError, LocatorFailure};
 use termtrace_sdk::screen::ScreenFrame;
@@ -59,12 +62,25 @@ const LOCATOR_DETAILS: [&str; 10] = [
     "maximum",
 ];
 
+pub(crate) fn value_error(error: &(dyn StdError + 'static)) -> PyErr {
+    return PyValueError::new_err(format_error_chain(error));
+}
+
+pub(crate) fn value_error_with_context(
+    context: impl fmt::Display,
+    error: &(dyn StdError + 'static),
+) -> PyErr {
+    let detail = format_error_chain(error);
+
+    return PyValueError::new_err(format!("{context}: {detail}"));
+}
+
 /// Translate a `termtrace_sdk::Error` into an appropriate `PyErr`.
 ///
 /// Every exception carries `kind` and `code`, `effect` (the model's mutation effect as a
 /// dict), and `retry` (the retry rule the model derives from it).
-pub fn to_py_err(err: termtrace_sdk::Error) -> PyErr {
-    let msg = err.to_string();
+pub(crate) fn to_py_err(err: termtrace_sdk::Error) -> PyErr {
+    let msg = format_error_chain(&err);
     let kind = err.kind();
     let edit = err.edit_failure().cloned();
     let error = match kind {
@@ -115,7 +131,7 @@ pub fn to_py_err(err: termtrace_sdk::Error) -> PyErr {
 ///
 /// Adds `request_id`, the actor's structured `details` (or `None`), and, for
 /// `postcondition_incomplete`, the complete `result` whose input was applied.
-pub fn mutation_err(err: termtrace_sdk::Error, request_id: Uuid) -> PyErr {
+pub(crate) fn mutation_err(err: termtrace_sdk::Error, request_id: Uuid) -> PyErr {
     let details = err.details().cloned();
 
     let incomplete = match &err {
@@ -145,7 +161,7 @@ pub fn mutation_err(err: termtrace_sdk::Error, request_id: Uuid) -> PyErr {
 
 /// Translate a failed send step: the step's mutation error plus its zero-based `step` and the
 /// whole send's `send_request_id`; `request_id` is the failed step's derived identity.
-pub fn send_err(failure: SendFailure, send_request_id: Uuid) -> PyErr {
+pub(crate) fn send_err(failure: SendFailure, send_request_id: Uuid) -> PyErr {
     let step = failure.step;
     let error = mutation_err(*failure.error, failure.request_id);
 
@@ -175,7 +191,7 @@ fn attach(
 }
 
 /// A wait that ended without its condition holding; nothing was applied.
-pub fn unsatisfied_wait(message: String) -> PyErr {
+pub(crate) fn unsatisfied_wait(message: String) -> PyErr {
     return typed(
         TimeoutError::new_err(message),
         "wait_unsatisfied",
@@ -185,9 +201,9 @@ pub fn unsatisfied_wait(message: String) -> PyErr {
 }
 
 /// Translate a pure query failure into `QueryError` with its typed details.
-pub fn query_err(error: &termtrace_sdk::locator::QueryError) -> PyErr {
+pub(crate) fn query_err(error: &termtrace_sdk::locator::QueryError) -> PyErr {
     return detailed(
-        QueryError::new_err(error.to_string()),
+        QueryError::new_err(format_error_chain(error)),
         error.kind(),
         &LocatorFailure::Query(error.clone()),
         LastFrame::NotCarried,
@@ -197,8 +213,8 @@ pub fn query_err(error: &termtrace_sdk::locator::QueryError) -> PyErr {
 /// Translate a locator failure: capture failures keep their SDK error, timeouts raise
 /// `LocatorTimeoutError` (a `TimeoutError`), cancellations raise `CancelledError`, and query
 /// failures raise `QueryError`; timeouts and cancellations carry the last frame as `frame`.
-pub fn locator_err(error: LocatorError) -> PyErr {
-    let message = error.to_string();
+pub(crate) fn locator_err(error: LocatorError) -> PyErr {
+    let message = format_error_chain(&error);
     let kind = error.kind();
     let details = error.failure();
 

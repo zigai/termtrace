@@ -2,9 +2,10 @@
 
 use crate::{actions::ActOutcome, screen::StableScreenCapture};
 use std::{
-    error::Error as StdError, io::Error as IoError, path::PathBuf, result::Result as StdResult,
+    error::Error as StdError, fmt, io::Error as IoError, path::PathBuf, result::Result as StdResult,
 };
 pub use termtrace_control::Error as ControlError;
+use termtrace_model::error::JsonError;
 use termtrace_model::protocol::management::{FailureContext, ManagementFailure, TmuxFailureFacts};
 use termtrace_model::{
     artifact::{original::OriginalCaptureFacts, presentation::EditFailure},
@@ -108,7 +109,7 @@ pub enum Error {
         json_path: String,
         #[source]
         /// Underlying JSON decoding failure.
-        source: serde_json::Error,
+        source: JsonError,
     },
     /// A rich-screen request was invalid or exceeded a bound.
     #[error(transparent)]
@@ -130,32 +131,26 @@ pub enum Error {
     RecorderStartup {
         /// What happened and where the recorder's diagnostics are.
         reason: String,
+        /// Underlying failure that aborted startup, when one exists.
+        #[source]
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// A later observation failed after this request's mutation effect was proven.
     /// Classification, diagnostics and the source remain those of the underlying failure.
-    #[error("{source}")]
-    MutationContext {
-        /// Proven effect of this request, not of the later completion/query operation.
-        effect: MutationEffect,
-        /// Original completion, reaping or observer failure, without actor-error fabrication.
-        #[source]
-        source: Box<Error>,
-    },
+    #[error(transparent)]
+    MutationContext(ProvenEffectError),
     /// Non-actor orchestration failed after the recorded workflow progress.
-    #[error("{source}; inspect management facts; no automatic retry")]
-    ManagementContext {
-        /// Actual workflow progress, not input atoms or an actor effect.
-        facts: Box<ManagementFailure>,
-        /// Original error, retaining classification, code and source chain.
-        #[source]
-        source: Box<Error>,
-    },
+    #[error(transparent)]
+    ManagementContext(ManagementContextError),
     /// An original capture did not publish its artifact. Canonical completion, when valid, and
     /// the paths that survived bounded cleanup are in `facts`.
     #[error("original capture failed ({}): {}", .facts.code.map_or("unknown", |code| return code.code()), .facts.reason)]
     OriginalCaptureFailed {
         /// Lifecycle facts; no actor effect.
         facts: Box<OriginalCaptureFacts>,
+        /// Underlying failure that prevented capture publication, when one exists.
+        #[source]
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// An original capture did not reach a final state before the deadline. Finish, wait or
     /// force-close again; nothing was rolled back.
@@ -175,7 +170,65 @@ pub enum Error {
     },
 }
 
+/// A failure observed after a request's mutation effect was proven; it displays and chains as
+/// the underlying failure.
+#[derive(Debug)]
+pub struct ProvenEffectError {
+    /// Proven effect of this request, not of the later completion/query operation.
+    pub effect: MutationEffect,
+    /// Original completion, reaping or observer failure, without actor-error fabrication.
+    pub error: Box<Error>,
+}
+
+impl fmt::Display for ProvenEffectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return fmt::Display::fmt(&self.error, f);
+    }
+}
+
+impl StdError for ProvenEffectError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return self.error.source();
+    }
+}
+
+/// A non-actor workflow failure with the progress recorded before it; it chains as the underlying
+/// failure.
+#[derive(Debug)]
+pub struct ManagementContextError {
+    /// Actual workflow progress, not input atoms or an actor effect.
+    pub facts: Box<ManagementFailure>,
+    /// Original error, retaining classification, code and source chain.
+    pub error: Box<Error>,
+}
+
+impl fmt::Display for ManagementContextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return write!(
+            f,
+            "{}; inspect management facts; no automatic retry",
+            self.error
+        );
+    }
+}
+
+impl StdError for ManagementContextError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return self.error.source();
+    }
+}
+
 impl Error {
+    pub(crate) fn invalid_operation_with_source(
+        reason: impl Into<String>,
+        source: impl StdError + Send + Sync + 'static,
+    ) -> Self {
+        return Self::InvalidOperation {
+            reason: reason.into(),
+            source: Some(Box::new(source)),
+        };
+    }
+
     /// Return the machine-readable error kind.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
@@ -185,9 +238,8 @@ impl Error {
             return source.kind();
         }
         return match self {
-            Self::MutationContext { source, .. } | Self::ManagementContext { source, .. } => {
-                source.kind()
-            }
+            Self::MutationContext(ProvenEffectError { error, .. })
+            | Self::ManagementContext(ManagementContextError { error, .. }) => error.kind(),
             Self::Control(error) => match error {
                 ControlError::Unavailable { .. } => ErrorKind::ControlUnavailable,
                 ControlError::Timeout { .. } => ErrorKind::ControlTimeout,
@@ -242,9 +294,10 @@ impl Error {
             return source.code();
         }
 
-        if let Self::MutationContext { source, .. } | Self::ManagementContext { source, .. } = self
+        if let Self::MutationContext(ProvenEffectError { error, .. })
+        | Self::ManagementContext(ManagementContextError { error, .. }) = self
         {
-            return source.code();
+            return error.code();
         }
 
         if let Self::Control(ControlError::Rejected { code, .. }) = self {
@@ -255,7 +308,7 @@ impl Error {
             return error.code();
         }
 
-        if let Self::OriginalCaptureFailed { facts } = self
+        if let Self::OriginalCaptureFailed { facts, .. } = self
             && let Some(code) = facts.code
         {
             return code.code();
@@ -289,9 +342,10 @@ impl Error {
             return source.details();
         }
 
-        if let Self::MutationContext { source, .. } | Self::ManagementContext { source, .. } = self
+        if let Self::MutationContext(ProvenEffectError { error, .. })
+        | Self::ManagementContext(ManagementContextError { error, .. }) = self
         {
-            return source.details();
+            return error.details();
         }
 
         let Self::Control(ControlError::Rejected { details, .. }) = self else {
@@ -306,10 +360,10 @@ impl Error {
     #[must_use]
     pub const fn effect(&self) -> MutationEffect {
         return match self {
-            Self::MutationContext { effect, .. } => *effect,
+            Self::MutationContext(ProvenEffectError { effect, .. }) => *effect,
             Self::Control(error) => error.effect(),
             Self::Tmux(_)
-            | Self::ManagementContext { .. }
+            | Self::ManagementContext(_)
             | Self::OriginalCaptureFailed { .. }
             | Self::OriginalFinalizationTimeout { .. } => MutationEffect::Unknown,
             Self::PostconditionIncomplete { .. } => MutationEffect::Applied,
@@ -340,10 +394,10 @@ impl Error {
     /// Attach an effect proven by the caller's protocol acknowledgement, without changing
     /// the classification or content of a subsequent operational error.
     pub(crate) fn with_proven_effect(self, effect: MutationEffect) -> Self {
-        return Self::MutationContext {
+        return Self::MutationContext(ProvenEffectError {
             effect,
-            source: Box::new(self),
-        };
+            error: Box::new(self),
+        });
     }
 
     /// Legacy retry accessor. For management this prohibits retry; use
@@ -360,7 +414,7 @@ impl Error {
     const fn is_management(&self) -> bool {
         return matches!(
             self,
-            Self::ManagementContext { .. }
+            Self::ManagementContext(_)
                 | Self::Tmux(_)
                 | Self::OriginalCaptureFailed { .. }
                 | Self::OriginalFinalizationTimeout { .. }
@@ -369,18 +423,21 @@ impl Error {
 
     /// Attach explicitly scoped non-actor progress without altering the underlying error.
     pub fn with_management(self, facts: ManagementFailure) -> Self {
-        return Self::ManagementContext {
+        return Self::ManagementContext(ManagementContextError {
             facts: Box::new(facts),
-            source: Box::new(self),
-        };
+            error: Box::new(self),
+        });
     }
 
     /// Shared failure projection used by Rust callers and both native facades.
     #[must_use]
     pub fn failure_context(&self) -> FailureContext {
         return match self {
-            Self::ManagementContext { facts, .. } => FailureContext::management(*facts.clone()),
-            Self::OriginalCaptureFailed { facts } | Self::OriginalFinalizationTimeout { facts } => {
+            Self::ManagementContext(ManagementContextError { facts, .. }) => {
+                FailureContext::management(*facts.clone())
+            }
+            Self::OriginalCaptureFailed { facts, .. }
+            | Self::OriginalFinalizationTimeout { facts } => {
                 FailureContext::management(ManagementFailure::OriginalCapture(*facts.clone()))
             }
             Self::Tmux(error) => {
@@ -466,11 +523,10 @@ mod tests {
         assert_eq!(contextual.effect(), MutationEffect::Applied);
         assert_eq!(contextual.retry(), Retry::DoNotRetry);
 
-        let source = StdError::source(&contextual)
-            .expect("original error")
-            .downcast_ref::<Box<Error>>()
-            .expect("boxed typed original source")
-            .as_ref();
+        let Error::MutationContext(ProvenEffectError { error: source, .. }) = &contextual else {
+            panic!("proven effect context");
+        };
+
         assert_eq!(source.effect(), MutationEffect::NotApplied);
         assert_eq!(source.details(), Some(&details));
     }
@@ -487,9 +543,7 @@ mod tests {
         assert_eq!(contextual.code(), "filesystem");
         assert_eq!(contextual.to_string(), display);
 
-        let original = StdError::source(&contextual).expect("original filesystem error");
-        let io = original
-            .source()
+        let io = StdError::source(&contextual)
             .expect("original I/O cause")
             .downcast_ref::<IoError>()
             .expect("I/O cause");
@@ -510,6 +564,7 @@ mod tests {
         let transport = Error::Control(ControlError::InvalidResponse {
             reason: "response lost after dispatch".to_owned(),
             effect: MutationEffect::Unknown,
+            source: None,
         });
         assert_eq!(transport.effect(), MutationEffect::Unknown);
         assert_eq!(transport.retry(), Retry::SameRequestId);
@@ -520,9 +575,11 @@ mod tests {
         let source = Error::Control(ControlError::InvalidResponse {
             reason: "lost actor reply".into(),
             effect: MutationEffect::Unknown,
+            source: None,
         });
         assert_eq!(source.retry(), Retry::SameRequestId);
 
+        let display = source.to_string();
         let error =
             source.with_management(ManagementFailure::Tmux(TmuxFailureFacts::inspect("stop")));
         assert_eq!(error.kind(), ErrorKind::InvalidControlProtocol);
@@ -533,6 +590,6 @@ mod tests {
             error.failure_context(),
             FailureContext::Management { .. }
         ));
-        assert!(StdError::source(&error).is_some());
+        assert!(error.to_string().starts_with(&display));
     }
 }

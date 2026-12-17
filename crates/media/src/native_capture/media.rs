@@ -1,5 +1,5 @@
 use super::{
-    capture_io::{external_error, unix_now_ns},
+    capture_io::unix_now_ns,
     process::{
         owned_command, probe_output, probe_output_with_check, wait_for_success, ManagedChild,
     },
@@ -155,7 +155,7 @@ pub(super) fn capture_stable_x11_frame_with_check(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(external_error("X11 frame import", "capture timed out"));
+            return Err(Error::external("X11 frame import", "capture timed out"));
         }
 
         let path = staging.join(format!(".native-sample-{sample:04}.png"));
@@ -213,10 +213,10 @@ pub(super) fn capture_stable_x11_frame_with_check(
 
     write_secure(&staging.join("x11-screenshot.log"), &log)?;
 
-    return Err(Error::ExternalCommand {
-        operation: "X11 frame import".to_owned(),
-        reason: "native frame did not produce three consecutive identical samples".to_owned(),
-    });
+    return Err(Error::external(
+        "X11 frame import",
+        "native frame did not produce three consecutive identical samples",
+    ));
 }
 
 pub(super) fn probe_video(
@@ -298,11 +298,7 @@ fn ffprobe(path: &Path, args: &[&str]) -> Result<serde_json::Value> {
     )?;
 
     return serde_json::from_slice(&output).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     });
 }
 
@@ -322,7 +318,7 @@ pub(super) fn probe_variable_video(
             .unwrap_or(0)
             == 0
     {
-        return Err(external_error(
+        return Err(Error::external(
             "Wayland video",
             "encoded stream has incorrect geometry or no frames",
         ));

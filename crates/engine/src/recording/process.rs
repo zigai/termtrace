@@ -5,7 +5,7 @@ use super::{
     environment::EffectiveEnvironment,
     inbox::{OutputSender, RuntimeInbox, RuntimeSender},
     model::{RecordOptions, RuntimeMessage, SpawnedCommand, TerminalGeometry},
-    support::{finish_with_cleanup, poll_ready, terminal_error, thread_panicked},
+    support::{finish_with_cleanup, poll_ready, thread_panicked},
 };
 use crate::{Error, Result};
 use nix::{
@@ -130,19 +130,19 @@ fn spawn_reader(
                 }
             }
         })
-        .map_err(|error| return terminal_error("spawn PTY reader", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("spawn PTY reader", error))?;
     return Ok(thread);
 }
 
 fn spawn_input(sender: RuntimeSender) -> Result<InputWorker> {
     let (cancel_read, cancel) = pipe().map_err(|error| {
-        return terminal_error("create input cancellation pipe", error.to_string());
+        return Error::terminal_failed("create input cancellation pipe", error);
     })?;
 
     let thread = thread::Builder::new()
         .name("termtrace-stdin-reader".to_owned())
         .spawn(move || input_loop(&cancel_read, &sender))
-        .map_err(|error| return terminal_error("spawn standard-input reader", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("spawn standard-input reader", error))?;
 
     return Ok(InputWorker { cancel, thread });
 }
@@ -150,13 +150,13 @@ fn spawn_input(sender: RuntimeSender) -> Result<InputWorker> {
 fn spawn_resize(sender: RuntimeSender, initial: TerminalGeometry) -> Result<Option<ResizeWorker>> {
     let stdin = io::stdin();
     if !isatty(&stdin)
-        .map_err(|error| return terminal_error("inspect standard input", error.to_string()))?
+        .map_err(|error| return Error::terminal_failed("inspect standard input", error))?
     {
         return Ok(None);
     }
 
     let mut signals = Signals::new([SIGWINCH])
-        .map_err(|error| return terminal_error("listen for terminal resize", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("listen for terminal resize", error))?;
     let handle = signals.handle();
     let thread = thread::Builder::new()
         .name("termtrace-resize-listener".to_owned())
@@ -187,7 +187,7 @@ fn spawn_resize(sender: RuntimeSender, initial: TerminalGeometry) -> Result<Opti
             }
         })
         .map_err(|error| {
-            return terminal_error("spawn terminal-resize listener", error.to_string());
+            return Error::terminal_failed("spawn terminal-resize listener", error);
         })?;
 
     return Ok(Some(ResizeWorker { handle, thread }));
@@ -195,7 +195,7 @@ fn spawn_resize(sender: RuntimeSender, initial: TerminalGeometry) -> Result<Opti
 
 pub(super) fn register_host_signals() -> Result<Signals> {
     return Signals::new([SIGHUP, SIGINT, SIGTERM, SIGCHLD])
-        .map_err(|error| return terminal_error("listen for recorder signals", error.to_string()));
+        .map_err(|error| return Error::terminal_failed("listen for recorder signals", error));
 }
 
 fn spawn_host_signals(mut signals: Signals, sender: RuntimeSender) -> Result<SignalWorker> {
@@ -218,7 +218,7 @@ fn spawn_host_signals(mut signals: Signals, sender: RuntimeSender) -> Result<Sig
             }
         })
         .map_err(|error| {
-            return terminal_error("spawn recorder-signal listener", error.to_string());
+            return Error::terminal_failed("spawn recorder-signal listener", error);
         })?;
 
     return Ok(SignalWorker { handle, thread });
@@ -416,10 +416,7 @@ impl Write for PtyWriter {
                     return Err(io::Error::from(ErrorKind::Interrupted));
                 }
                 Err(err) => {
-                    return Err(io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!("PTY input write poll failed: {err}"),
-                    ));
+                    return Err(io::Error::new(ErrorKind::TimedOut, err));
                 }
             }
         }
@@ -442,12 +439,12 @@ pub(super) fn spawn_command(
 ) -> Result<SpawnedCommand> {
     let pair = native_pty_system()
         .openpty(pty_size)
-        .map_err(|error| return terminal_error("open PTY", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("open PTY", error))?;
 
     let (program, arguments) = options
         .command
         .split_first()
-        .ok_or_else(|| return terminal_error("spawn command", "command must not be empty"))?;
+        .ok_or_else(|| return Error::terminal("spawn command", "command must not be empty"))?;
     let mut command = CommandBuilder::new(program);
     command.args(arguments);
     command.env_clear();
@@ -462,18 +459,18 @@ pub(super) fn spawn_command(
     let reader = pair
         .master
         .try_clone_reader()
-        .map_err(|error| return terminal_error("clone PTY reader", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("clone PTY reader", error))?;
     let writer = pair
         .master
         .take_writer()
-        .map_err(|error| return terminal_error("take PTY writer", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("take PTY writer", error))?;
 
     let pty_writer = PtyWriter::new(writer, raw_fd);
 
     let child = pair
         .slave
         .spawn_command(command)
-        .map_err(|error| return terminal_error("spawn terminal command", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("spawn terminal command", error))?;
 
     drop(pair.slave);
 
@@ -514,7 +511,7 @@ pub(super) fn resolve_working_directory(requested: Option<&Path>) -> Result<Path
     })?;
 
     if !resolved.is_dir() {
-        return Err(terminal_error(
+        return Err(Error::terminal(
             "resolve child working directory",
             format!("`{}` is not a directory", resolved.display()),
         ));
@@ -526,9 +523,9 @@ impl InputWorker {
     fn stop(self) -> Result<()> {
         let cancel_result = match fd_write(&self.cancel, b"x") {
             Ok(_) | Err(Errno::EPIPE) => Ok(()),
-            Err(error) => Err(terminal_error(
+            Err(error) => Err(Error::terminal_failed(
                 "cancel standard-input reader",
-                error.to_string(),
+                error,
             )),
         };
 
@@ -614,7 +611,7 @@ impl RuntimeWorkers {
 
         let started = pipe()
             .map_err(|error| {
-                return terminal_error("create PTY reader cancellation pipe", error.to_string());
+                return Error::terminal_failed("create PTY reader cancellation pipe", error);
             })
             .and_then(|(cancel_read, reader_cancel)| {
                 return spawn_reader(reader, master_fd, cancel_read, output)
@@ -664,7 +661,7 @@ impl RuntimeWorkers {
         let signals_stop = self.signals.stop();
         let reader_cancel = match fd_write(&self.reader_cancel, b"x") {
             Ok(_) | Err(Errno::EPIPE) => Ok(()),
-            Err(error) => Err(terminal_error("cancel PTY reader", error.to_string())),
+            Err(error) => Err(Error::terminal_failed("cancel PTY reader", error)),
         };
 
         let reader_join = self
@@ -827,7 +824,7 @@ mod tests {
 
             let result: Result<()> = workers.finish(
                 receiver,
-                Err(terminal_error("test actor failure", "stop consuming")),
+                Err(Error::terminal("test actor failure", "stop consuming")),
             );
             assert!(matches!(
                 result,

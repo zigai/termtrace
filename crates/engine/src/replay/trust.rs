@@ -88,8 +88,8 @@ impl ValidatedSession {
         let completion = validate_completed_session_with_check(session, || {
             return check_cancelled(cancelled).map_err(|error| {
                 return termtrace_evidence::Error::InvalidEvidence {
-                    reason: error.to_string(),
-                    source: None,
+                    reason: "session validation cancelled".to_owned(),
+                    source: Some(Box::new(error)),
                 };
             });
         })?;

@@ -2,7 +2,7 @@ use std::{
     error::Error as StdError, fmt, io, path::PathBuf, result::Result as StdResult,
     time::SystemTimeError,
 };
-use termtrace_model::error::ModelValidationError;
+use termtrace_model::error::{JsonError, ModelValidationError};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CompletionIntegrityKind {
@@ -60,7 +60,7 @@ pub enum Error {
         /// JSON path nearest the invalid value.
         json_path: String,
         /// Underlying JSON failure.
-        source: serde_json::Error,
+        source: JsonError,
     },
     /// A canonical event log violates its format or chain contract.
     InvalidEventLog {
@@ -108,8 +108,10 @@ pub enum Error {
     ExternalCommand {
         /// Stable operation label.
         operation: &'static str,
-        /// Failure detail returned by the external operation.
-        reason: String,
+        /// Failure detail returned by the external operation, when it reported one.
+        reason: Option<String>,
+        /// Lower-level failure that stopped the operation, when one exists.
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// The system clock cannot be represented relative to the Unix epoch.
     ClockBeforeEpoch {
@@ -144,28 +146,29 @@ impl Error {
             source: Some(source.into()),
         };
     }
+
+    pub(crate) fn external_command(
+        operation: &'static str,
+        source: impl Into<Box<dyn StdError + Send + Sync>>,
+    ) -> Self {
+        return Self::ExternalCommand {
+            operation,
+            reason: None,
+            source: Some(source.into()),
+        };
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Filesystem { path, source } => {
-                return write!(
-                    f,
-                    "filesystem operation failed for `{}`: {source}",
-                    path.display()
-                );
+            Self::Filesystem { path, .. } => {
+                return write!(f, "filesystem operation failed for `{}`", path.display());
             }
             Self::InvalidJson {
-                path,
-                json_path,
-                source,
+                path, json_path, ..
             } => {
-                return write!(
-                    f,
-                    "invalid JSON in `{}` at `{json_path}`: {source}",
-                    path.display()
-                );
+                return write!(f, "invalid JSON in `{}` at `{json_path}`", path.display());
             }
             Self::InvalidEventLog {
                 path, line, reason, ..
@@ -203,15 +206,18 @@ impl fmt::Display for Error {
                     path.display()
                 );
             }
-            Self::ExternalCommand { operation, reason } => {
-                return write!(f, "{operation} failed: {reason}");
+            Self::ExternalCommand {
+                operation, reason, ..
+            } => {
+                return match reason {
+                    Some(reason) => write!(f, "{operation} failed: {reason}"),
+                    None => write!(f, "{operation} failed"),
+                };
             }
             Self::ClockBeforeEpoch { .. } => {
                 return f.write_str("system clock is before the Unix epoch");
             }
-            Self::ModelValidation(source) => {
-                return write!(f, "model validation failed: {source}");
-            }
+            Self::ModelValidation(error) => return fmt::Display::fmt(error, f),
         }
     }
 }
@@ -221,13 +227,17 @@ impl StdError for Error {
         match self {
             Self::Filesystem { source, .. } => return Some(source),
             Self::InvalidJson { source, .. } => return Some(source),
-            Self::ModelValidation(source) => return Some(source),
+            Self::ModelValidation(error) => return error.source(),
             Self::ClockBeforeEpoch { source } => return Some(source),
             Self::InvalidEventLog {
                 source: Some(source),
                 ..
             }
             | Self::InvalidEvidence {
+                source: Some(source),
+                ..
+            }
+            | Self::ExternalCommand {
                 source: Some(source),
                 ..
             } => return Some(source.as_ref()),

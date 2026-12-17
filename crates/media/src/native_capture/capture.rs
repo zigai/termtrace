@@ -413,11 +413,7 @@ fn capture_staged(
         write_secure(
             &staging.join("geometry-solver.json"),
             &serde_json::to_vec_pretty(report).map_err(|source| {
-                return Error::InvalidJson {
-                    path: staging.join("geometry-solver.json"),
-                    json_path: "$".to_owned(),
-                    source,
-                };
+                return Error::invalid_json(staging.join("geometry-solver.json"), "$", source);
             })?,
         )?;
     }
@@ -734,11 +730,7 @@ fn capture_staged(
     write_secure(
         &staging.join("manifest.json"),
         &serde_json::to_vec_pretty(&visual).map_err(|source| {
-            return Error::InvalidJson {
-                path: staging.join("manifest.json"),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(staging.join("manifest.json"), "$", source);
         })?,
     )?;
 
@@ -790,11 +782,10 @@ pub(super) fn require_native_tools(kind: &CaptureKind) -> Result<()> {
         .split_whitespace()
         .any(|value| return value == "libx264rgb")
     {
-        return Err(Error::ExternalCommand {
-            operation: "ffmpeg".to_owned(),
-            reason: "required libx264rgb encoder is unavailable; no fallback is permitted"
-                .to_owned(),
-        });
+        return Err(Error::external(
+            "ffmpeg",
+            "required libx264rgb encoder is unavailable; no fallback is permitted",
+        ));
     }
     return Ok(());
 }
@@ -807,11 +798,10 @@ fn which(program: &str) -> Result<()> {
 }
 
 fn unavailable(program: &str) -> Error {
-    return Error::ExternalCommand {
-        operation: program.to_owned(),
-        reason: "required native capture capability is unavailable; no fallback is permitted"
-            .to_owned(),
-    };
+    return Error::external(
+        program,
+        "required native capture capability is unavailable; no fallback is permitted",
+    );
 }
 
 pub(super) fn preserve_failed(parent: &Path, staging: &Path, error: Error) -> Error {

@@ -11,7 +11,9 @@ use napi::bindgen_prelude::{
 use napi::{sys, Env, ValueType};
 use serde::{de::DeserializeOwned, ser, Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::error::Error as StdError;
 use std::fmt;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::value::{
     path_bytes::PathValue, ByteString, BYTES_MARKER, DECIMAL_MARKER, JSON_MARKER, PATH_MARKER,
 };
@@ -265,7 +267,7 @@ impl From<BTreeMap<String, NativeValue>> for NativeValue {
 
 pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> napi::Result<String> {
     let value = value.serialize(Host { json: false }).map_err(|e| e.0)?;
-    return serde_json::to_string(&value).map_err(|e| napi::Error::from_reason(e.to_string()));
+    return serde_json::to_string(&value).map_err(|error| return crate::reason_error(&error));
 }
 
 // Largest integer a JavaScript number holds exactly.
@@ -714,9 +716,35 @@ pub(crate) fn type_error(message: String) -> napi::Error {
     return argument_error("TypeError", message);
 }
 
+pub(crate) fn type_error_from(error: &(dyn StdError + 'static)) -> napi::Error {
+    return type_error(format_error_chain(error));
+}
+
+pub(crate) fn type_error_with_context(
+    context: impl fmt::Display,
+    error: &(dyn StdError + 'static),
+) -> napi::Error {
+    let detail = format_error_chain(error);
+
+    return type_error(format!("{context}: {detail}"));
+}
+
 /// An argument outside its valid range; `index.js` throws it as a `RangeError`.
 pub(crate) fn range_error(message: String) -> napi::Error {
     return argument_error("RangeError", message);
+}
+
+pub(crate) fn range_error_from(error: &(dyn StdError + 'static)) -> napi::Error {
+    return range_error(format_error_chain(error));
+}
+
+pub(crate) fn range_error_with_context(
+    context: impl fmt::Display,
+    error: &(dyn StdError + 'static),
+) -> napi::Error {
+    let detail = format_error_chain(error);
+
+    return range_error(format!("{context}: {detail}"));
 }
 
 /// Validate a whole-number argument that must fit a `u16` terminal coordinate.

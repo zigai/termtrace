@@ -24,6 +24,7 @@ use termtrace_evidence::{
     event_log::EventLogCursor,
     session::{validate_completed_session, SessionSnapshot},
 };
+use termtrace_model::error::format_error_chain;
 use termtrace_model::scenario::{
     Scenario, ScenarioFailure, ScenarioFrameSnapshot, ScenarioInfrastructureError, ScenarioInput,
     ScenarioReport, ScenarioStatus, ScenarioStep, ScenarioStepResult, ScenarioTimelineAssertion,
@@ -537,7 +538,11 @@ fn execute_step(
                             index,
                             step,
                             Vec::new(),
-                            format!("decode snapshot {}: {error}", path.display()),
+                            format!(
+                                "decode snapshot {}: {}",
+                                path.display(),
+                                format_error_chain(&error)
+                            ),
                         );
                     })?;
 
@@ -566,7 +571,7 @@ fn execute_step(
         ScenarioStep::AssertTimeline(assertion) => {
             assert_timeline(session.path(), assertion).map_err(|error| {
                 return match error {
-                    Error::InvalidScenario { reason } => {
+                    Error::InvalidScenario { reason, .. } => {
                         step_failure(index, step, Vec::new(), reason)
                     }
                     _ => infrastructure_step(index, step, Vec::new(), "timeline_replay"),
@@ -655,8 +660,7 @@ fn assert_timeline(session: &Path, assertion: &ScenarioTimelineAssertion) -> Res
     let [start_label, end_label] = match assertion.between_markers.as_slice() {
         [start, end] => [start.as_str(), end.as_str()],
         _ => {
-            return Err(operation(
-                "assert timeline",
+            return Err(invalid(
                 "scenario timeline assertion requires exactly two marker labels",
             ));
         }

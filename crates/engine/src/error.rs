@@ -5,7 +5,7 @@ use std::{
     time::SystemTimeError,
 };
 use termtrace_model::{
-    error::{ModelValidationError, ThreadPanicError},
+    error::{format_error_chain, JsonError, ModelValidationError, ThreadPanicError},
     execution::visual_profile::VisualProfileFailure,
     terminal::{screen::ScreenFrameError, state::terminal_geometry_limits},
 };
@@ -33,7 +33,7 @@ pub enum Error {
         /// JSON path at which decoding failed.
         json_path: String,
         /// Underlying JSON decoding failure.
-        source: serde_json::Error,
+        source: JsonError,
     },
     /// A canonical event-log record is malformed.
     InvalidEventLog {
@@ -102,8 +102,10 @@ pub enum Error {
     TerminalOperation {
         /// Name of the failed operation.
         operation: &'static str,
-        /// Failure description.
-        reason: String,
+        /// Failure description, when the operation itself detected the failure.
+        reason: Option<String>,
+        /// Lower-level failure that caused the operation to fail, when one exists.
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// A supervised worker thread panicked before it could be joined cleanly.
     ThreadPanicked {
@@ -137,6 +139,8 @@ pub enum Error {
     InvalidControlProtocol {
         /// Protocol validation failure description.
         reason: String,
+        /// Lower-level failure that exposed the violation, when one exists.
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// A live recording rejected a valid control request.
     ControlRejected {
@@ -177,7 +181,9 @@ pub enum Error {
         /// Event sequence of the final recorded result.
         last_result_event_seq: u64,
         /// Sequence failure description.
-        reason: String,
+        reason: Box<str>,
+        /// Lower-level failure that stopped the sequence, when one exists.
+        source: Option<Box<Error>>,
     },
     /// Cleanup failed after an earlier primary operation failure.
     CleanupFailed {
@@ -213,8 +219,10 @@ pub enum Error {
     ExternalCommand {
         /// Purpose of the external command.
         operation: &'static str,
-        /// Command failure description.
-        reason: String,
+        /// Command failure description, when the command reported one.
+        reason: Option<String>,
+        /// Lower-level failure that stopped the command, when one exists.
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// A stable model value failed its own validation contract.
     ModelValidation(ModelValidationError),
@@ -224,7 +232,79 @@ pub enum Error {
         failure: VisualProfileFailure,
         /// Failure description.
         reason: String,
+        /// Lower-level failure that caused validation or resolution to fail, when one exists.
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
+}
+
+impl Error {
+    pub(crate) fn terminal(operation: &'static str, reason: impl Into<String>) -> Self {
+        return Self::TerminalOperation {
+            operation,
+            reason: Some(reason.into()),
+            source: None,
+        };
+    }
+
+    pub(crate) fn terminal_failed(
+        operation: &'static str,
+        source: impl Into<Box<dyn StdError + Send + Sync>>,
+    ) -> Self {
+        return Self::TerminalOperation {
+            operation,
+            reason: None,
+            source: Some(source.into()),
+        };
+    }
+
+    pub(crate) fn terminal_with_source(
+        operation: &'static str,
+        reason: impl Into<String>,
+        source: impl Into<Box<dyn StdError + Send + Sync>>,
+    ) -> Self {
+        return Self::TerminalOperation {
+            operation,
+            reason: Some(reason.into()),
+            source: Some(source.into()),
+        };
+    }
+
+    pub(crate) fn invalid_replay(reason: impl Into<String>) -> Self {
+        return Self::InvalidReplay {
+            reason: reason.into(),
+            source: None,
+        };
+    }
+
+    pub(crate) fn invalid_replay_with_source(
+        reason: impl Into<String>,
+        source: impl Into<Box<dyn StdError + Send + Sync>>,
+    ) -> Self {
+        return Self::InvalidReplay {
+            reason: reason.into(),
+            source: Some(source.into()),
+        };
+    }
+
+    pub(crate) fn visual_profile(failure: VisualProfileFailure, reason: impl Into<String>) -> Self {
+        return Self::VisualProfile {
+            failure,
+            reason: reason.into(),
+            source: None,
+        };
+    }
+
+    pub(crate) fn visual_profile_with_source(
+        failure: VisualProfileFailure,
+        reason: impl Into<String>,
+        source: impl Into<Box<dyn StdError + Send + Sync>>,
+    ) -> Self {
+        return Self::VisualProfile {
+            failure,
+            reason: reason.into(),
+            source: Some(source.into()),
+        };
+    }
 }
 
 impl fmt::Display for Error {
@@ -236,23 +316,13 @@ impl fmt::Display for Error {
                     "no session named {name:?}; run termtrace status to list sessions"
                 )
             }
-            Self::Filesystem { path, source } => {
-                return write!(
-                    f,
-                    "filesystem operation failed for `{}`: {source}",
-                    path.display()
-                );
+            Self::Filesystem { path, .. } => {
+                return write!(f, "filesystem operation failed for `{}`", path.display());
             }
             Self::InvalidJson {
-                path,
-                json_path,
-                source,
+                path, json_path, ..
             } => {
-                return write!(
-                    f,
-                    "invalid JSON in `{}` at `{json_path}`: {source}",
-                    path.display()
-                );
+                return write!(f, "invalid JSON in `{}` at `{json_path}`", path.display());
             }
             Self::InvalidEventLog {
                 path, line, reason, ..
@@ -302,8 +372,13 @@ impl fmt::Display for Error {
                     terminal_geometry_limits()
                 );
             }
-            Self::TerminalOperation { operation, reason } => {
-                return write!(f, "terminal operation `{operation}` failed: {reason}");
+            Self::TerminalOperation {
+                operation, reason, ..
+            } => {
+                return match reason {
+                    Some(reason) => write!(f, "terminal operation `{operation}` failed: {reason}"),
+                    None => write!(f, "terminal operation `{operation}` failed"),
+                };
             }
             Self::GhosttyVt { operation, result } => {
                 return write!(
@@ -312,8 +387,8 @@ impl fmt::Display for Error {
                 );
             }
             Self::InvalidVtStream { reason } => return write!(f, "invalid VT stream: {reason}"),
-            Self::ScreenFrame(error) => return write!(f, "{error}"),
-            Self::InvalidControlProtocol { reason } => {
+            Self::ScreenFrame(error) => return fmt::Display::fmt(error, f),
+            Self::InvalidControlProtocol { reason, .. } => {
                 return write!(f, "invalid control protocol message: {reason}");
             }
             Self::ControlRejected { code, message } => {
@@ -344,8 +419,12 @@ impl fmt::Display for Error {
                     "input sequence `{sequence_id}` stopped at atom {failed_atom_index}: {reason}"
                 );
             }
-            Self::CleanupFailed { primary, cleanup } => {
-                return write!(f, "{primary}; cleanup also failed: {cleanup}");
+            Self::CleanupFailed { primary, .. } => {
+                return write!(
+                    f,
+                    "{}; cleanup also failed",
+                    format_error_chain(primary.as_ref())
+                );
             }
             Self::InvalidReplay { reason, .. } => {
                 return write!(f, "invalid replay input: {reason}");
@@ -361,20 +440,24 @@ impl fmt::Display for Error {
             Self::ClockBeforeEpoch { .. } => {
                 return f.write_str("system clock is before the Unix epoch");
             }
-            Self::ThreadPanicked { operation, source } => {
-                return write!(f, "terminal operation `{operation}` failed: {source}");
+            Self::ThreadPanicked { operation, .. } => {
+                return write!(f, "terminal operation `{operation}` panicked");
             }
-            Self::InvalidTerminalText { operation, source } => {
-                return write!(
-                    f,
-                    "libghostty-vt {operation} returned invalid UTF-8: {source}"
-                );
+            Self::InvalidTerminalText { operation, .. } => {
+                return write!(f, "libghostty-vt {operation} returned invalid UTF-8");
             }
-            Self::ExternalCommand { operation, reason } => {
-                return write!(f, "{operation} failed: {reason}");
+            Self::ExternalCommand {
+                operation, reason, ..
+            } => {
+                return match reason {
+                    Some(reason) => write!(f, "{operation} failed: {reason}"),
+                    None => write!(f, "{operation} failed"),
+                };
             }
-            Self::ModelValidation(source) => return write!(f, "model validation failed: {source}"),
-            Self::VisualProfile { failure, reason } => {
+            Self::ModelValidation(error) => return fmt::Display::fmt(error, f),
+            Self::VisualProfile {
+                failure, reason, ..
+            } => {
                 return write!(f, "visual profile {}: {reason}", failure.code());
             }
         }
@@ -386,9 +469,9 @@ impl StdError for Error {
         match self {
             Self::Filesystem { source, .. } => return Some(source),
             Self::InvalidJson { source, .. } => return Some(source),
-            Self::ScreenFrame(source) => return Some(source),
-            Self::CleanupFailed { primary, .. } => return Some(primary),
-            Self::ModelValidation(source) => return Some(source),
+            Self::ScreenFrame(error) => return error.source(),
+            Self::ModelValidation(error) => return error.source(),
+            Self::CleanupFailed { cleanup, .. } => return Some(cleanup.as_ref()),
             Self::InvalidEvidence {
                 source: Some(source),
                 ..
@@ -398,6 +481,26 @@ impl StdError for Error {
                 ..
             }
             | Self::InvalidReplay {
+                source: Some(source),
+                ..
+            }
+            | Self::TerminalOperation {
+                source: Some(source),
+                ..
+            }
+            | Self::InvalidControlProtocol {
+                source: Some(source),
+                ..
+            }
+            | Self::ExternalCommand {
+                source: Some(source),
+                ..
+            }
+            | Self::VisualProfile {
+                source: Some(source),
+                ..
+            } => return Some(source.as_ref()),
+            Self::InputSequenceIncomplete {
                 source: Some(source),
                 ..
             } => return Some(source.as_ref()),
@@ -462,8 +565,16 @@ impl From<termtrace_evidence::Error> for Error {
             termtrace_evidence::Error::EventLogPoisoned { path } => {
                 return Self::EventLogPoisoned { path };
             }
-            termtrace_evidence::Error::ExternalCommand { operation, reason } => {
-                return Self::ExternalCommand { operation, reason };
+            termtrace_evidence::Error::ExternalCommand {
+                operation,
+                reason,
+                source,
+            } => {
+                return Self::ExternalCommand {
+                    operation,
+                    reason,
+                    source,
+                };
             }
             termtrace_evidence::Error::ClockBeforeEpoch { source } => {
                 return Self::ClockBeforeEpoch { source };
@@ -482,7 +593,11 @@ impl From<termtrace_terminal::Error> for Error {
                 return Self::GhosttyVt { operation, result };
             }
             termtrace_terminal::Error::TerminalOperation { operation, reason } => {
-                return Self::TerminalOperation { operation, reason };
+                return Self::TerminalOperation {
+                    operation,
+                    reason: Some(reason),
+                    source: None,
+                };
             }
             termtrace_terminal::Error::InvalidVtStream { reason } => {
                 return Self::InvalidVtStream { reason };

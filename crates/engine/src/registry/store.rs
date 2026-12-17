@@ -1,5 +1,7 @@
 use super::*;
 use directories::BaseDirs;
+use termtrace_model::error::format_error_chain;
+use termtrace_model::error::JsonError;
 
 impl SessionRegistry {
     fn named_record(&self, alias: &str) -> Result<RegistryRecord> {
@@ -409,7 +411,7 @@ impl SessionRegistry {
             return Error::InvalidJson {
                 path: self.entry_path(alias),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         });
     }
@@ -458,7 +460,7 @@ pub(super) fn inspect_entry(entry: &RegistryEntry) -> RegistryListEntry {
 
     let session = entry.session_path();
     if let Err(error) = SessionRegistry::validate_owner_directory(&session) {
-        row.diagnostic = Some(error.to_string());
+        row.diagnostic = Some(format_error_chain(&error));
         return row;
     }
 
@@ -469,7 +471,7 @@ pub(super) fn inspect_entry(entry: &RegistryEntry) -> RegistryListEntry {
             return row;
         }
         Err(error) => {
-            row.diagnostic = Some(error.to_string());
+            row.diagnostic = Some(format_error_chain(&error));
             return row;
         }
     };
@@ -477,7 +479,7 @@ pub(super) fn inspect_entry(entry: &RegistryEntry) -> RegistryListEntry {
     let manifest = match read_manifest(&canonical) {
         Ok(manifest) => manifest,
         Err(error) => {
-            row.diagnostic = Some(error.to_string());
+            row.diagnostic = Some(format_error_chain(&error));
             return row;
         }
     };
@@ -587,7 +589,7 @@ pub(super) fn read_registry_record_nofollow(path: &Path) -> Result<RegistryRecor
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     });
 }
@@ -609,14 +611,14 @@ pub(super) fn inspect_registry_record_nofollow(path: &Path) -> Result<RegistryRe
                 Some(_) => Err(Error::InvalidJson {
                     path: path.to_path_buf(),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 }),
                 None => Ok(RegistryRecordState::Stale),
             },
             None => Err(Error::InvalidJson {
                 path: path.to_path_buf(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             }),
         },
     };
@@ -695,8 +697,5 @@ pub(super) fn sync_parent_directory(path: &Path) -> Result<()> {
 }
 
 pub(super) fn registry_error(operation: &'static str, reason: impl Into<String>) -> Error {
-    return Error::TerminalOperation {
-        operation,
-        reason: reason.into(),
-    };
+    return Error::terminal(operation, reason);
 }

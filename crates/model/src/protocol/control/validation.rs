@@ -44,6 +44,24 @@ pub fn is_lowercase_blake3_hex(hash: &str) -> bool {
             .all(|byte| return byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
 }
 
+/// Opaque regular-expression compilation failure for a screen predicate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegexPatternError(regex::Error);
+
+impl Eq for RegexPatternError {}
+
+impl fmt::Display for RegexPatternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return fmt::Display::fmt(&self.0, f);
+    }
+}
+
+impl StdError for RegexPatternError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return self.0.source();
+    }
+}
+
 /// A screen predicate that violates its size or shape limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PredicateError {
@@ -57,8 +75,8 @@ pub enum PredicateError {
     PatternLength,
     /// Regular expression does not compile within its size limit.
     InvalidPattern {
-        /// Compiler diagnostic.
-        reason: String,
+        /// Underlying compiler diagnostic.
+        source: RegexPatternError,
     },
     /// Region is empty or inverted.
     EmptyRegion,
@@ -84,7 +102,7 @@ impl fmt::Display for PredicateError {
             Self::PatternLength => {
                 write!(f, "screen regular expression must contain 1-1024 bytes")
             }
-            Self::InvalidPattern { reason } => write!(f, "invalid bounded screen regex: {reason}"),
+            Self::InvalidPattern { .. } => write!(f, "invalid bounded screen regex"),
             Self::EmptyRegion => write!(f, "screen region must be non-empty and half-open"),
             Self::UnconstrainedCursor => {
                 write!(f, "cursor predicate must constrain at least one property")
@@ -101,7 +119,14 @@ impl fmt::Display for PredicateError {
     }
 }
 
-impl StdError for PredicateError {}
+impl StdError for PredicateError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return match self {
+            Self::InvalidPattern { source } => Some(source),
+            _ => None,
+        };
+    }
+}
 
 /// A control command that violates a request-shape rule.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -179,7 +204,9 @@ impl fmt::Display for CommandError {
 impl StdError for CommandError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         return match self {
-            Self::ScreenWaitPredicate(error) | Self::PostconditionPredicate(error) => Some(error),
+            Self::ScreenWaitPredicate(error) | Self::PostconditionPredicate(error) => {
+                error.source()
+            }
             _ => None,
         };
     }
@@ -462,7 +489,7 @@ fn check_predicate(
                     .build()
                     .map_err(|error| {
                         return PredicateError::InvalidPattern {
-                            reason: error.to_string(),
+                            source: RegexPatternError(error),
                         };
                     })?;
                 regexes.insert(pattern.clone(), regex);

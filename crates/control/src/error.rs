@@ -3,6 +3,7 @@
 use std::{
     error::Error as StdError, io::Error as IoError, path::PathBuf, result::Result as StdResult,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::session::SessionPhase,
     protocol::{
@@ -44,7 +45,7 @@ pub enum Error {
         source: IoError,
     },
     /// Control transport failed with possibly uncertain delivery.
-    #[error("live control transport failed during `{step}` for session `{session}`: {source}")]
+    #[error("live control transport failed during `{step}` for session `{session}`")]
     Transport {
         /// Canonical session directory.
         session: PathBuf,
@@ -61,6 +62,9 @@ pub enum Error {
     InvalidProtocol {
         /// Bounded protocol validation failure.
         reason: String,
+        /// Lower-level failure that exposed the protocol violation, when one exists.
+        #[source]
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// The actor's answer to a dispatched request was unreadable or uncorrelated.
     #[error("invalid control response: {reason}")]
@@ -69,6 +73,9 @@ pub enum Error {
         reason: String,
         /// What the request may have done, since it reached the actor.
         effect: MutationEffect,
+        /// Lower-level failure that exposed the invalid response, when one exists.
+        #[source]
+        source: Option<Box<dyn StdError + Send + Sync>>,
     },
     /// A request cannot be sent as specified.
     #[error("invalid control request: {reason}")]
@@ -88,7 +95,7 @@ pub enum Error {
         json_path: String,
         #[source]
         /// Underlying JSON decoding failure.
-        source: serde_json::Error,
+        source: JsonError,
     },
     /// A session file could not be read.
     #[error("filesystem operation failed for `{path}`")]

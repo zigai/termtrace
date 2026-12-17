@@ -1,7 +1,7 @@
 //! Deterministic semantic-state video scheduling and source materialization.
 
 use crate::{
-    capability::probe_semantic_video_encode, error::finish_with_cleanup, tool_probe::cached_probe,
+    capability::semantic_video_capability, error::finish_with_cleanup, tool_probe::cached_probe,
     Error, Result,
 };
 use std::{
@@ -17,7 +17,7 @@ use std::{
     },
     thread,
 };
-use termtrace_engine::{replay::visit_session_states_while, Error as EngineError};
+use termtrace_engine::replay::visit_session_states_while;
 use termtrace_evidence::{
     artifact::{finish_writer, hash_regular_file, secure_file, secure_writer, write_secure},
     event_log::{EventLog, EventLogCursor},
@@ -33,7 +33,7 @@ use termtrace_model::{
         },
     },
     execution::event::{Event, OperationStatus},
-    protocol::capability::SEMANTIC_VIDEO_CAPABILITY,
+    protocol::capability::CapabilityStatus,
     terminal::replay::StateRecord,
     terminal::state::SemanticState,
 };
@@ -256,10 +256,10 @@ pub fn materialize(
         .map_err(|source_error| return filesystem_error("ffmpeg", source_error))?;
 
     if !status.success() {
-        return Err(Error::ExternalCommand {
-            operation: "FFmpeg semantic source export".to_owned(),
-            reason: status.to_string(),
-        });
+        return Err(Error::external(
+            "FFmpeg semantic source export",
+            status.to_string(),
+        ));
     }
 
     let completion_after = validate_completed_session(&source.session)?;
@@ -293,11 +293,7 @@ pub fn materialize(
 
     let manifest_path = directory.join("semantic-source-manifest.json");
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|source_error| {
-        return Error::InvalidJson {
-            path: manifest_path.clone(),
-            json_path: "$".to_owned(),
-            source: source_error,
-        };
+        return Error::invalid_json(manifest_path.clone(), "$", source_error);
     })?;
 
     write_secure(&manifest_path, &bytes)?;
@@ -312,6 +308,7 @@ fn render_semantic_frames<W: Write + Send>(
 ) -> Result<FrameSummary> {
     return write_scheduled_frames(source, output, span_sink, |schedule| {
         let mut pending: Option<PendingState> = None;
+        let mut emit_error: Option<Error> = None;
 
         visit_session_states_while(&source.session, &AtomicBool::new(false), |record, state| {
             if !record.presented || record.monotonic_ns < source.start_monotonic_ns {
@@ -328,18 +325,22 @@ fn render_semantic_frames<W: Write + Send>(
 
             if let Some(previous) = pending.take() {
                 let boundary = source_frame_at_or_after(source, record.monotonic_ns);
-                schedule.emit(previous, boundary).map_err(|error| {
-                    return EngineError::InvalidReplay {
-                        reason: error.to_string(),
-                        source: None,
-                    };
-                })?;
+
+                if let Err(error) = schedule.emit(previous, boundary) {
+                    emit_error = Some(error);
+
+                    return Ok(false);
+                }
             }
 
             pending = Some(PendingState::new(record, state));
 
             return Ok(true);
         })?;
+
+        if let Some(error) = emit_error {
+            return Err(error);
+        }
 
         let Some(final_state) = pending else {
             return Err(video_error(
@@ -987,13 +988,8 @@ fn semantic_ffmpeg_arguments(source: &SemanticVideoSourcePlan) -> Vec<String> {
 }
 
 fn write_frame_span(path: &Path, writer: &mut impl Write, span: &SemanticFrameSpan) -> Result<()> {
-    serde_json::to_writer(&mut *writer, span).map_err(|source_error| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source: source_error,
-        };
-    })?;
+    serde_json::to_writer(&mut *writer, span)
+        .map_err(|source_error| return Error::invalid_json(path, "$", source_error))?;
 
     writer.write_all(b"\n").map_err(|source| {
         return Error::Filesystem {
@@ -1006,23 +1002,16 @@ fn write_frame_span(path: &Path, writer: &mut impl Write, span: &SemanticFrameSp
 }
 
 fn require_semantic_video_capability() -> Result<()> {
-    command_version("ffprobe").map_err(|error| {
-        return Error::CapabilityBlocked {
-            id: SEMANTIC_VIDEO_CAPABILITY.to_owned(),
-            code: "semantic_video_dependency_missing".to_owned(),
-            detail: format!("FFprobe is unavailable: {error}"),
-            remediation: "install FFmpeg with FFprobe and the libx264rgb encoder".to_owned(),
-        };
-    })?;
-
-    return probe_semantic_video_encode().map_err(|detail| {
-        return Error::CapabilityBlocked {
-            id: SEMANTIC_VIDEO_CAPABILITY.to_owned(),
-            code: "semantic_video_probe_failed".to_owned(),
-            detail: format!("the libx264rgb encode probe failed: {detail}"),
-            remediation: "install an FFmpeg build with the libx264rgb encoder".to_owned(),
-        };
-    });
+    let capability = semantic_video_capability(true);
+    if capability.status != CapabilityStatus::Ready {
+        return Err(Error::CapabilityBlocked {
+            id: capability.id,
+            code: capability.code,
+            detail: capability.detail,
+            remediation: capability.remediation.unwrap_or_default(),
+        });
+    }
+    return Ok(());
 }
 
 fn command_version(command: &str) -> Result<String> {
@@ -1033,13 +1022,13 @@ fn command_version(command: &str) -> Result<String> {
             .map_err(|source_error| return filesystem_error(command, source_error))?;
 
         if !output.status.success() {
-            return Err(Error::ExternalCommand {
-                operation: "media tool version query".to_owned(),
-                reason: format!(
+            return Err(Error::external(
+                "media tool version query",
+                format!(
                     "{command} -version failed: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
                 ),
-            });
+            ));
         }
         return Ok(output.stdout);
     })?;
@@ -1066,20 +1055,16 @@ fn probe_video(path: &Path) -> Result<serde_json::Value> {
         .map_err(|source_error| return filesystem_error("ffprobe", source_error))?;
 
     if !output.status.success() {
-        return Err(Error::ExternalCommand {
-            operation: "FFprobe semantic source validation".to_owned(),
-            reason: format!(
+        return Err(Error::external(
+            "FFprobe semantic source validation",
+            format!(
                 "FFprobe rejected the semantic source video: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ),
-        });
+        ));
     }
     return serde_json::from_slice(&output.stdout).map_err(|source_error| {
-        return Error::InvalidJson {
-            path: PathBuf::from("<ffprobe-semantic-source>"),
-            json_path: "$".to_owned(),
-            source: source_error,
-        };
+        return Error::invalid_json("<ffprobe-semantic-source>", "$", source_error);
     });
 }
 

@@ -1,6 +1,7 @@
 //! Bounded, versioned rich projections of authoritative semantic terminal state.
 
 use crate::{
+    error::JsonError,
     execution::event_log::CanonicalBoundary,
     terminal::observation::ActorBoundaries,
     terminal::observation::{
@@ -671,7 +672,7 @@ impl ScreenFrameError {
     ///
     /// This error is itself a serialized protocol value that must not carry payload data, so
     /// the serializer's detail is deliberately dropped at this boundary.
-    pub fn serialization(_: serde_json::Error) -> Self {
+    pub fn serialization(_error: JsonError) -> Self {
         return Self::Serialization;
     }
 }

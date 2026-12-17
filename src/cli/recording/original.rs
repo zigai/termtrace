@@ -25,6 +25,7 @@ use termtrace_media::{
     },
     Error as MediaError,
 };
+use termtrace_model::error::format_error_chain;
 use termtrace_model::{
     artifact::{
         original::{
@@ -745,13 +746,15 @@ fn failure_record(
                 primary: inner,
                 cleanup: failure,
             } => {
-                cleanup.get_or_insert_with(|| return failure.to_string());
+                cleanup.get_or_insert_with(|| return format_error_chain(failure.as_ref()));
                 primary = inner;
             }
             MediaError::OriginalCapture {
-                code: classified, ..
+                code: classified,
+                source,
             } => {
                 code = *classified;
+                primary = source;
                 break;
             }
             _ => break,
@@ -776,7 +779,7 @@ fn failure_record(
 
     return OriginalCaptureFailureRecord {
         code,
-        reason: primary.to_string(),
+        reason: format_error_chain(primary),
         surviving,
         cleanup,
     };

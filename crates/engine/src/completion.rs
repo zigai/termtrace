@@ -25,8 +25,8 @@ pub(crate) fn published(session: &Path) -> Result<Option<SessionCompletion>> {
                 source,
             },
             other => Error::InvalidEvidence {
-                reason: other.to_string(),
-                source: None,
+                reason: "completion check failed".to_owned(),
+                source: Some(Box::new(other)),
             },
         };
     });

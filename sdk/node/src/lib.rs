@@ -31,13 +31,16 @@ use host::{Arg, Model};
 use locator::{query_error, JsLocator, JsLocatorSpec, JsQueryResult};
 use napi_derive::napi;
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::ffi::OsStr;
+use std::fmt;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use termtrace_model::artifact::bundle::{BundleProfile, BundleVerificationPolicy};
 use termtrace_model::artifact::save::SaveFormat;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::protocol::control::ScreenPredicate;
 use termtrace_model::protocol::mutation::MutationEffect;
 use termtrace_model::terminal::observation::StatePoint;
@@ -86,7 +89,7 @@ fn to_napi_err(err: termtrace_sdk::Error) -> napi::Error {
 
     if let Some(details) = err.edit_failure() {
         return typed_error_context(
-            err.to_string(),
+            format_error_chain(&err),
             &report.kind,
             &report.code,
             err.failure_context(),
@@ -94,7 +97,7 @@ fn to_napi_err(err: termtrace_sdk::Error) -> napi::Error {
         );
     }
     return typed_error_context(
-        err.to_string(),
+        format_error_chain(&err),
         &report.kind,
         &report.code,
         err.failure_context(),
@@ -168,8 +171,21 @@ fn typed_error_context<T: serde::Serialize>(
     return error;
 }
 
+pub(crate) fn reason_error(error: &(dyn StdError + 'static)) -> napi::Error {
+    return napi::Error::from_reason(format_error_chain(error));
+}
+
+fn reason_error_with_context(
+    context: impl fmt::Display,
+    error: &(dyn StdError + 'static),
+) -> napi::Error {
+    let detail = format_error_chain(error);
+
+    return napi::Error::from_reason(format!("{context}: {detail}"));
+}
+
 fn blocking_failure(error: tokio::task::JoinError) -> napi::Error {
-    return napi::Error::from_reason(error.to_string());
+    return reason_error(&error);
 }
 
 fn resolved_state(frame: &ScreenFrame) -> JsResolvedState {
@@ -198,7 +214,7 @@ fn default_evidence_root() -> PathBuf {
 /// Parse one key chord with the shared grammar, e.g. `Enter`, `ctrl+c`, `ctrl+shift+F5`.
 fn parse_key(key: &str) -> napi::Result<KeyChord> {
     return KeyChord::parse(key)
-        .map_err(|error| return napi::Error::from_reason(error.to_string()))?
+        .map_err(|error| return reason_error(&error))?
         .ok_or_else(|| {
             return napi::Error::from_reason(format!(
                 "unknown key name: '{key}'; send plain characters as text"
@@ -213,7 +229,7 @@ fn parse_key(key: &str) -> napi::Result<KeyChord> {
 /// Raises `TypeError` when the payload is not valid encoded error data.
 #[napi(skip_typescript)]
 pub fn decode_error_data(json: String) -> napi::Result<NativeValue> {
-    return serde_json::from_str(&json).map_err(|e| return host::type_error(e.to_string()));
+    return serde_json::from_str(&json).map_err(|error| return host::type_error_from(&error));
 }
 
 /// Returns the Termtrace core version.
@@ -385,7 +401,7 @@ impl JsFrame {
     #[napi]
     pub fn to_json(&self) -> napi::Result<String> {
         return serde_json::to_string(self.frame.as_ref())
-            .map_err(|error| return napi::Error::from_reason(error.to_string()));
+            .map_err(|error| return reason_error(&error));
     }
 
     /// Decode canonical model JSON exactly, rejecting unknown or missing fields.
@@ -397,7 +413,7 @@ impl JsFrame {
     pub fn from_json(json: String) -> napi::Result<Self> {
         return serde_json::from_str::<ScreenFrame>(&json)
             .map(|frame| return Self::new(Arc::new(frame)))
-            .map_err(|error| return host::type_error(error.to_string()));
+            .map_err(|error| return host::type_error_from(&error));
     }
 }
 
@@ -688,7 +704,7 @@ impl JsScreen {
                     .map(|ms| {
                         return u32::try_from(ms)
                             .map(f64::from)
-                            .map_err(|e| host::range_error(e.to_string()));
+                            .map_err(|error| return host::range_error_from(&error));
                     })
                     .transpose()?;
                 wire.timeout = host::millis(milliseconds, wire.timeout)?;
@@ -1242,7 +1258,7 @@ impl JsSession {
             return Ok(Model(outcome.manifest));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Export session terminal playback as an asciicast v2 file.
@@ -1262,7 +1278,7 @@ impl JsSession {
             return Ok(());
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Create a compressed evidence bundle (.tar.zst) for archiving or forensics.
@@ -1282,7 +1298,7 @@ impl JsSession {
             return Ok(());
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Compute semantic difference between two presented states and return JSON.
@@ -1312,7 +1328,7 @@ impl JsSession {
             return Ok(Model(diff));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Read raw child PTY output bytes using an optional byte offset cursor.
@@ -1351,7 +1367,7 @@ impl JsSession {
             });
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Wait for exact child output bytes to appear in the canonical stream.
@@ -1377,7 +1393,7 @@ impl JsSession {
             return Ok(true);
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Read canonical event records starting at an optional event sequence.
@@ -1411,7 +1427,7 @@ impl JsSession {
             return Ok(Model(page.events));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Explain VT and semantic evidence around a target state point.
@@ -1439,7 +1455,7 @@ impl JsSession {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Run conservative evidence-backed rendering diagnostics on the session.
@@ -1463,7 +1479,7 @@ impl JsSession {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Perform full triage analysis on the most recent canonical action.
@@ -1486,7 +1502,7 @@ impl JsSession {
             return Ok(Model(analysis));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Build a bounded page of timeline entries.
@@ -1517,7 +1533,7 @@ impl JsSession {
             return Ok(Model(page));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 }
 
@@ -2289,9 +2305,10 @@ impl Termtrace {
             return value
                 .map(|value| {
                     return u16::try_from(value).map_err(|error| {
-                        return napi::Error::from_reason(format!(
-                            "{name} {value} exceeds 65535: {error}"
-                        ));
+                        return reason_error_with_context(
+                            format_args!("{name} {value} exceeds 65535"),
+                            &error,
+                        );
                     });
                 })
                 .transpose();
@@ -2336,9 +2353,10 @@ impl Termtrace {
         let grid = |value: Option<u32>, name: &str, default: u16| {
             return value.map_or(Ok(default), |value| {
                 return u16::try_from(value).map_err(|error| {
-                    return napi::Error::from_reason(format!(
-                        "{name} {value} exceeds 65535: {error}"
-                    ));
+                    return reason_error_with_context(
+                        format_args!("{name} {value} exceeds 65535"),
+                        &error,
+                    );
                 });
             });
         };
@@ -2353,7 +2371,7 @@ impl Termtrace {
                 .map_err(to_napi_err);
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Launch a recorded command with typed options: `rows`, `cols`, `cwd`, `environment`
@@ -2497,7 +2515,7 @@ impl Termtrace {
             });
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 }
 
@@ -2525,7 +2543,7 @@ impl Termtrace {
             });
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Verify an evidence bundle (.tar.zst or directory) and return whether it passed integrity verification.
@@ -2554,7 +2572,7 @@ impl Termtrace {
             return Ok(res.is_ok());
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Verify a completed session's structure and evidence bindings offline.
@@ -2580,7 +2598,7 @@ impl Termtrace {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Recover the longest integrity-checked event prefix from a damaged session.
@@ -2604,7 +2622,7 @@ impl Termtrace {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// List registered sessions in the default user registry.
@@ -2627,7 +2645,7 @@ impl Termtrace {
             return Ok(Model(entries));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Resolve a friendly session name to its registered session path.
@@ -2650,7 +2668,7 @@ impl Termtrace {
             }
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Register a friendly name for an existing canonical session directory.
@@ -2674,7 +2692,7 @@ impl Termtrace {
             return Ok(Model(entry));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Remove a friendly name binding.
@@ -2692,7 +2710,7 @@ impl Termtrace {
             return Ok(res.is_ok());
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Plan or execute garbage collection over completed sessions.
@@ -2721,7 +2739,7 @@ impl Termtrace {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Bundle an aggregate tmux recording into an evidentiary streaming bundle.
@@ -2745,7 +2763,7 @@ impl Termtrace {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Verify an aggregate tmux streaming bundle against its manifest.
@@ -2768,7 +2786,7 @@ impl Termtrace {
             return Ok(res.is_ok());
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Probe runtime system capabilities across engine, media, and evidence signers.
@@ -2792,6 +2810,6 @@ impl Termtrace {
             return Ok(Model(report));
         })
         .await
-        .map_err(|e| return napi::Error::from_reason(e.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 }

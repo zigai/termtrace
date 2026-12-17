@@ -861,11 +861,8 @@ pub(super) fn run_screenshot(
             .into_diagnostic()?;
         }
 
-        let clipboard_backend = if arguments.clipboard {
-            Some(copy_png_to_clipboard(&png).map_err(|message| return miette::miette!(message))?)
-        } else {
-            None
-        };
+        let clipboard_backend =
+            if arguments.clipboard { Some(copy_png_to_clipboard(&png)?) } else { None };
 
         let byte_count = if let Some(out) = &arguments.out {
             write_image_output(out, &png, arguments.overwrite).into_diagnostic()?

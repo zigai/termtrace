@@ -1,6 +1,6 @@
 //! Deterministic child-environment resolution for the recording process.
 
-use super::{support::terminal_error, terminfo::ghostty_terminfo_directory};
+use super::terminfo::ghostty_terminfo_directory;
 use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
@@ -53,7 +53,7 @@ impl EffectiveEnvironment {
     /// ambient variable.
     pub fn resolve(spec: &EnvironmentSpec, term: &str) -> Result<Self> {
         spec.validate()
-            .map_err(|error| return terminal_error("validate environment", error.to_string()))?;
+            .map_err(|error| return Error::terminal_failed("validate environment", error))?;
 
         return Self::resolve_validated(spec, term);
     }
@@ -84,10 +84,10 @@ impl EffectiveEnvironment {
 
         for name in &spec.copy {
             let value = ambient.get(OsStr::new(name)).ok_or_else(|| {
-                return Error::TerminalOperation {
-                    operation: "copy environment",
-                    reason: format!("requested variable `{name}` is not set"),
-                };
+                return Error::terminal(
+                    "copy environment",
+                    format!("requested variable `{name}` is not set"),
+                );
             })?;
             variables.insert(OsString::from(name), value.clone());
         }

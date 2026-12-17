@@ -25,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::{layout::SessionLayout, session::SessionPhase},
     protocol::control::{
@@ -81,7 +82,8 @@ pub(crate) fn connect_socket(
 
     let unix_addr = UnixAddr::new_abstract(control_socket.as_bytes()).map_err(|error| {
         return Error::InvalidProtocol {
-            reason: format!("invalid abstract control socket name: {error}"),
+            reason: "invalid abstract control socket name".to_owned(),
+            source: Some(Box::new(error)),
         };
     })?;
 
@@ -200,6 +202,7 @@ pub fn wait_for_screen(
     else {
         return Err(Error::InvalidProtocol {
             reason: "actor returned an unexpected screen-wait response".to_owned(),
+            source: None,
         });
     };
 
@@ -394,7 +397,7 @@ fn exchange_stream(
         return Error::InvalidJson {
             path: PathBuf::from("<abstract-control-socket>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -485,6 +488,7 @@ fn exchange_stream(
                         return Error::InvalidResponse {
                             reason: "invalid response slice".to_owned(),
                             effect: unanswered,
+                            source: None,
                         };
                     })?;
                     if let Some(position) = bytes.iter().position(|&byte| return byte == b'\n') {
@@ -492,6 +496,7 @@ fn exchange_stream(
                             return Error::InvalidResponse {
                                 reason: "invalid response slice".to_owned(),
                                 effect: unanswered,
+                                source: None,
                             };
                         })?;
                         encoded.extend_from_slice(line);
@@ -523,8 +528,9 @@ fn exchange_stream(
 
     let response: ControlResponse = serde_json::from_slice(&encoded).map_err(|source| {
         return Error::InvalidResponse {
-            reason: format!("response does not match the control schema: {source}"),
+            reason: "response does not match the control schema".to_owned(),
             effect: unanswered,
+            source: Some(Box::new(JsonError::new(source))),
         };
     })?;
 
@@ -532,6 +538,7 @@ fn exchange_stream(
         return Err(Error::InvalidResponse {
             reason: "response version or request identifier does not match".to_owned(),
             effect: unanswered,
+            source: None,
         });
     }
     return Ok(response);
@@ -643,6 +650,7 @@ fn validate_response_frame(
             reason: "message must be one newline-terminated JSON object no larger than 16 MiB"
                 .to_owned(),
             effect: unanswered,
+            source: None,
         });
     }
     return Ok(());

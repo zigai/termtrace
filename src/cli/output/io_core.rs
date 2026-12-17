@@ -35,7 +35,7 @@ pub(super) fn direct_stderr(message: &str) {
 }
 
 pub(super) fn report_message(error: &miette::Report) -> String {
-    let mut message = error.to_string();
+    let mut message = format_error_chain(error.as_ref());
 
     if let Some(help) = error.help() {
         #[expect(
@@ -46,4 +46,20 @@ pub(super) fn report_message(error: &miette::Report) -> String {
     }
 
     return message;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_message;
+    use miette::{IntoDiagnostic as _, WrapErr as _};
+    use std::io;
+
+    #[test]
+    fn report_message_keeps_the_underlying_cause() {
+        let report = Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, "no such file"))
+            .into_diagnostic()
+            .wrap_err("read frame settings")
+            .expect_err("wrapped failure");
+        assert_eq!(report_message(&report), "read frame settings: no such file");
+    }
 }

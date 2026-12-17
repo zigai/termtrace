@@ -13,7 +13,7 @@ use crate::{
     Result,
 };
 use rusqlite::{params, Connection, OptionalExtension as _};
-use std::{fmt::Display, path::Path, sync::atomic::AtomicBool};
+use std::{error::Error as StdError, path::Path, sync::atomic::AtomicBool};
 use termtrace_evidence::{event_log::EventLogCursor, request_journal::MutationJournalCursor};
 use termtrace_model::{
     execution::event::{Event, OperationStatus},
@@ -170,8 +170,8 @@ pub fn analyze_session(session: &Path, broad_change_percent: u8) -> Result<LastA
     }));
 }
 
-fn index_error(error: impl Display) -> crate::Error {
-    return task_error(format!("last-action temporary index: {error}"));
+fn index_error(error: impl StdError + Send + Sync + 'static) -> crate::Error {
+    return crate::Error::invalid_replay_with_source("last-action temporary index", error);
 }
 
 // Big-endian keys preserve the full unsigned sequence range and sort in canonical order.

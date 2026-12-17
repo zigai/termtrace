@@ -65,14 +65,15 @@ impl JsOutput {
 
     #[napi]
     pub fn cursor_to_json(&self, cursor: Arg<OutputPageCursor>) -> napi::Result<String> {
-        return serde_json::to_string(&cursor.0).map_err(|e| host::type_error(e.to_string()));
+        return serde_json::to_string(&cursor.0)
+            .map_err(|error| return host::type_error_from(&error));
     }
 
     #[napi]
     pub fn cursor_from_json(&self, text: String) -> napi::Result<Model<OutputPageCursor>> {
         return serde_json::from_str(&text)
             .map(Model)
-            .map_err(|e| host::type_error(e.to_string()));
+            .map_err(|error| return host::type_error_from(&error));
     }
 }
 
@@ -133,13 +134,14 @@ impl JsEvents {
 
     #[napi]
     pub fn cursor_to_json(&self, cursor: Arg<EventPageCursor>) -> napi::Result<String> {
-        return serde_json::to_string(&cursor.0).map_err(|e| host::type_error(e.to_string()));
+        return serde_json::to_string(&cursor.0)
+            .map_err(|error| return host::type_error_from(&error));
     }
 
     #[napi]
     pub fn cursor_from_json(&self, text: String) -> napi::Result<Model<EventPageCursor>> {
         return serde_json::from_str(&text)
             .map(Model)
-            .map_err(|e| host::type_error(e.to_string()));
+            .map_err(|error| return host::type_error_from(&error));
     }
 }

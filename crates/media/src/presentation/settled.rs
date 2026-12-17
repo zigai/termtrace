@@ -250,11 +250,7 @@ fn read_verified_map(directory: &Path, manifest: &VisualManifest) -> Result<Vec<
 
         entries.push(
             serde_json::from_slice::<VideoMapEntry>(content).map_err(|source| {
-                return Error::InvalidJson {
-                    path: path.clone(),
-                    json_path: format!("line {index}"),
-                    source,
-                };
+                return Error::invalid_json(path.clone(), format!("line {index}"), source);
             })?,
         );
     }

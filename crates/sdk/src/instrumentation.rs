@@ -191,6 +191,7 @@ impl Instrumentation {
             return Err(Error::InvalidResponse {
                 reason: "actor returned the wrong application acknowledgement".into(),
                 effect: MutationEffect::Unknown,
+                source: None,
             });
         };
 

@@ -32,7 +32,7 @@ use termtrace_sdk::Uuid;
 /// # Errors
 ///
 /// Raises `ValueError` for any other name.
-pub fn parse_button(button: Option<&str>) -> PyResult<MouseButton> {
+pub(crate) fn parse_button(button: Option<&str>) -> PyResult<MouseButton> {
     return match button.unwrap_or("left").to_ascii_lowercase().as_str() {
         "left" => Ok(MouseButton::Left),
         "right" => Ok(MouseButton::Right),
@@ -259,7 +259,7 @@ impl PyPointer {
 /// # Errors
 ///
 /// Raises `TermtraceError` or a subclass with `request_id` when the recorder rejects it.
-pub fn resize(
+pub(crate) fn resize(
     py: Python<'_>,
     terminal: &Terminal,
     path: &Path,
@@ -283,7 +283,7 @@ pub fn resize(
 ///
 /// Raises `ValueError` for an unknown signal and `TermtraceError` or a subclass with
 /// `request_id` when the recorder rejects it.
-pub fn signal(
+pub(crate) fn signal(
     py: Python<'_>,
     terminal: &Terminal,
     path: &Path,
@@ -306,7 +306,7 @@ pub fn signal(
 /// # Errors
 ///
 /// Raises `TermtraceError` or a subclass with `request_id` when the recorder rejects it.
-pub fn mark(
+pub(crate) fn mark(
     py: Python<'_>,
     terminal: &Terminal,
     path: &Path,
@@ -328,7 +328,11 @@ pub fn mark(
 /// # Errors
 ///
 /// Raises `TermtraceError` or a subclass when the session cannot be attached or read.
-pub fn status(py: Python<'_>, terminal: &Terminal, path: &Path) -> PyResult<Model<SessionStatus>> {
+pub(crate) fn status(
+    py: Python<'_>,
+    terminal: &Terminal,
+    path: &Path,
+) -> PyResult<Model<SessionStatus>> {
     let status = py.detach(|| {
         return terminal
             .attach(path)
@@ -340,7 +344,7 @@ pub fn status(py: Python<'_>, terminal: &Terminal, path: &Path) -> PyResult<Mode
 }
 
 /// Options of one ordered send, gathered from keyword arguments.
-pub struct SendOptions<'py> {
+pub(crate) struct SendOptions<'py> {
     /// Identity of the whole send.
     pub request_id: Option<Bound<'py, PyAny>>,
     /// Presented-state guard of the first step.
@@ -492,7 +496,7 @@ fn send_result(
 /// Raises `ValueError` for malformed steps or options, and on a failed step the step's
 /// `TermtraceError` with `step`, its derived `request_id`, and `send_request_id`; earlier steps
 /// were applied.
-pub fn send(
+pub(crate) fn send(
     py: Python<'_>,
     terminal: &Terminal,
     path: &Path,
@@ -522,7 +526,7 @@ pub fn send(
 ///
 /// Raises `ValueError` for unknown or malformed options and `TermtraceError`
 /// (`invalid_operation`) for an invalid command, geometry, environment, or limit.
-pub fn launch_spec(
+pub(crate) fn launch_spec(
     command: Vec<String>,
     options: Option<Arg<LaunchOptions>>,
 ) -> PyResult<termtrace_sdk::LaunchSpec> {
@@ -537,7 +541,7 @@ pub fn launch_spec(
 ///
 /// Raises `TermtraceError` (`invalid_operation`) for an invalid command, geometry, environment, or
 /// limit.
-pub fn launch_spec_from(
+pub(crate) fn launch_spec_from(
     command: Vec<String>,
     options: &LaunchOptions,
 ) -> PyResult<termtrace_sdk::LaunchSpec> {

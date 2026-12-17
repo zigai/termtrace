@@ -28,4 +28,4 @@ pub mod setup;
 pub mod status;
 pub mod store;
 
-pub use error::{Error, Result};
+pub use error::{Error, IndexError, Result};

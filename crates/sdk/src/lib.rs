@@ -229,7 +229,9 @@ pub use termtrace_model::terminal::state::{KeyChord, KeyModifiers, MouseButton, 
 #[cfg(feature = "local")]
 pub use termtrace_service::inspection;
 #[cfg(feature = "local")]
-pub use termtrace_service::{error::ErrorKind, Error, Result};
+pub use termtrace_service::{
+    error::ErrorKind, Error, ManagementContextError, ProvenEffectError, Result,
+};
 pub use uuid::Uuid;
 
 /// Portable SDK data contracts, independent of local runtime features.
@@ -246,6 +248,7 @@ pub mod contracts {
     #[cfg(feature = "local")]
     pub use termtrace_service::sdk_contract::{
         decode_media_artifact, encode_media_artifact, timeout_from_ms, validate_region,
+        MediaArtifactCodecError,
     };
 }
 

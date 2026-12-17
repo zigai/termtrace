@@ -24,7 +24,6 @@ use std::{
     },
     path::{Path, PathBuf},
     process::ExitCode,
-    result::Result as StdResult,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -37,6 +36,7 @@ use termtrace_engine::{
     registry::{SessionRegistry, STATE_DIR_ENV},
 };
 use termtrace_evidence::{event_log::DurabilityPolicy, session::verify_session};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::execution::{
     environment::EnvironmentSpec,
     event::TerminalColors,
@@ -114,9 +114,9 @@ pub(in crate::cli) fn run_doctor(
 
         return (
             capabilities,
-            smoke
-                .join()
-                .unwrap_or_else(|_| return Err("the smoke recording panicked".to_owned())),
+            smoke.join().unwrap_or_else(|_| {
+                return Err(miette::miette!("the smoke recording panicked"));
+            }),
         );
     });
 
@@ -712,11 +712,11 @@ fn tmux_integration_check(tools: &[Tool], home: Option<&Path>) -> Option<DoctorC
     });
 }
 
-fn record_smoke() -> StdResult<(), String> {
+fn record_smoke() -> Result<()> {
     let directory = TempBuilder::new()
         .prefix("termtrace-doctor-")
         .tempdir()
-        .map_err(|error| return error.to_string())?;
+        .into_diagnostic()?;
 
     let session = directory.path().join("smoke.termtrace");
     let options = RecordOptions {
@@ -747,11 +747,9 @@ fn record_smoke() -> StdResult<(), String> {
         provenance_policy: ProvenancePolicy::default(),
         resource_limits: ResourceLimits::default(),
     };
-    let outcome =
-        record_with_output(&options, &mut io::sink()).map_err(|error| return error.to_string())?;
-
+    let outcome = record_with_output(&options, &mut io::sink()).into_diagnostic()?;
     if outcome.exit_code != Some(0) {
-        return Err(format!(
+        return Err(miette::miette!(
             "the recorded shell ended with {}",
             outcome
                 .signal_name
@@ -762,9 +760,9 @@ fn record_smoke() -> StdResult<(), String> {
     let report = verify_session(&session, VerificationLevel::Content);
     if !report.valid {
         return Err(report.findings.first().map_or_else(
-            || return "the recorded session failed verification".to_owned(),
+            || return miette::miette!("the recorded session failed verification"),
             |finding| {
-                return format!(
+                return miette::miette!(
                     "the recorded session failed verification: {}",
                     finding.message
                 );
@@ -774,7 +772,7 @@ fn record_smoke() -> StdResult<(), String> {
     return Ok(());
 }
 
-fn smoke_check(result: StdResult<(), String>, capabilities: &CapabilityReport) -> DoctorCheck {
+fn smoke_check(result: Result<()>, capabilities: &CapabilityReport) -> DoctorCheck {
     const NAME: &str = "record";
 
     let needs: Vec<String> = [CORE_CAPABILITY, SEMANTIC_CAPABILITY]
@@ -793,12 +791,16 @@ fn smoke_check(result: StdResult<(), String>, capabilities: &CapabilityReport) -
             DoctorStatus::Ok,
             "Recorded a shell in a pseudo-terminal and verified the session",
         ),
-        Err(error) => DoctorCheck {
-            fix: Some(manual(
-                "Run `termtrace record -- /bin/sh -c 'printf termtrace'` to reproduce",
-            )),
-            ..check(SMOKE, NAME, DoctorStatus::Fail, sentence(&error))
-        },
+        Err(error) => {
+            let detail = format_error_chain(error.as_ref());
+
+            DoctorCheck {
+                fix: Some(manual(
+                    "Run `termtrace record -- /bin/sh -c 'printf termtrace'` to reproduce",
+                )),
+                ..check(SMOKE, NAME, DoctorStatus::Fail, sentence(&detail))
+            }
+        }
     };
 }
 

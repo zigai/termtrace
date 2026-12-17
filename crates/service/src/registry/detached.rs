@@ -6,6 +6,7 @@ use crate::{
     error::{Error, Result},
 };
 use std::{
+    error::Error as StdError,
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{Read as _, Seek as _, SeekFrom, Write as _},
@@ -130,11 +131,10 @@ impl RegistryService {
         };
 
         let entry = self.registry.promote(&reservation).map_err(|error| {
-            return startup_failure(
-                &format!(
-                    "recorder started but owned alias promotion failed; the reservation remains ({error})"
-                ),
+            return startup_failure_with_source(
+                "recorder started but owned alias promotion failed; the reservation remains",
                 &paths,
+                error,
             );
         })?;
 
@@ -207,6 +207,7 @@ pub fn spawn_detached(
 
             return Err(Error::RecorderStartup {
                 reason: "detached recorder input pipe was not created".to_owned(),
+                source: None,
             });
         };
 
@@ -258,5 +259,22 @@ fn startup_failure(reason: &str, paths: &DetachedSessionPaths) -> Error {
             paths.stdout_log.display(),
             paths.stderr_log.display(),
         ),
+        source: None,
+    };
+}
+
+fn startup_failure_with_source(
+    reason: &str,
+    paths: &DetachedSessionPaths,
+    source: impl StdError + Send + Sync + 'static,
+) -> Error {
+    return Error::RecorderStartup {
+        reason: format!(
+            "{reason}; session candidate: {}; stdout log: {}; stderr log: {}",
+            paths.session.display(),
+            paths.stdout_log.display(),
+            paths.stderr_log.display(),
+        ),
+        source: Some(Box::new(source)),
     };
 }

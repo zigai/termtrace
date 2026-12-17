@@ -23,6 +23,7 @@ use termtrace_evidence::{
     artifact::{commit_directory, create_private_directory, write_secure_unsynced},
     session::{read_completion, read_manifest},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::{
         frame::{FrameRenderer, FrameSettings},
@@ -317,10 +318,7 @@ pub fn encode_png_as_webp(png: &[u8]) -> Result<Vec<u8>> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|source| {
-            return Error::InvalidOperation {
-                reason: format!("spawn ffmpeg for WebP encoding: {source}"),
-                source: None,
-            };
+            return Error::invalid_operation_with_source("spawn ffmpeg for WebP encoding", source);
         })?;
     let mut stdin = child
         .stdin
@@ -340,7 +338,7 @@ pub fn encode_png_as_webp(png: &[u8]) -> Result<Vec<u8>> {
     });
 
     let output = output_result.map_err(|source| {
-        return invalid(format!("wait for ffmpeg WebP encoding: {source}"));
+        return Error::invalid_operation_with_source("wait for ffmpeg WebP encoding", source);
     })?;
 
     if !output.status.success() {
@@ -353,9 +351,10 @@ pub fn encode_png_as_webp(png: &[u8]) -> Result<Vec<u8>> {
     }
 
     if let Ok(Err(source)) = write_result {
-        return Err(invalid(format!(
-            "write PNG bytes to ffmpeg stdin: {source}"
-        )));
+        return Err(Error::invalid_operation_with_source(
+            "write PNG bytes to ffmpeg stdin",
+            source,
+        ));
     }
 
     if output.stdout.is_empty() {
@@ -562,7 +561,7 @@ pub(super) fn capture_session_with_options(
         return Error::InvalidJson {
             path: manifest_path,
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -848,7 +847,7 @@ pub fn frame_grid_for_native_capture(
             return Error::InvalidJson {
                 path: manifest_path,
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 

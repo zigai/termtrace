@@ -1,6 +1,6 @@
 //! Screen observation and state representations for Python.
 
-use crate::errors::{query_err, to_py_err, unsatisfied_wait};
+use crate::errors::{query_err, to_py_err, unsatisfied_wait, value_error};
 use crate::host::{Arg, Model};
 use crate::locator::{PyLocator, PyLocatorSpec, PyQueryResult};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -216,7 +216,7 @@ impl PyFrame {
     /// Raises `ValueError` when the frame cannot be serialized.
     pub fn to_json(&self) -> PyResult<String> {
         return serde_json::to_string(self.frame.as_ref())
-            .map_err(|error| return PyValueError::new_err(error.to_string()));
+            .map_err(|error| return value_error(&error));
     }
 
     /// Decode canonical model JSON into a frame, rejecting unknown or missing fields.
@@ -228,7 +228,7 @@ impl PyFrame {
     pub fn from_json(json: &str) -> PyResult<Self> {
         return serde_json::from_str::<ScreenFrame>(json)
             .map(|frame| return Self::new(Arc::new(frame)))
-            .map_err(|error| return PyValueError::new_err(error.to_string()));
+            .map_err(|error| return value_error(&error));
     }
 
     fn __repr__(&self) -> String {

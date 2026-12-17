@@ -60,11 +60,7 @@ fn filesystem(path: &Path, source: io::Error) -> Error {
 
 fn json(path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.into(),
-            json_path: "$".into(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     })?;
 
     return Ok(write_secure(path, &bytes)?);
@@ -115,11 +111,7 @@ pub fn verify_source_selection(
             let path = directory.join("manifest.json");
             let bytes = fs_err::read(&path).map_err(|e| return filesystem(&path, e))?;
             let manifest: VisualManifest = serde_json::from_slice(&bytes).map_err(|source| {
-                return Error::InvalidJson {
-                    path,
-                    json_path: "$".into(),
-                    source,
-                };
+                return Error::invalid_json(path, "$", source);
             })?;
 
             verify_artifact_members(directory, &manifest.members)?;
@@ -716,11 +708,7 @@ fn write_schedule(staging: &Path, plan: &PresentationPlan) -> Result<()> {
                 .map_err(|_error| return plan_error("GIF delay overflow"))?,
         };
         serde_json::to_writer(&mut writer, &entry).map_err(|source| {
-            return Error::InvalidJson {
-                path: path.clone(),
-                json_path: "$".into(),
-                source,
-            };
+            return Error::invalid_json(path.clone(), "$", source);
         })?;
         writer
             .write_all(b"\n")
@@ -1194,6 +1182,7 @@ mod encoder_tests {
 mod failure_tests {
     use super::*;
     use std::{sync::Arc, thread, time::Instant};
+    use termtrace_model::error::format_error_chain;
 
     #[test]
     fn process_failure_full_disk_and_cancellation_are_not_success() {
@@ -1285,7 +1274,7 @@ mod failure_tests {
         ));
 
         let combined: Result<()> = finish_with_cleanup(Err(failure), cleanup);
-        let message = combined.unwrap_err().to_string();
+        let message = format_error_chain(&combined.unwrap_err());
         assert!(message.contains("cancelled") && message.contains("cleanup denied"));
 
         let args = vec!["-c".into(), "sleep 30".into()];
@@ -1326,7 +1315,7 @@ mod failure_tests {
 
         let result: Result<()> =
             finish_with_cleanup(Err(plan_error("primary encoder failure")), cleanup);
-        let message = result.unwrap_err().to_string();
+        let message = format_error_chain(&result.unwrap_err());
         assert!(
             message.contains("primary encoder failure") && message.contains("cleanup also failed")
         );
@@ -1524,11 +1513,7 @@ pub fn verify_derivative_artifact(
 
     let bytes = fs_err::read(&manifest_path).map_err(|e| return filesystem(&manifest_path, e))?;
     let manifest: DerivativeManifest = serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: manifest_path,
-            json_path: "$".into(),
-            source,
-        };
+        return Error::invalid_json(manifest_path, "$", source);
     })?;
 
     if manifest.version != 1

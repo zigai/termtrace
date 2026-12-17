@@ -9,7 +9,7 @@ use termtrace_sdk::scenario::{self, write_scenario_junit as write_junit};
 
 pub(crate) fn scenario_err(error: scenario::Error) -> PyErr {
     return to_py_err(termtrace_sdk::Error::InvalidOperation {
-        reason: error.to_string(),
+        reason: "scenario operation failed".to_owned(),
         source: Some(Box::new(error)),
     });
 }
@@ -23,7 +23,7 @@ pub(crate) fn scenario_err(error: scenario::Error) -> PyErr {
 /// Raises `TermtraceError` when the file cannot be securely written.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn write_scenario_junit(
+pub(crate) fn write_scenario_junit(
     py: Python<'_>,
     path: PathArg,
     report: Arg<ScenarioSuiteReport>,
@@ -35,7 +35,7 @@ pub fn write_scenario_junit(
 /// under `fail_on_flaky`, or a `status` that does not match the cases.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn scenario_ci_failed(report: Arg<ScenarioSuiteReport>) -> bool {
+pub(crate) fn scenario_ci_failed(report: Arg<ScenarioSuiteReport>) -> bool {
     return report.0.ci_failed();
 }
 
@@ -44,7 +44,7 @@ pub fn scenario_ci_failed(report: Arg<ScenarioSuiteReport>) -> bool {
 /// # Errors
 ///
 /// Fails when a function cannot be added to the module.
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_scenario_junit, m)?)?;
     m.add_function(wrap_pyfunction!(scenario_ci_failed, m)?)?;
 

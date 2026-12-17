@@ -1,11 +1,8 @@
 //! Recording options, actor messages, and terminal geometry.
 
-use super::{
-    outer_resize::Dispatch,
-    support::{finish_with_cleanup, terminal_error},
-};
+use super::{outer_resize::Dispatch, support::finish_with_cleanup};
 use crate::analysis::profile::ResolvedGhosttyProfile;
-use crate::Result;
+use crate::{Error, Result};
 use nix::{errno::Errno, unistd::write as fd_write};
 use portable_pty::{Child, MasterPty, PtySize};
 use std::{
@@ -63,12 +60,12 @@ impl SpawnedCommand {
         let killed = self
             .child
             .kill()
-            .map_err(|error| return terminal_error("kill child", error.to_string()));
+            .map_err(|error| return Error::terminal_failed("kill child", error));
         let reaped = self
             .child
             .wait()
             .map(|_status| {})
-            .map_err(|error| return terminal_error("wait for child", error.to_string()));
+            .map_err(|error| return Error::terminal_failed("wait for child", error));
 
         return finish_with_cleanup(killed, reaped);
     }

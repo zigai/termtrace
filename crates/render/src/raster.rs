@@ -1,6 +1,6 @@
 //! Deterministic PNG and opaque RGBA rasterization.
 
-use crate::error::{render_error, Result};
+use crate::error::{render_error, render_error_with_source, Result};
 use crate::font::{is_variation_selector, semantic_font_set, SemanticFontSet};
 use crate::semantic_svg::{
     font_geometry, is_terminal_graphic, render_svg_scene, resolve_color, select_font_role,
@@ -1239,20 +1239,20 @@ pub(crate) fn write_rgba_png(
     encoder.set_compression(png::Compression::Default);
     let mut png = encoder
         .write_header()
-        .map_err(|error| return render_error(format!("encode semantic PNG: {error}")))?;
+        .map_err(|error| return render_error_with_source("encode semantic PNG", error))?;
     let mut stream = png
         .stream_writer()
-        .map_err(|error| return render_error(format!("encode semantic PNG: {error}")))?;
+        .map_err(|error| return render_error_with_source("encode semantic PNG", error))?;
     stream
         .write_all(rgba)
-        .map_err(|error| return render_error(format!("write semantic PNG: {error}")))?;
+        .map_err(|error| return render_error_with_source("write semantic PNG", error))?;
     stream
         .finish()
-        .map_err(|error| return render_error(format!("finish semantic PNG: {error}")))?;
+        .map_err(|error| return render_error_with_source("finish semantic PNG", error))?;
 
     return png
         .finish()
-        .map_err(|error| return render_error(format!("finish semantic PNG: {error}")));
+        .map_err(|error| return render_error_with_source("finish semantic PNG", error));
 }
 
 pub(crate) fn encode_pixmap_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
@@ -1408,7 +1408,7 @@ fn rasterize_svg_pixmap_scaled(
         ..Options::default()
     };
     let tree = Tree::from_data(svg, &options)
-        .map_err(|error| return render_error(format!("parse deterministic SVG: {error}")))?;
+        .map_err(|error| return render_error_with_source("parse deterministic SVG", error))?;
     let size = tree.size().to_int_size();
     let scale_u32 = u32::from(scale);
     let scale_f32 = f32::from(scale);

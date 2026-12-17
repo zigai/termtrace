@@ -30,7 +30,7 @@ use termtrace_sdk::{MutationGuard, Uuid};
 ///
 /// Raises `ValueError` for unknown or malformed options and `TermtraceError` for conflicting
 /// geometry or an unsupported rate.
-pub fn original_launch_spec(
+pub(crate) fn original_launch_spec(
     command: Vec<String>,
     options: Option<Arg<OriginalLaunchOptions>>,
 ) -> PyResult<OriginalLaunchSpec> {
@@ -47,7 +47,7 @@ pub fn original_launch_spec(
 ///
 /// Raises `OriginalCaptureFailedError` when acquisition fails or is cancelled, including a
 /// cancellation observed after the session became live, and `TermtraceError` otherwise.
-pub fn start_original(
+pub(crate) fn start_original(
     py: Python<'_>,
     terminal: Terminal,
     spec: OriginalLaunchSpec,

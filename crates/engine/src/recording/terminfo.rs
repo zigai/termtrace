@@ -1,6 +1,5 @@
 //! The pinned Ghostty terminfo entry, installed for recorded programs.
 
-use super::support::terminal_error;
 use crate::{Error, Result};
 use directories::BaseDirs;
 use std::{
@@ -19,7 +18,7 @@ pub(in crate::recording) fn ghostty_terminfo_directory(term: &str) -> Result<Opt
     let cache = BaseDirs::new()
         .map(|directories| return directories.cache_dir().to_path_buf())
         .ok_or_else(|| {
-            return terminal_error(
+            return Error::terminal(
                 "install terminfo",
                 "platform user cache directory is unavailable",
             );

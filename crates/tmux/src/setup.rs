@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
+use termtrace_model::error::format_error_chain;
 
 /// Ghostty profile capture policy for new panes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -604,13 +605,13 @@ fn remove(client: &TmuxClient, original_command: &[u8]) -> Result<()> {
     // Removal continues past individual failures so every remaining hook and option is cleared.
     for (name, _) in reserved_hooks() {
         if let Err(error) = client.unset_hook(name) {
-            tracing::warn!(%error, hook = name, "could not unset termtrace tmux hook");
+            tracing::warn!(error = %format_error_chain(&error), hook = name, "could not unset termtrace tmux hook");
         }
     }
 
     for name in options::RESERVED {
         if let Err(error) = client.unset_option(name) {
-            tracing::warn!(%error, option = name, "could not unset termtrace tmux option");
+            tracing::warn!(error = %format_error_chain(&error), option = name, "could not unset termtrace tmux option");
         }
     }
 

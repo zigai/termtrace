@@ -12,6 +12,7 @@ use std::{
     os::unix::ffi::OsStrExt as _,
     str,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::value::ByteString;
 
 const SCOPE_VERSION: u32 = 1;
@@ -134,7 +135,7 @@ impl TmuxScopePolicy {
 
         for pane in &targets.panes {
             let pane = str::from_utf8(pane.as_bytes()).map_err(|error| {
-                return Error::invalid(format!("tmux pane IDs must be UTF-8: {error}"));
+                return Error::invalid_with_source("tmux pane IDs must be UTF-8", error);
             })?;
 
             if !valid_identifier(pane, b'%') {
@@ -353,9 +354,10 @@ impl TmuxScopePolicy {
         }
 
         let policy = serde_json::from_slice::<Self>(bytes).map_err(|error| {
-            return Error::invalid(format!(
-                "configured tmux recording scope is invalid: {error}"
-            ));
+            return Error::invalid_with_source(
+                "configured tmux recording scope is invalid",
+                JsonError::new(error),
+            );
         })?;
 
         policy.validate()?;

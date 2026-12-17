@@ -13,6 +13,7 @@ use std::{
     io::Read as _,
     path::Path,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{artifact::bundle::BundleManifest, artifact::metadata::ArtifactMember};
 
 /// Verify a bundle directory and return its validated manifest.
@@ -34,7 +35,7 @@ pub fn verify(directory: &Path, expected: Option<&BundleIdentity>) -> Result<Bun
         return Error::InvalidJson {
             path: manifest_path.clone(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 

@@ -8,7 +8,7 @@ mod crop;
 mod svg;
 
 use crate::{
-    error::{frame_error, Result},
+    error::{frame_error, frame_error_with_source, Result},
     raster::{encode_pixmap_png, write_rgba_png},
     video::{
         draw_framed_pane, even_dimension, hex, static_overlay_rgba, video_pane, VideoCanvas,
@@ -92,9 +92,8 @@ pub struct FrameRequest<'request> {
 pub fn frame_png(request: FrameRequest<'_>) -> Result<Vec<u8>> {
     let content = prepare_content(request.capture_png, request.settings, request.grid)?;
     let frame = render_frame(&content, request.settings)?;
-
     return encode_pixmap_png(&frame.pixmap)
-        .map_err(|error| return frame_error(format!("encode frame PNG: {error}")));
+        .map_err(|error| return frame_error_with_source("encode frame PNG", error));
 }
 
 /// Return one PNG's pixel dimensions without decoding its pixels.
@@ -106,7 +105,7 @@ pub fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
     let decoder = png::Decoder::new(png);
     let reader = decoder
         .read_info()
-        .map_err(|error| return frame_error(format!("read capture PNG header: {error}")))?;
+        .map_err(|error| return frame_error_with_source("read capture PNG header", error))?;
     let info = reader.info();
     return Ok((info.width, info.height));
 }
@@ -140,12 +139,11 @@ pub(crate) struct RenderedFrame {
 /// or the masked PNG cannot be encoded.
 pub fn mask_native_cursor_png(capture_png: &[u8], grid: FrameGrid<'_>) -> Result<Vec<u8>> {
     let mut capture = Pixmap::decode_png(capture_png)
-        .map_err(|error| return frame_error(format!("decode native capture PNG: {error}")))?;
+        .map_err(|error| return frame_error_with_source("decode native capture PNG", error))?;
     let background = sample_background(&capture);
     mask_cursor_pixmap(&mut capture, grid, background)?;
-
     return encode_pixmap_png(&capture)
-        .map_err(|error| return frame_error(format!("encode masked PNG: {error}")));
+        .map_err(|error| return frame_error_with_source("encode masked PNG", error));
 }
 
 pub(crate) fn prepare_content(
@@ -166,7 +164,7 @@ pub(crate) fn prepare_content_with_bands(
     let dpi = settings.dpi.unwrap_or(DEFAULT_FRAME_DPI);
     let scale = point_scale(dpi)?;
     let mut capture = Pixmap::decode_png(capture_png)
-        .map_err(|error| return frame_error(format!("decode native capture PNG: {error}")))?;
+        .map_err(|error| return frame_error_with_source("decode native capture PNG", error))?;
     let background = sample_background(&capture);
 
     if settings.hide_cursor {
@@ -350,7 +348,7 @@ fn chrome_layer(
 /// Returns an error when the PNG cannot be decoded.
 pub fn png_background(png: &[u8]) -> Result<[u8; 3]> {
     let capture = Pixmap::decode_png(png)
-        .map_err(|error| return frame_error(format!("decode native capture PNG: {error}")))?;
+        .map_err(|error| return frame_error_with_source("decode native capture PNG", error))?;
     return Ok(sample_background(&capture).rgb());
 }
 
@@ -451,8 +449,9 @@ pub fn video_frame_static_overlay(
     };
 
     let mut png = Vec::new();
-    write_rgba_png(&mut png, width, height, &rgba)
-        .map_err(|error| return frame_error(format!("encode static video overlay PNG: {error}")))?;
+    write_rgba_png(&mut png, width, height, &rgba).map_err(|error| {
+        return frame_error_with_source("encode static video overlay PNG", error);
+    })?;
 
     return Ok(Some(StaticVideoFrameOverlay {
         png,
@@ -588,7 +587,7 @@ fn rasterize_svg(svg: &str, needs_fonts: bool) -> Result<Pixmap> {
         ..Options::default()
     };
     let tree = Tree::from_str(svg, &options)
-        .map_err(|error| return frame_error(format!("parse frame SVG: {error}")))?;
+        .map_err(|error| return frame_error_with_source("parse frame SVG", error))?;
     let size = tree.size().to_int_size();
     let mut pixmap = Pixmap::new(size.width(), size.height())
         .ok_or_else(|| return frame_error("allocate frame PNG surface"))?;

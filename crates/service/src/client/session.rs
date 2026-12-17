@@ -11,6 +11,7 @@ use nix::{
     unistd::Pid,
 };
 use std::{
+    error::Error as StdError,
     io,
     path::{Path, PathBuf},
     process::Child,
@@ -105,17 +106,23 @@ struct StoredIoError {
     message: String,
 }
 
-impl From<io::Error> for StoredIoError {
-    fn from(error: io::Error) -> Self {
+impl StoredIoError {
+    fn from_io(error: &io::Error) -> Self {
         return Self {
             kind: error.kind(),
             raw: error.raw_os_error(),
             message: error.to_string(),
         };
     }
-}
 
-impl StoredIoError {
+    fn permission_denied(message: &'static str) -> Self {
+        return Self {
+            kind: io::ErrorKind::PermissionDenied,
+            raw: None,
+            message: message.to_owned(),
+        };
+    }
+
     fn restore(&self) -> io::Error {
         return self.raw.map_or_else(
             || return io::Error::new(self.kind, self.message.clone()),
@@ -249,11 +256,18 @@ impl Session {
                             return Err(refuse_recorder(
                                 process,
                                 "the actor returned the wrong status payload",
+                                None,
                             ));
                         }
                     },
                     Ok(Reached::Completed(_)) => None,
-                    Err(error) => return Err(refuse_recorder(process, &error.to_string())),
+                    Err(error) => {
+                        return Err(refuse_recorder(
+                            process,
+                            "could not query the live actor status",
+                            Some(Box::new(error)),
+                        ));
+                    }
                 };
 
                 Ownership::Launched(Arc::new(RecorderOwner::new(
@@ -1245,15 +1259,16 @@ impl Session {
                             .recorded_identity
                             .is_some_and(|identity| return recorded_identity_matches(identity))
                         {
-                            recorder.force_error = group
-                                .kill()
-                                .err()
-                                .map(io::Error::from)
-                                .map(StoredIoError::from);
+                            recorder.force_error = group.kill().err().map(|error| {
+                                return StoredIoError::from_io(&io::Error::from_raw_os_error(
+                                    error.raw_os_error(),
+                                ));
+                            });
                         } else if group.is_alive() {
                             recorder.group_identity_refused = true;
-                            recorder.force_error = Some(io::Error::new(io::ErrorKind::PermissionDenied,
-                                "recorded group leader identity is unavailable or changed; refusing a stale group signal").into());
+                            recorder.force_error = Some(StoredIoError::permission_denied(
+                                "recorded group leader identity is unavailable or changed; refusing a stale group signal",
+                            ));
                         }
                     }
 
@@ -1297,7 +1312,7 @@ impl Session {
                         && let Err(error) = process.kill()
                         && recorder.force_error.is_none()
                     {
-                        recorder.force_error = Some(error.into());
+                        recorder.force_error = Some(StoredIoError::from_io(&error));
                     }
                 }
             }
@@ -1413,7 +1428,11 @@ fn frame_monotonic_ns(frame: &ScreenFrame) -> u64 {
 
 // Without the recorded group, force-close could stop only the recorder. SIGTERM lets the recorder
 // stop its recorded group itself; SIGKILL follows only if it does not exit within the reap budget.
-fn refuse_recorder(mut process: Child, reason: &str) -> Error {
+fn refuse_recorder(
+    mut process: Child,
+    reason: &str,
+    source: Option<Box<dyn StdError + Send + Sync>>,
+) -> Error {
     if let Ok(pid) = i32::try_from(process.id()) {
         let _signalled = kill(Pid::from_raw(pid), Signal::SIGTERM);
     }
@@ -1437,6 +1456,7 @@ fn refuse_recorder(mut process: Child, reason: &str) -> Error {
         reason: format!(
             "recorder did not report its recorded process group ({reason}); the recorder was terminated"
         ),
+        source,
     };
 }
 
@@ -1759,7 +1779,7 @@ mod tests {
         assert_eq!(error.effect(), MutationEffect::Applied);
         assert_eq!(error.retry(), MutationEffect::Applied.retry());
 
-        let Error::MutationContext { source, .. } = error else {
+        let Error::MutationContext(crate::ProvenEffectError { error: source, .. }) = error else {
             panic!("proven effect context");
         };
 

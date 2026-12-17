@@ -112,13 +112,3 @@ pub(in crate::recording) fn deliver_response(sender: ResponseSender, response: C
         tracing::debug!(%request_id, "control response receiver disconnected");
     }
 }
-
-pub(in crate::recording) fn terminal_error(
-    operation: &'static str,
-    reason: impl Into<String>,
-) -> Error {
-    return Error::TerminalOperation {
-        operation,
-        reason: reason.into(),
-    };
-}

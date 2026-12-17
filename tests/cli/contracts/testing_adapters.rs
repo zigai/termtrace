@@ -741,7 +741,9 @@ fn acknowledged_stop_wait_zero_preserves_applied_and_eventual_completion() {
             assert_eq!(error.code(), "engine");
             assert_eq!(error.effect(), MutationEffect::Applied);
             assert_eq!(error.retry(), Retry::DoNotRetry);
-            let Error::MutationContext { source, .. } = &error else {
+            let Error::MutationContext(termtrace_sdk::ProvenEffectError { error: source, .. }) =
+                &error
+            else {
                 panic!("context, not a fabricated actor rejection");
             };
             assert!(matches!(source.as_ref(), Error::Engine(_)));

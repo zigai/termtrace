@@ -9,7 +9,7 @@ use super::{
     outer_resize::{OuterResize, ResizeAuthority},
     presentation::process_semantic_output,
     process::RuntimeWorkers,
-    support::{finish_with_cleanup, terminal_error},
+    support::finish_with_cleanup,
     termination::{Effect, Fact, Tick},
 };
 use crate::{Error, Result};
@@ -126,7 +126,7 @@ pub(super) fn run(
                     actor.process_runtime_message(message)?;
                 }
                 Err(RecvTimeoutError::Disconnected) if !actor.termination.output_closed() => {
-                    return Err(terminal_error(
+                    return Err(Error::terminal(
                         "receive runtime event",
                         "PTY reader disconnected before reporting closure",
                     ));
@@ -134,7 +134,7 @@ pub(super) fn run(
                 Err(RecvTimeoutError::Disconnected) => {
                     // A closed inbox returns at once, so wait out the deadline here instead.
                     let Some(deadline) = deadline else {
-                        return Err(terminal_error(
+                        return Err(Error::terminal(
                             "receive runtime event",
                             "runtime inbox closed with no pending deadline",
                         ));
@@ -151,7 +151,7 @@ pub(super) fn run(
                     .spawned
                     .child
                     .try_wait()
-                    .map_err(|error| return terminal_error("poll child", error.to_string()))?
+                    .map_err(|error| return Error::terminal_failed("poll child", error))?
             {
                 actor.termination.observe(Fact::ChildExited {
                     status,
@@ -185,7 +185,7 @@ pub(super) fn run(
                     }
                     Effect::KillProcessGroup => actor.spawned.kill_process_group(),
                     Effect::Fail { operation, reason } => {
-                        return Err(terminal_error(operation, reason));
+                        return Err(Error::terminal(operation, reason));
                     }
                     Effect::BeginControlShutdown => workers.begin_control_shutdown()?,
                     Effect::AwaitControlShutdown => {
@@ -210,7 +210,7 @@ pub(super) fn run(
             .termination
             .exit_status()
             .cloned()
-            .ok_or_else(|| return terminal_error("wait for child", "missing exit status"));
+            .ok_or_else(|| return Error::terminal("wait for child", "missing exit status"));
     })();
     let result = match result {
         Err(error) if actor.failure_policy == RecordingFailurePolicy::Preserve => {
@@ -471,7 +471,7 @@ impl SessionActor<'_> {
                 })?;
             }
             RuntimeMessage::ReadFailed(reason) => {
-                return Err(terminal_error("read PTY output", reason));
+                return Err(Error::terminal("read PTY output", reason));
             }
             RuntimeMessage::Input(data) => {
                 let operation_id = Uuid::now_v7();
@@ -490,7 +490,7 @@ impl SessionActor<'_> {
                 )?;
             }
             RuntimeMessage::InputFailed(reason) => {
-                return Err(terminal_error("read standard input", reason));
+                return Err(Error::terminal("read standard input", reason));
             }
             RuntimeMessage::Resize(geometry) if self.owns_outer_resize() => {
                 self.observe_outer_grid(geometry)?;
@@ -514,7 +514,7 @@ impl SessionActor<'_> {
                 self.live.apply_resize(geometry)?;
             }
             RuntimeMessage::ResizeFailed(reason) => {
-                return Err(terminal_error("read terminal geometry", reason));
+                return Err(Error::terminal("read terminal geometry", reason));
             }
             RuntimeMessage::HostSignal(signal) => {
                 self.forward_host_signal(
@@ -555,7 +555,7 @@ impl SessionActor<'_> {
                     .retain(|waiter| return waiter.request_id != request_id);
             }
             RuntimeMessage::ControlServerFailed(reason) => {
-                return Err(terminal_error("serve control socket", reason));
+                return Err(Error::terminal("serve control socket", reason));
             }
             RuntimeMessage::ChildStateChanged
             | RuntimeMessage::ControlServerStopped

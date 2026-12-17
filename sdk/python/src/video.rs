@@ -45,7 +45,7 @@ impl PyStubType for EditArg {
 }
 
 /// A `PresentationPlan` as returned by `video_plan`.
-pub struct PlanArg(pub PresentationPlan);
+pub(crate) struct PlanArg(pub PresentationPlan);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for PlanArg {
     type Error = PyErr;
@@ -88,7 +88,7 @@ pub(crate) fn video(
 /// `relative_resource_without_base`) and whose `details` hold `field`, `clip_index`, and `marker`.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn normalize_edit(py: Python<'_>, edit: EditArg) -> PyResult<Model<NormalizedEdit>> {
+pub(crate) fn normalize_edit(py: Python<'_>, edit: EditArg) -> PyResult<Model<NormalizedEdit>> {
     return py.detach(move || {
         return ArtifactService::normalize_edit(&edit.0)
             .map(Model)
@@ -100,7 +100,7 @@ pub fn normalize_edit(py: Python<'_>, edit: EditArg) -> PyResult<Model<Normalize
 /// past the end.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn source_for_output_frame(
+pub(crate) fn source_for_output_frame(
     plan: PlanArg,
     output_frame: u64,
 ) -> Option<Model<OutputFrameSource>> {
@@ -110,7 +110,7 @@ pub fn source_for_output_frame(
 /// Half-open `(start, end)` output-frame spans that show `source_frame`, in output order.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn output_frames_for_source_frame(plan: PlanArg, source_frame: u64) -> Vec<(u64, u64)> {
+pub(crate) fn output_frames_for_source_frame(plan: PlanArg, source_frame: u64) -> Vec<(u64, u64)> {
     return output_frames(&plan.0, source_frame)
         .into_iter()
         .map(|span| return (span.start, span.end))
@@ -122,7 +122,7 @@ pub fn output_frames_for_source_frame(plan: PlanArg, source_frame: u64) -> Vec<(
 /// # Errors
 ///
 /// Fails when a function cannot be added to the module.
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalize_edit, m)?)?;
     m.add_function(wrap_pyfunction!(source_for_output_frame, m)?)?;
     m.add_function(wrap_pyfunction!(output_frames_for_source_frame, m)?)?;

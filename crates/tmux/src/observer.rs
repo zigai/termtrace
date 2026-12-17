@@ -36,6 +36,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use termtrace_model::error::format_error_chain;
 use termtrace_process::ExclusiveLock;
 
 const WATCHDOG_RESTART_BACKOFF: Duration = Duration::from_secs(2);
@@ -396,7 +397,7 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
                 return recording::refresh_from(path, current, &rows, &panes);
             })
         {
-            tracing::warn!(%error, "could not refresh aggregate tmux manifest");
+            tracing::warn!(error = %format_error_chain(&error), "could not refresh aggregate tmux manifest");
         }
 
         for enforcement in audit(&panes, integration.coverage, &mut suspects, Instant::now()) {
@@ -422,15 +423,17 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
             .is_none_or(|previous| return !previous.is_subset(&processes));
 
         if integration.retention.is_enabled() && process_ended {
-            let retained = recording::linked_sessions(&integration.output_root)
-                .map_err(|error| return error.to_string())
-                .and_then(|linked| {
-                    return retain(&integration.output_root, integration.retention, &linked)
-                        .map_err(|error| return error.to_string());
-                });
+            let retained: StdResult<(), Box<dyn StdError + Send + Sync>> =
+                recording::linked_sessions(&integration.output_root)
+                    .map_err(|error| -> Box<dyn StdError + Send + Sync> {
+                        return Box::new(error);
+                    })
+                    .and_then(|linked| {
+                        return retain(&integration.output_root, integration.retention, &linked);
+                    });
 
             if let Err(error) = retained {
-                tracing::warn!(%error, "could not apply tmux pane retention");
+                tracing::warn!(error = %format_error_chain(error.as_ref()), "could not apply tmux pane retention");
             }
         }
 
@@ -445,10 +448,12 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
             match PreparedTmuxSetup::from_options(client) {
                 Ok(setup) => {
                     if let Err(error) = client.run_shell_background(&setup.watchdog_command()) {
-                        tracing::warn!(%error, "could not restart tmux watchdog");
+                        tracing::warn!(error = %format_error_chain(&error), "could not restart tmux watchdog");
                     }
                 }
-                Err(error) => tracing::warn!(%error, "could not restart tmux watchdog"),
+                Err(error) => {
+                    tracing::warn!(error = %format_error_chain(&error), "could not restart tmux watchdog")
+                }
             }
         }
 
@@ -493,7 +498,7 @@ impl ChannelWaiter<'_> {
                     .stderr(Stdio::null())
                     .spawn()
                     .map_err(|error| {
-                        return Error::Tmux(format!("could not wait for tmux changes: {error}"));
+                        return Error::tmux_with_source("could not wait for tmux changes", error);
                     })?,
             ),
         };
@@ -501,7 +506,7 @@ impl ChannelWaiter<'_> {
         let channel = child
             .stdout
             .as_ref()
-            .ok_or_else(|| return Error::Tmux("tmux wait-for has no output pipe".to_owned()))?;
+            .ok_or_else(|| return Error::tmux("tmux wait-for has no output pipe"))?;
 
         let mut fds = Vec::with_capacity(processes.len() + 1);
         fds.push(PollFd::new(channel, PollFlags::IN));
@@ -521,9 +526,10 @@ impl ChannelWaiter<'_> {
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
             Err(error) => {
-                return Err(Error::Tmux(format!(
-                    "could not wait for tmux changes: {error}"
-                )));
+                return Err(Error::tmux_with_source(
+                    "could not wait for tmux changes",
+                    error,
+                ));
             }
         }
 
@@ -532,13 +538,13 @@ impl ChannelWaiter<'_> {
         }
 
         let status = child.wait().map_err(|error| {
-            return Error::Tmux(format!("could not wait for tmux wait-for: {error}"));
+            return Error::tmux_with_source("could not wait for tmux wait-for", error);
         })?;
 
         self.child = None;
 
         if !status.success() {
-            return Err(Error::Tmux(format!("tmux wait-for exited with {status}")));
+            return Err(Error::tmux(format!("tmux wait-for exited with {status}")));
         }
         return Ok(());
     }
@@ -603,7 +609,9 @@ pub fn watchdog(client: &TmuxClient) -> Result<()> {
             .status()
         {
             Ok(status) => tracing::debug!(%status, "tmux observer exited"),
-            Err(error) => tracing::warn!(%error, "could not start tmux observer"),
+            Err(error) => {
+                tracing::warn!(error = %format_error_chain(&error), "could not start tmux observer")
+            }
         }
 
         thread::sleep(WATCHDOG_RESTART_BACKOFF.saturating_sub(started.elapsed()));

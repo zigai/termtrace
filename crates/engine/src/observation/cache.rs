@@ -1,4 +1,4 @@
-use super::observation_error;
+use super::OBSERVE_OPERATION;
 use crate::replay::{
     trust::{self, ensure_private_cache_directory, ValidatedSession},
     EndpointInspection,
@@ -14,6 +14,7 @@ use std::{
     time::SystemTime,
 };
 use termtrace_evidence::artifact::{sync_directory, write_secure};
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::layout::SessionLayout,
     execution::session::SessionCompletion,
@@ -107,20 +108,26 @@ pub(super) fn load_checkpoint(
         })?;
 
         if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint must be a regular owner-only file",
             ));
         }
 
         let compressed_bytes = metadata.len();
         if compressed_bytes > MAX_REPLAY_CHECKPOINT_BYTES {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint exceeds its compressed size limit",
             ));
         }
 
         let decoder = Decoder::new(file).map_err(|error| {
-            return observation_error(format!("could not decompress replay checkpoint: {error}"));
+            return Error::terminal_with_source(
+                OBSERVE_OPERATION,
+                "could not decompress replay checkpoint",
+                error,
+            );
         })?;
 
         let mut bytes = Vec::new();
@@ -136,7 +143,8 @@ pub(super) fn load_checkpoint(
 
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_REPLAY_CHECKPOINT_DECOMPRESSED_BYTES
         {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint exceeds its decompressed size limit",
             ));
         }
@@ -151,7 +159,8 @@ pub(super) fn load_checkpoint(
             || checkpoint.final_event_hash != completion.final_event_hash
             || checkpoint.completion_blake3 != blake3::hash(&completion_bytes).to_hex().to_string()
         {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint does not match exact canonical source bytes",
             ));
         }
@@ -162,7 +171,8 @@ pub(super) fn load_checkpoint(
         // replay fallback; genuine initial/empty absence is established there,
         // never filled with invented positions or accepted as cache authority.
         if checkpoint.event_seq.is_none() || checkpoint.monotonic_ns.is_none() {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint lacks canonical source-position provenance",
             ));
         }
@@ -255,7 +265,7 @@ fn publish_cached_checkpoint(
     }
 
     let directory = path.parent().ok_or_else(|| {
-        return observation_error("checkpoint path has no parent directory");
+        return Error::terminal(OBSERVE_OPERATION, "checkpoint path has no parent directory");
     })?;
 
     ensure_private_cache_directory(&SessionLayout::new(session).derived_cache())?;
@@ -267,7 +277,7 @@ fn publish_cached_checkpoint(
         return Error::InvalidJson {
             path: PathBuf::from("<checkpoint-state>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
     let checkpoint = CheckpointPayload {
@@ -288,7 +298,11 @@ fn publish_cached_checkpoint(
     };
     let bytes = trust::encode(validated, &checkpoint)?;
     let compressed = encode_all(bytes.as_slice(), 3).map_err(|error| {
-        return observation_error(format!("could not compress replay checkpoint: {error}"));
+        return Error::terminal_with_source(
+            OBSERVE_OPERATION,
+            "could not compress replay checkpoint",
+            error,
+        );
     })?;
 
     if u64::try_from(compressed.len()).unwrap_or(u64::MAX) > MAX_REPLAY_CHECKPOINT_BYTES {
@@ -318,7 +332,7 @@ fn checkpoint_path(
         return Error::InvalidJson {
             path: PathBuf::from("<state-point>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -449,7 +463,8 @@ fn replay_cache_entries(directory: &Path) -> Result<Vec<ReplayCacheEntry>> {
                 || metadata.file_type().is_symlink()
                 || metadata.permissions().mode() & 0o077 != 0
             {
-                return Err(observation_error(
+                return Err(Error::terminal(
+                    OBSERVE_OPERATION,
                     "replay checkpoint directory must be a real owner-only directory",
                 ));
             }
@@ -491,13 +506,15 @@ fn replay_cache_entries(directory: &Path) -> Result<Vec<ReplayCacheEntry>> {
         })?;
 
         if !metadata.is_file() {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint cache contains a non-regular member",
             ));
         }
 
         if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(observation_error(
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
                 "replay checkpoint cache contains a non-owner-only member",
             ));
         }

@@ -18,13 +18,7 @@ use crate::cli::{
     },
 };
 use miette::{IntoDiagnostic as _, Result, WrapErr as _};
-use std::{
-    fmt::Write as _,
-    io,
-    mem::take,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{fmt::Write as _, mem::take, path::Path, process::ExitCode};
 use termtrace_engine::{
     analysis::{
         diagnostics::{diagnose_session, explain_session},
@@ -35,7 +29,6 @@ use termtrace_engine::{
         build_session_timeline_page, resolve_session_source_selection,
         visit_session_timeline_while, SourceRange,
     },
-    Error as EngineError,
 };
 use termtrace_media::native_capture::validated_visual_manifests;
 use termtrace_model::{
@@ -150,6 +143,7 @@ fn run_all_timeline(
     range: Option<SourceRange>,
 ) -> Result<ExitCode> {
     let mut total = 0_usize;
+    let mut output_error = None;
 
     visit_session_timeline_while(
         session,
@@ -158,32 +152,16 @@ fn run_all_timeline(
         range,
         |entry| {
             if total >= arguments.page.offset {
-                if arguments.jsonl {
-                    write_json_line(response, &entry).map_err(|source| {
-                        return EngineError::Filesystem {
-                            path: PathBuf::from("<timeline-output>"),
-                            source: io::Error::other(source.to_string()),
-                        };
-                    })?;
+                let written = if arguments.jsonl {
+                    write_json_line(response, &entry)
                 } else {
-                    write_stdout(
-                        response,
-                        format!(
-                            "{}\n",
-                            timeline_text(&entry).map_err(|source| {
-                                return EngineError::Filesystem {
-                                    path: PathBuf::from("<timeline-output>"),
-                                    source: io::Error::other(source.to_string()),
-                                };
-                            })?
-                        ),
-                    )
-                    .map_err(|source| {
-                        return EngineError::Filesystem {
-                            path: PathBuf::from("<timeline-output>"),
-                            source: io::Error::other(source.to_string()),
-                        };
-                    })?;
+                    timeline_text(&entry).and_then(|line| {
+                        return write_stdout(response, format!("{line}\n"));
+                    })
+                };
+                if let Err(error) = written {
+                    output_error = Some(error);
+                    return Ok(false);
                 }
             }
 
@@ -193,6 +171,10 @@ fn run_all_timeline(
         },
     )
     .into_diagnostic()?;
+
+    if let Some(error) = output_error {
+        return Err(error);
+    }
 
     let offset = arguments.page.offset.min(total);
     if offset != 0 {

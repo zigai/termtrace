@@ -226,7 +226,7 @@ impl JsOriginalRecording {
         let request_id = request_id
             .map(|id| return Uuid::parse_str(&id))
             .transpose()
-            .map_err(|error| return host::type_error(format!("invalid request_id: {error}")))?
+            .map_err(|error| return host::type_error_with_context("invalid request_id", &error))?
             .unwrap_or_else(Uuid::now_v7);
         let mut original = self.take()?;
         let request = StopRequest {

@@ -10,7 +10,7 @@ use termtrace_sdk::scenario::{self, run_suite, ScenarioSuiteOptions};
 
 fn scenario_err(error: scenario::Error) -> napi::Error {
     return to_napi_err(termtrace_sdk::Error::InvalidOperation {
-        reason: error.to_string(),
+        reason: "scenario operation failed".to_owned(),
         source: Some(Box::new(error)),
     });
 }

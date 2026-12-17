@@ -69,9 +69,10 @@ impl ToNapiValue for SendResult {
 
 fn byte(value: u32, what: &str) -> napi::Result<u8> {
     return u8::try_from(value).map_err(|error| {
-        return host::range_error(format!(
-            "{what} must fit an unsigned 8-bit integer: {error}"
-        ));
+        return host::range_error_with_context(
+            format_args!("{what} must fit an unsigned 8-bit integer"),
+            &error,
+        );
     });
 }
 
@@ -355,7 +356,10 @@ impl JsPointer {
             if_state: None,
         });
         let lines = i16::try_from(options.lines.unwrap_or(1)).map_err(|error| {
-            return host::range_error(format!("lines must fit a signed 16-bit integer: {error}"));
+            return host::range_error_with_context(
+                "lines must fit a signed 16-bit integer",
+                &error,
+            );
         })?;
         let strict = options.strict.unwrap_or(false);
 

@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::execution::{
     layout::{self, SessionLayout},
     session::{SessionCompletion, SessionManifest},
@@ -18,7 +19,7 @@ pub fn canonical_manifest_bytes(manifest: &SessionManifest) -> Result<Vec<u8>> {
         return Error::InvalidJson {
             path: layout::MANIFEST.into(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     });
 }
@@ -62,14 +63,14 @@ where
         return Error::InvalidJson {
             path: path.clone(),
             json_path: error.path().to_string(),
-            source: error.into_inner(),
+            source: JsonError::new(error.into_inner()),
         };
     })?;
     deserializer.end().map_err(|source| {
         return Error::InvalidJson {
             path,
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 

@@ -1,5 +1,5 @@
 use super::{
-    capture_io::{check_cancelled, external_error},
+    capture_io::check_cancelled,
     process::{owned_command, probe_output, ManagedChild},
     Error, Result,
 };
@@ -16,7 +16,7 @@ use termtrace_process::poll_until;
 
 pub(super) fn require_tools() -> Result<()> {
     if env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Err(external_error(
+        return Err(Error::external(
             "Wayland capture",
             "WAYLAND_DISPLAY is not set",
         ));
@@ -82,7 +82,7 @@ pub(super) fn wait_for_acquisition(
         },
     )?
     .ok_or_else(|| {
-        return external_error(
+        return Error::external(
             "Wayland capture",
             "timed out waiting for portal selection and first frame",
         );
@@ -105,15 +105,11 @@ pub(super) fn validate_completion(staging: &Path, packets: u64) -> Result<u128> 
     })?;
 
     let completion: AcquisitionCompletion = serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path,
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     })?;
 
     if packets == 0 || packets != completion.frames {
-        return Err(external_error(
+        return Err(Error::external(
             "Wayland capture",
             "acquired frame count differs from encoded packet count",
         ));

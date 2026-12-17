@@ -149,7 +149,7 @@ impl WaitAtomOutcome {
 
 impl fmt::Display for SendFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        return write!(f, "send step {} failed: {}", self.step, self.error);
+        return write!(f, "send step {} failed", self.step);
     }
 }
 
@@ -252,7 +252,10 @@ impl Session {
                     return SendFailure {
                         step: 0,
                         request_id: send_request_id,
-                        error: Box::new(client_error(error.to_string())),
+                        error: Box::new(Error::invalid_operation_with_source(
+                            "invalid screen predicate",
+                            error,
+                        )),
                         wait_atom: None,
                     };
                 })?)

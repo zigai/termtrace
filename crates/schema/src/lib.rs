@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     result::Result as StdResult,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::protocol::management::{FailureContext, ManagementFailure};
 use termtrace_model::{
     artifact::sdk::MediaArtifactResult,
@@ -48,16 +49,16 @@ pub enum Error {
         filename: &'static str,
     },
     /// A generated schema could not be encoded as JSON.
-    #[error("failed to serialize generated schema {filename}: {source}")]
+    #[error("failed to serialize generated schema {filename}")]
     Serialize {
         /// Registered repository filename.
         filename: &'static str,
         /// JSON encoding failure.
         #[source]
-        source: serde_json::Error,
+        source: JsonError,
     },
     /// A catalog output path could not be created or written.
-    #[error("failed to write schema path {path}: {source}")]
+    #[error("failed to write schema path {path}")]
     Filesystem {
         /// Path being created or written.
         path: PathBuf,
@@ -466,8 +467,12 @@ pub fn write_all(directory: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
 }
 
 fn generate_typed<T: JsonSchema>(filename: &'static str) -> Result<GeneratedSchema> {
-    let mut value = serde_json::to_value(schema_for!(T))
-        .map_err(|source| return Error::Serialize { filename, source })?;
+    let mut value = serde_json::to_value(schema_for!(T)).map_err(|source| {
+        return Error::Serialize {
+            filename,
+            source: JsonError::new(source),
+        };
+    })?;
     let Some(root) = value.as_object_mut() else {
         return Err(Error::GeneratedRootNotObject { filename });
     };
@@ -478,8 +483,12 @@ fn generate_typed<T: JsonSchema>(filename: &'static str) -> Result<GeneratedSche
         )),
     );
 
-    let mut json = serde_json::to_vec_pretty(&value)
-        .map_err(|source| return Error::Serialize { filename, source })?;
+    let mut json = serde_json::to_vec_pretty(&value).map_err(|source| {
+        return Error::Serialize {
+            filename,
+            source: JsonError::new(source),
+        };
+    })?;
     json.push(b'\n');
 
     return Ok(GeneratedSchema { filename, json });

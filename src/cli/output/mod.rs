@@ -9,6 +9,7 @@ use std::{
     process::ExitCode,
 };
 use termtrace_model::{
+    error::format_error_chain,
     protocol::output_projection::OutputProjectionQuality,
     terminal::{
         analysis::{LastActionDiagnosticsReport, LastActionReport},

@@ -6,7 +6,7 @@ use super::{
     },
     filter_path_value,
     mapping::{read_semantic_frame_spans, write_presentation_map},
-    plan_error,
+    plan_error, plan_error_with_source,
     planning::{materialize_planned_source, validate_planned_source},
     settled::materialize_settled_native,
     validation::{
@@ -167,20 +167,12 @@ pub fn preview(
     write_secure(
         &staging.join("selected-frames.json"),
         &serde_json::to_vec_pretty(&selected_frames).map_err(|source| {
-            return Error::InvalidJson {
-                path: staging.join("selected-frames.json"),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(staging.join("selected-frames.json"), "$", source);
         })?,
     )?;
 
     let normalized = serde_json::to_vec_pretty(plan).map_err(|source| {
-        return Error::InvalidJson {
-            path: staging.join("normalized-plan.json"),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(staging.join("normalized-plan.json"), "$", source);
     })?;
 
     write_secure(&staging.join("normalized-plan.json"), &normalized)?;
@@ -229,11 +221,7 @@ pub fn preview(
         members,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|source| {
-        return Error::InvalidJson {
-            path: staging.join("manifest.json"),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(staging.join("manifest.json"), "$", source);
     })?;
 
     write_secure(&staging.join("manifest.json"), &manifest_bytes)?;
@@ -478,6 +466,7 @@ fn sample_first_frame_background(
         .source_video
         .to_str()
         .ok_or_else(|| return plan_error("FFmpeg source path must be UTF-8"))?;
+
     let output = Command::new("ffmpeg")
         .current_dir(staging)
         .args([
@@ -508,9 +497,10 @@ fn sample_first_frame_background(
         .stderr(Stdio::piped())
         .output()
         .map_err(|source| {
-            return plan_error(format!(
-                "spawn ffmpeg to sample framed video background: {source}"
-            ));
+            return plan_error_with_source(
+                "spawn ffmpeg to sample framed video background",
+                source,
+            );
         })?;
 
     let _removed = fs_err::remove_file(&probe_path);
@@ -897,11 +887,7 @@ fn export_staged(
                 write_secure(
                     &staging.join("output-probe.json"),
                     &serde_json::to_vec_pretty(&output_probe).map_err(|source| {
-                        return Error::InvalidJson {
-                            path: staging.join("output-probe.json"),
-                            json_path: "$".to_owned(),
-                            source,
-                        };
+                        return Error::invalid_json(staging.join("output-probe.json"), "$", source);
                     })?,
                 )?;
                 return Ok(output_probe);
@@ -920,11 +906,7 @@ fn export_staged(
             });
             let normalized_plan = scope.spawn(|| -> Result<()> {
                 let normalized = serde_json::to_vec_pretty(plan).map_err(|source| {
-                    return Error::InvalidJson {
-                        path: staging.join("normalized-plan.json"),
-                        json_path: "$".to_owned(),
-                        source,
-                    };
+                    return Error::invalid_json(staging.join("normalized-plan.json"), "$", source);
                 })?;
 
                 return Ok(write_secure(
@@ -972,11 +954,7 @@ fn export_staged(
         members,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|source| {
-        return Error::InvalidJson {
-            path: staging.join("manifest.json"),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(staging.join("manifest.json"), "$", source);
     })?;
 
     write_secure(&staging.join("manifest.json"), &manifest_bytes)?;

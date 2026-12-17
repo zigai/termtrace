@@ -1,7 +1,7 @@
 //! Thin adapters for shared immutable assertions and owned-session finalization.
 
 use crate::{
-    errors::{query_err, to_py_err, typed, ExpectationMismatchError},
+    errors::{query_err, to_py_err, typed, value_error, ExpectationMismatchError},
     host::{to_python, Arg, Model},
     locator::{PyQueryResult, PyScreenMatch},
     recording::PyRecording,
@@ -67,7 +67,7 @@ fn terminal_error(error: lifecycle::TerminalAssertionError) -> PyErr {
 
 fn profile(value: &str) -> PyResult<core::SnapshotProfile> {
     return serde_json::from_value(serde_json::json!(value))
-        .map_err(|error| PyValueError::new_err(error.to_string()));
+        .map_err(|error| return value_error(&error));
 }
 /// Report a successful positive expectation inside negation with shared diagnostics.
 ///
@@ -75,7 +75,7 @@ fn profile(value: &str) -> PyResult<core::SnapshotProfile> {
 /// Always returns a typed expectation mismatch.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn fail_negation() -> PyResult<()> {
+pub(crate) fn fail_negation() -> PyResult<()> {
     return Err(mismatch(core::negation_mismatch()));
 }
 
@@ -86,7 +86,7 @@ pub fn fail_negation() -> PyResult<()> {
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (frame, profile_name = "text", include_cursor = false, include_modes = false))]
-pub fn normalized_snapshot(
+pub(crate) fn normalized_snapshot(
     frame: &PyFrame,
     profile_name: &str,
     include_cursor: bool,
@@ -108,7 +108,7 @@ pub fn normalized_snapshot(
 /// Rejects invalid/split-wide masks and incomplete cell maps.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn masked_snapshot(
+pub(crate) fn masked_snapshot(
     frame: &PyFrame,
     options: Arg<core::MaskedSnapshotOptions>,
 ) -> PyResult<String> {
@@ -122,7 +122,7 @@ pub fn masked_snapshot(
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (frame, path, profile_name = "text", include_cursor = false, include_modes = false, update = false))]
-pub fn assert_snapshot_file(
+pub(crate) fn assert_snapshot_file(
     py: Python<'_>,
     frame: &PyFrame,
     path: String,
@@ -153,7 +153,7 @@ pub fn assert_snapshot_file(
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (frame, path, options, update = false))]
-pub fn assert_masked_snapshot_file(
+pub(crate) fn assert_masked_snapshot_file(
     py: Python<'_>,
     frame: &PyFrame,
     path: String,
@@ -173,7 +173,7 @@ pub fn assert_masked_snapshot_file(
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_screen_text(frame: &PyFrame, expected: String) -> PyResult<()> {
+pub(crate) fn assert_screen_text(frame: &PyFrame, expected: String) -> PyResult<()> {
     return core::assert_screen_text(&frame.frame, &expected).map_err(assertion);
 }
 
@@ -183,7 +183,7 @@ pub fn assert_screen_text(frame: &PyFrame, expected: String) -> PyResult<()> {
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_cursor(frame: &PyFrame, expected: Arg<CursorState>) -> PyResult<()> {
+pub(crate) fn assert_cursor(frame: &PyFrame, expected: Arg<CursorState>) -> PyResult<()> {
     return core::assert_cursor(&frame.frame, &expected.0).map_err(mismatch);
 }
 
@@ -193,7 +193,7 @@ pub fn assert_cursor(frame: &PyFrame, expected: Arg<CursorState>) -> PyResult<()
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_no_wrapped_rows(frame: &PyFrame) -> PyResult<()> {
+pub(crate) fn assert_no_wrapped_rows(frame: &PyFrame) -> PyResult<()> {
     return core::assert_no_wrapped_rows(&frame.frame).map_err(assertion);
 }
 
@@ -203,7 +203,7 @@ pub fn assert_no_wrapped_rows(frame: &PyFrame) -> PyResult<()> {
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_neutral_region(frame: &PyFrame, region: Arg<ScreenRegion>) -> PyResult<()> {
+pub(crate) fn assert_neutral_region(frame: &PyFrame, region: Arg<ScreenRegion>) -> PyResult<()> {
     return core::assert_neutral_region(&frame.frame, region.0).map_err(assertion);
 }
 
@@ -213,7 +213,7 @@ pub fn assert_neutral_region(frame: &PyFrame, region: Arg<ScreenRegion>) -> PyRe
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_no_presented_transient(frame: &PyFrame) -> PyResult<()> {
+pub(crate) fn assert_no_presented_transient(frame: &PyFrame) -> PyResult<()> {
     return core::assert_no_presented_transient(&frame.frame).map_err(mismatch);
 }
 
@@ -223,7 +223,7 @@ pub fn assert_no_presented_transient(frame: &PyFrame) -> PyResult<()> {
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_exists(result: &PyQueryResult) -> PyResult<()> {
+pub(crate) fn assert_exists(result: &PyQueryResult) -> PyResult<()> {
     return core::assert_exists(&result.inner).map_err(mismatch);
 }
 
@@ -233,7 +233,7 @@ pub fn assert_exists(result: &PyQueryResult) -> PyResult<()> {
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_not_exists(result: &PyQueryResult) -> PyResult<()> {
+pub(crate) fn assert_not_exists(result: &PyQueryResult) -> PyResult<()> {
     return core::assert_not_exists(&result.inner).map_err(mismatch);
 }
 
@@ -243,7 +243,7 @@ pub fn assert_not_exists(result: &PyQueryResult) -> PyResult<()> {
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_count(result: &PyQueryResult, expected: usize) -> PyResult<()> {
+pub(crate) fn assert_count(result: &PyQueryResult, expected: usize) -> PyResult<()> {
     return core::assert_count(&result.inner, expected).map_err(mismatch);
 }
 
@@ -253,7 +253,7 @@ pub fn assert_count(result: &PyQueryResult, expected: usize) -> PyResult<()> {
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_match_text(selected: &PyScreenMatch, expected: String) -> PyResult<()> {
+pub(crate) fn assert_match_text(selected: &PyScreenMatch, expected: String) -> PyResult<()> {
     return core::assert_match_text(&selected.inner, &expected).map_err(mismatch);
 }
 
@@ -263,7 +263,10 @@ pub fn assert_match_text(selected: &PyScreenMatch, expected: String) -> PyResult
 /// Raises only expectation mismatches or non-negatable validation/query errors.
 #[gen_stub_pyfunction]
 #[pyfunction]
-pub fn assert_match_style(selected: &PyScreenMatch, expected: Arg<StyleFilter>) -> PyResult<()> {
+pub(crate) fn assert_match_style(
+    selected: &PyScreenMatch,
+    expected: Arg<StyleFilter>,
+) -> PyResult<()> {
     return core::assert_match_style(&selected.inner, &expected.0).map_err(assertion);
 }
 
@@ -274,7 +277,7 @@ pub fn assert_match_style(selected: &PyScreenMatch, expected: Arg<StyleFilter>) 
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (recordings, root, outcome, policy, timeout_secs = None, retain_request = None))]
-pub fn finalize_recordings(
+pub(crate) fn finalize_recordings(
     py: Python<'_>,
     recordings: Vec<PyRecording>,
     root: String,
@@ -351,7 +354,7 @@ pub fn finalize_recordings(
 ///
 /// # Errors
 /// Propagates module registration failures.
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fail_negation, m)?)?;
     m.add_function(wrap_pyfunction!(normalized_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(masked_snapshot, m)?)?;

@@ -465,11 +465,7 @@ fn unix_now_ns() -> Result<u128> {
 
 fn encode_json(path: &Path, value: &impl serde::Serialize) -> Result<Vec<u8>> {
     return serde_json::to_vec(value).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     });
 }
 

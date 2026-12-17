@@ -3,7 +3,7 @@
 use super::{
     model::TerminalGeometry,
     presentation::LiveTerminal,
-    support::{control_rejected, finish_with_cleanup, terminal_error, validate_control_input},
+    support::{control_rejected, finish_with_cleanup, validate_control_input},
 };
 use crate::{Error, Result};
 use portable_pty::MasterPty;
@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use termtrace_evidence::event_log::EventLogWriter;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::{
     execution::event::{Event, InputDescriptor, InputKind, InputSource, OperationStatus},
     protocol::{
@@ -231,7 +232,7 @@ fn apply_intent(
         Ok(result_event_seq) => result_event_seq,
         Err(cleanup) => {
             return finish_with_cleanup(
-                Err(terminal_error("write PTY input", error.to_string())),
+                Err(Error::terminal_failed("write PTY input", error)),
                 Err(Error::from(cleanup)),
             );
         }
@@ -295,7 +296,7 @@ impl InputSequenceExecution {
         live: &mut LiveTerminal,
     ) -> Result<Option<ActionInputResult>> {
         let source_atom = self.atoms.get(self.next_atom_index).ok_or_else(|| {
-            return terminal_error(
+            return Error::terminal(
                 "advance input sequence",
                 "next atom index is outside the validated sequence",
             );
@@ -328,7 +329,8 @@ impl InputSequenceExecution {
                     last_result_event_seq: self
                         .last_result_event_seq
                         .unwrap_or_else(|| return event_log.next_seq()),
-                    reason: format!("atom encoding failed before PTY delivery: {error}"),
+                    reason: "atom encoding failed before PTY delivery".into(),
+                    source: Some(Box::new(error)),
                 });
             }
             Err(error) => return Err(error),
@@ -368,7 +370,8 @@ impl InputSequenceExecution {
                     failed_atom_bytes_written: bytes_written,
                     first_intent_event_seq: self.first_intent_event_seq.unwrap_or(intent_event_seq),
                     last_result_event_seq: result_event_seq,
-                    reason,
+                    reason: reason.into_boxed_str(),
+                    source: None,
                 });
             }
             Err(error) => return Err(error),
@@ -435,7 +438,8 @@ impl InputSequenceExecution {
             last_result_event_seq: self
                 .last_result_event_seq
                 .unwrap_or_else(|| return event_log.next_seq()),
-            reason: reason.to_owned(),
+            reason: reason.into(),
+            source: None,
         };
 
         return (
@@ -522,7 +526,7 @@ fn prepare_input_sequence_atom<'data>(
         } => prepare_bytes(data.as_bytes(), *input_kind, live),
         InputSequenceAtom::Key { key, modifiers, .. } => {
             prepare_key(*key, *modifiers, live, |error| {
-                return control_rejected("key_encoding_failed", &error.to_string());
+                return control_rejected("key_encoding_failed", &format_error_chain(&error));
             })
         }
         InputSequenceAtom::Paste { data, .. } => prepare_paste(data.as_bytes(), live),
@@ -619,7 +623,7 @@ pub(super) fn prepare_paste(
 
 pub(super) fn mode_hash(modes: &ModeState, operation: &'static str) -> Result<String> {
     let mode_bytes = serde_json::to_vec(modes).map_err(|error| {
-        return terminal_error(operation, error.to_string());
+        return Error::terminal_failed(operation, error);
     })?;
 
     return Ok(blake3::hash(&mode_bytes).to_hex().to_string());
@@ -662,7 +666,7 @@ pub(super) fn apply_resize(
         return result_write;
     };
     return finish_with_cleanup(
-        Err(terminal_error("resize child PTY", error.to_string())),
+        Err(Error::terminal_failed("resize child PTY", error)),
         result_write,
     );
 }

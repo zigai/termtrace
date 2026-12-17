@@ -1,5 +1,5 @@
 use super::{
-    capture_io::{external_error, read_json, status_error_with_logs},
+    capture_io::{read_json, status_error_with_logs},
     Error, Result,
 };
 use crate::helper_protocol::{flag, geometry_probe, playback};
@@ -70,20 +70,20 @@ fn drain_pipe(pipe: &mut impl Read, bytes: &mut Vec<u8>, limit: usize, name: &st
             Ok(0) => return Ok(()),
             Ok(count) => {
                 if count > limit.saturating_sub(bytes.len()) {
-                    return Err(external_error(
+                    return Err(Error::external(
                         name,
                         format!("probe output exceeded {limit} bytes"),
                     ));
                 }
 
                 let chunk = buffer.get(..count).ok_or_else(|| {
-                    return external_error(name, "pipe returned an invalid byte count");
+                    return Error::external(name, "pipe returned an invalid byte count");
                 })?;
                 bytes.extend_from_slice(chunk);
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(external_error(name, error)),
+            Err(error) => return Err(Error::external_with_source(name, error)),
         }
     }
 }
@@ -110,7 +110,7 @@ pub(super) fn probe_output_with_check(
 
         return process.try_wait();
     })?
-    .ok_or_else(|| return external_error(name, "timed out while waiting for probe exit"))?;
+    .ok_or_else(|| return Error::external(name, "timed out while waiting for probe exit"))?;
 
     if !status.success() {
         return Err(process.failure(status));
@@ -119,7 +119,7 @@ pub(super) fn probe_output_with_check(
     let output = process
         .output
         .take()
-        .ok_or_else(|| return external_error(name, "probe output pipes are unavailable"))?;
+        .ok_or_else(|| return Error::external(name, "probe output pipes are unavailable"))?;
     return Ok(output.stdout_bytes);
 }
 
@@ -391,7 +391,7 @@ pub(super) fn spawn_ghostty(
 /// Launch the explicit helper supervisor without interpolating executable arguments.
 pub(super) fn owned_command(helper: &Path, program: &str) -> Result<Command> {
     return owned::command(helper, program)
-        .map_err(|error| return external_error("native process identity", error));
+        .map_err(|error| return Error::external_with_source("native process identity", error));
 }
 
 impl DisplayLease {
@@ -419,10 +419,10 @@ impl DisplayLease {
             });
         }
 
-        return Err(Error::ExternalCommand {
-            operation: "Xvfb".to_owned(),
-            reason: "no private display number is available".to_owned(),
-        });
+        return Err(Error::external(
+            "Xvfb",
+            "no private display number is available",
+        ));
     }
 
     pub(super) fn socket(&self) -> PathBuf {
@@ -434,18 +434,18 @@ impl DisplayLease {
 fn bind_display_lease(number: u16) -> Result<Option<UnixListener>> {
     let name = format!("termtrace-X{number}");
     let address = SocketAddr::from_abstract_name(name.as_bytes())
-        .map_err(|error| return external_error("display lease", error))?;
+        .map_err(|error| return Error::external_with_source("display lease", error))?;
 
     return match UnixListener::bind_addr(&address) {
         Ok(socket) => Ok(Some(socket)),
         Err(error) if error.kind() == ErrorKind::AddrInUse => Ok(None),
-        Err(error) => Err(external_error("display lease", error)),
+        Err(error) => Err(Error::external_with_source("display lease", error)),
     };
 }
 
 #[cfg(not(target_os = "linux"))]
 fn bind_display_lease(_number: u16) -> Result<Option<UnixListener>> {
-    return Err(external_error(
+    return Err(Error::external(
         "display lease",
         "native capture requires Linux",
     ));
@@ -458,8 +458,8 @@ impl ManagedChild {
 
     /// Own a process group while preserving the caller's file-backed output streams.
     pub(super) fn spawn_logged(name: &'static str, command: &mut Command) -> Result<Self> {
-        let child =
-            SupervisedChild::spawn(command).map_err(|error| return external_error(name, error))?;
+        let child = SupervisedChild::spawn(command)
+            .map_err(|error| return Error::external_with_source(name, error))?;
 
         return Ok(Self {
             name,
@@ -474,20 +474,21 @@ impl ManagedChild {
         let child = managed
             .child
             .as_mut()
-            .ok_or_else(|| return external_error(name, "managed child is unavailable"))?
+            .ok_or_else(|| return Error::external(name, "managed child is unavailable"))?
             .child_mut();
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| return external_error(name, "probe stdout pipe is unavailable"))?;
+            .ok_or_else(|| return Error::external(name, "probe stdout pipe is unavailable"))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| return external_error(name, "probe stderr pipe is unavailable"))?;
+            .ok_or_else(|| return Error::external(name, "probe stderr pipe is unavailable"))?;
+
         fcntl(&stdout, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
-            .map_err(|error| return external_error(name, error))?;
+            .map_err(|error| return Error::external_with_source(name, error))?;
         fcntl(&stderr, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
-            .map_err(|error| return external_error(name, error))?;
+            .map_err(|error| return Error::external_with_source(name, error))?;
 
         managed.output = Some(ProbeOutput {
             stdout,
@@ -508,13 +509,10 @@ impl ManagedChild {
             .child
             .as_mut()
             .ok_or_else(|| {
-                return Error::ExternalCommand {
-                    operation: self.name.to_owned(),
-                    reason: "managed child is unavailable".to_owned(),
-                };
+                return Error::external(self.name, "managed child is unavailable");
             })?
             .try_wait()
-            .map_err(|error| return external_error(self.name, error))?;
+            .map_err(|error| return Error::external_with_source(self.name, error))?;
 
         if status.is_some()
             && let Some(output) = self.output.as_mut()
@@ -535,9 +533,9 @@ impl ManagedChild {
 
         let detail = detail.trim();
         if detail.is_empty() {
-            return external_error(self.name, format!("exited with {status}"));
+            return Error::external(self.name, format!("exited with {status}"));
         }
-        return external_error(self.name, format!("exited with {status}: {detail}"));
+        return Error::external(self.name, format!("exited with {status}: {detail}"));
     }
 
     pub(super) fn check_running(&mut self) -> Result<()> {
@@ -644,7 +642,7 @@ pub(super) fn wait_while_running<T>(
         }
         return Ok(None);
     })?;
-    return value.ok_or_else(|| return external_error(process.name, timed_out));
+    return value.ok_or_else(|| return Error::external(process.name, timed_out));
 }
 
 fn timed_out_after(timeout: Duration) -> String {
@@ -659,7 +657,9 @@ pub(super) fn wait_for_success(
     let status = poll_until(Instant::now() + timeout, HANDSHAKE_POLL_INTERVAL, || {
         return process.try_wait();
     })?
-    .ok_or_else(|| return external_error(process.name, "timed out while waiting for clean exit"))?;
+    .ok_or_else(|| {
+        return Error::external(process.name, "timed out while waiting for clean exit");
+    })?;
 
     process.terminate();
 
@@ -675,21 +675,15 @@ pub(super) fn stop_ffmpeg(
     staging: &Path,
 ) -> Result<()> {
     let child = process.child.as_mut().ok_or_else(|| {
-        return Error::ExternalCommand {
-            operation: process.name.to_owned(),
-            reason: "managed child is unavailable".to_owned(),
-        };
+        return Error::external(process.name, "managed child is unavailable");
     })?;
     let stdin = child.child_mut().stdin.as_mut().ok_or_else(|| {
-        return Error::ExternalCommand {
-            operation: process.name.to_owned(),
-            reason: "standard-input control pipe is unavailable".to_owned(),
-        };
+        return Error::external(process.name, "standard-input control pipe is unavailable");
     })?;
     if let Err(error) = stdin.write_all(b"q\n")
         && error.kind() != ErrorKind::BrokenPipe
     {
-        return Err(external_error(process.name, error));
+        return Err(Error::external_with_source(process.name, error));
     }
     return wait_for_success(process, timeout, staging);
 }
@@ -768,7 +762,11 @@ mod ownership_tests {
         let result = stop_ffmpeg(&mut child, Duration::from_secs(2), directory.path());
 
         match result {
-            Err(Error::ExternalCommand { operation, reason }) => {
+            Err(Error::ExternalCommand {
+                operation,
+                reason: Some(reason),
+                ..
+            }) => {
                 assert_eq!(operation, "test ffmpeg exit");
                 assert!(
                     reason.contains("42"),

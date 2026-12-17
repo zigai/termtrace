@@ -1,7 +1,7 @@
 use super::{
     action, actor_boundaries, control_rejected, encode_all, presented_state_hash,
-    project_screen_frame_with_state_hash, reaction_window, terminal_error, viewport_text,
-    ActionPostcondition, ActionPostconditionResult, ActorBoundaries, ByteString, CaptureQuality,
+    project_screen_frame_with_state_hash, reaction_window, viewport_text, ActionPostcondition,
+    ActionPostconditionResult, ActorBoundaries, ByteString, CaptureQuality,
     CompiledScreenPredicate, ControlCommand, ControlPayload, Duration, Error, EventLogWriter,
     Instant, LiveTerminal, Result, ScreenFrame, ScreenFrameSource, ScreenPostconditionQuality,
     ScreenProjectionRequest, SessionActor, StableCaptureQuality, Uuid,
@@ -16,9 +16,9 @@ use termtrace_model::terminal::state::SemanticState;
 
 fn system_monotonic_ns() -> Result<u64> {
     let time = clock_gettime(ClockId::CLOCK_MONOTONIC)
-        .map_err(|error| return terminal_error("sample monotonic clock", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("sample monotonic clock", error))?;
     return u64::try_from(i128::from(time.tv_sec()) * 1_000_000_000 + i128::from(time.tv_nsec()))
-        .map_err(|error| return terminal_error("represent monotonic clock", error.to_string()));
+        .map_err(|error| return Error::terminal_failed("represent monotonic clock", error));
 }
 
 fn sample_clock(event_log: &EventLogWriter) -> Result<ClockSample> {
@@ -27,7 +27,7 @@ fn sample_clock(event_log: &EventLogWriter) -> Result<ClockSample> {
     let after = system_monotonic_ns()?;
     let width = after
         .checked_sub(before)
-        .ok_or_else(|| return terminal_error("sample monotonic clock", "clock moved backwards"))?;
+        .ok_or_else(|| return Error::terminal("sample monotonic clock", "clock moved backwards"))?;
 
     return Ok(ClockSample {
         session_monotonic_ns,
@@ -115,7 +115,7 @@ pub(super) fn admitted_postcondition(
             timeout_ns: *timeout_ns,
             stable_for_ns: *stable_for_ns,
         }),
-        (ActionPostcondition::Screen { .. }, None) => Err(terminal_error(
+        (ActionPostcondition::Screen { .. }, None) => Err(Error::terminal(
             "admit action postcondition",
             "validated screen postcondition has no compiled predicate",
         )),
@@ -414,9 +414,9 @@ impl SessionActor<'_> {
                 let encoded = match serde_json::to_vec(&self.live.presented) {
                     Ok(encoded) => encoded,
                     Err(error) => {
-                        return Some(Err(terminal_error(
+                        return Some(Err(Error::terminal_failed(
                             "serialize presented state",
-                            error.to_string(),
+                            error,
                         )));
                     }
                 };
@@ -424,9 +424,9 @@ impl SessionActor<'_> {
                 let compressed = match encode_all(encoded.as_slice(), 3) {
                     Ok(compressed) => compressed,
                     Err(error) => {
-                        return Some(Err(terminal_error(
+                        return Some(Err(Error::terminal_failed(
                             "compress presented state",
-                            error.to_string(),
+                            error,
                         )));
                     }
                 };

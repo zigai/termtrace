@@ -2,6 +2,7 @@
 
 use crate::Error;
 use std::path::PathBuf;
+use termtrace_model::error::JsonError;
 pub use termtrace_model::terminal::replay::{
     CollectedReplay, IndexOptions, IndexOutcome, ReplayArtifacts, ReplayManifest, RowDiff,
     SemanticReplayCheckpoint, SourceRange, StateDelta, StateIndexEntry, StateInspection,
@@ -65,7 +66,7 @@ fn json_error(path: PathBuf, source: serde_json::Error) -> Error {
     return Error::InvalidJson {
         path,
         json_path: "$".to_owned(),
-        source,
+        source: JsonError::new(source),
     };
 }
 

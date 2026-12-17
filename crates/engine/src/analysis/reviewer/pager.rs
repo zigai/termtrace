@@ -1,13 +1,12 @@
 //! Bounded, cancellable exact semantic pages for the interactive reviewer.
 
-use super::review_error;
 use crate::{
     observation::state_text,
     replay::{
         trust::{check_cancelled, ValidatedSession},
         visit_validated_states_while, DerivedIndex, ReplaySeed, ReplayStop,
     },
-    Result,
+    Error, Result,
 };
 use std::{
     collections::VecDeque,
@@ -209,7 +208,7 @@ pub fn load_review_page(
 
     let selected = target.or_else(|| return entries.back().map(|entry| return entry.state_id));
     let Some(selected) = selected else {
-        return Err(review_error(
+        return Err(Error::invalid_replay(
             "completed session contains no semantic states",
         ));
     };
@@ -218,7 +217,7 @@ pub fn load_review_page(
         .iter()
         .any(|entry| return entry.state_id == selected)
     {
-        return Err(review_error(format!(
+        return Err(Error::invalid_replay(format!(
             "review state {selected} does not exist"
         )));
     }
@@ -559,7 +558,7 @@ fn page_entries(visited: &[&PageCandidate], target: Option<u64>) -> Result<VecDe
 
         let bytes = candidate.bytes;
         if bytes > MAX_PAGE_TEXT_BYTES {
-            return Err(review_error(
+            return Err(Error::invalid_replay(
                 "one semantic reviewer viewport exceeds the 16 MiB page budget",
             ));
         }
@@ -605,7 +604,7 @@ fn event_target(
     let mut matches = 0_u64;
     while let Some(record) = cursor.next_record()? {
         if cancelled.load(Ordering::Relaxed) {
-            return Err(review_error("review event query cancelled"));
+            return Err(Error::invalid_replay("review event query cancelled"));
         }
 
         match query {
@@ -641,7 +640,7 @@ fn event_target(
                 }
             }
             _ => {
-                return Err(review_error(
+                return Err(Error::invalid_replay(
                     "review event query requires an event selector",
                 ));
             }
@@ -651,7 +650,7 @@ fn event_target(
     if let ReviewQuery::Marker(label) = query
         && matches != 1
     {
-        return Err(review_error(format!(
+        return Err(Error::invalid_replay(format!(
             "review marker `{label}` must occur exactly once, found {matches}"
         )));
     }

@@ -1,5 +1,6 @@
 use super::{
-    filter_path_value, mapping::mapped_source_frame, plan_error, validation::validate_ass_resource,
+    filter_path_value, mapping::mapped_source_frame, plan_error, plan_error_with_source,
+    validation::validate_ass_resource,
 };
 use crate::{tool_probe::cached_probe, Error, Result};
 use std::{
@@ -537,7 +538,7 @@ fn ensure_presentation_font(staging: &Path) -> Result<()> {
 
     let font = fonts.join("JetBrainsMono-Regular.ttf");
     let font_bytes = semantic_font_set()
-        .map_err(|error| return plan_error(format!("load presentation font: {error}")))?
+        .map_err(|error| return plan_error_with_source("load presentation font", error))?
         .regular_face_bytes();
 
     if font.exists() {
@@ -917,11 +918,7 @@ pub(super) fn probe_delivery_video(staging: &Path) -> Result<serde_json::Value> 
     }
 
     let value = serde_json::from_slice(&output.stdout).map_err(|source| {
-        return Error::InvalidJson {
-            path: staging.join("output-probe.json"),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(staging.join("output-probe.json"), "$", source);
     })?;
     return Ok(value);
 }
@@ -1080,12 +1077,6 @@ pub(super) fn probe_video_file(
             source,
         };
     })?;
-
-    return serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path,
-            json_path: "$".into(),
-            source,
-        };
-    });
+    return serde_json::from_slice(&bytes)
+        .map_err(|source| return Error::invalid_json(path, "$", source));
 }

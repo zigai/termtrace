@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::{
         layout::SessionLayout,
@@ -252,13 +253,14 @@ where
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONTROL_MESSAGE_BYTES {
         return Err(Error::InvalidProtocol {
             reason: format!("`{}` exceeds the client transport limit", path.display()),
+            source: None,
         });
     }
     return serde_json::from_slice(&bytes).map_err(|source| {
         return Error::InvalidJson {
             path: PathBuf::from(path),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     });
 }

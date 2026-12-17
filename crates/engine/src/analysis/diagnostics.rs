@@ -21,6 +21,7 @@ use std::{
 pub(crate) use stream::diagnose_session_before;
 pub use stream::{diagnose_session, diagnose_snapshot};
 use termtrace_evidence::event_log::EventLog;
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::visual::{VideoMapEntry, VisualManifest},
     execution::event::{Event, EventRecord},
@@ -43,13 +44,6 @@ const MAX_REPORTED_UNKNOWN_SEQUENCES: usize = 4;
 // Long sessions can repeat one finding per state, so reports list a bounded sample.
 const MAX_LISTED_FINDINGS_PER_CODE: u64 = 100;
 const MAX_LISTED_IDS: usize = 100;
-
-fn analysis_error(reason: impl Into<String>) -> Error {
-    return Error::InvalidReplay {
-        reason: reason.into(),
-        source: None,
-    };
-}
 
 /// A native manifest whose source binding was validated by its owning media layer.
 #[derive(Clone, Debug)]
@@ -79,7 +73,7 @@ impl ValidatedVisualManifest {
                 .components()
                 .any(|component| return !matches!(component, Component::Normal(_)))
         {
-            return Err(analysis_error(
+            return Err(Error::invalid_replay(
                 "native correlation manifest path must be a non-empty relative path",
             ));
         }
@@ -114,7 +108,7 @@ impl ValidatedVisualManifest {
             || self.manifest.endpoint_event_seq != canonical.event_seq
             || self.manifest.endpoint_event_byte_offset != canonical.event_byte_offset
         {
-            return Err(analysis_error(
+            return Err(Error::invalid_replay(
                 "native screenshot does not match the selected canonical endpoint",
             ));
         }
@@ -634,7 +628,7 @@ pub fn explain(log: &EventLog, target: StatePoint, context_events: u64) -> Resul
                 return Error::InvalidJson {
                     path: PathBuf::from("<event-log-header>"),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
 

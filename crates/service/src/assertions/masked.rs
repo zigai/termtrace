@@ -5,6 +5,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use termtrace_model::error::JsonError;
 use termtrace_model::terminal::screen::{MAX_SCREEN_FRAME_CELLS, SCREEN_FRAME_VERSION};
 
 /// Options for the separate version-one cells comparison format.
@@ -255,6 +256,6 @@ pub fn masked_snapshot(
     }
 
     return serde_json::to_string_pretty(&value)
-        .map_err(ScreenFrameError::serialization)
+        .map_err(|error| return ScreenFrameError::serialization(JsonError::new(error)))
         .map_err(AssertionError::Snapshot);
 }

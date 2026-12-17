@@ -1,7 +1,7 @@
 use super::*;
 use super::{tar::extract_archive, verify::read_bounded_regular_file};
 use crate::storage::artifact::create_private_directory;
-use std::{io, path::Path};
+use std::{error::Error as StdError, io, path::Path};
 use tar_archive::{Builder, EntryType, Header};
 use tempfile::TempDir;
 use zstd::stream::encode_all;
@@ -167,7 +167,10 @@ fn archive_rejects_nonzero_member_padding() {
     create_private_directory(&destination).expect("extraction directory");
     let error = extract_archive(&archive, &destination)
         .expect_err("nonzero member padding must be rejected");
-    assert!(error.to_string().contains("nonzero padding"));
+    let source = error
+        .source()
+        .expect("nonzero member padding error must preserve its io source");
+    assert!(source.to_string().contains("nonzero padding"));
 }
 
 fn write_compressed_tar(path: &Path, tar_bytes: &[u8]) {

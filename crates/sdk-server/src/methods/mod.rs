@@ -24,6 +24,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use termtrace_model::error::format_error_chain;
 
 pub(crate) const INITIALIZE: &str = "initialize";
 
@@ -50,12 +51,14 @@ fn method<P, R>(
     R: Serialize + JsonSchema + 'static,
 {
     let invoke = move |context: &Call<'_>, params: &RawValue, id: &Value| {
-        let params: P = serde_json::from_str(params.get())
-            .map_err(|error| return Failure::invalid_params(format!("{name}: {error}")))?;
+        let params: P = serde_json::from_str(params.get()).map_err(|error| {
+            return Failure::invalid_params(format!("{name}: {}", format_error_chain(&error)));
+        })?;
         let result = call(context, params)?;
 
-        return protocol::encode(id, &result)
-            .map_err(|error| return Failure::internal(format!("{name}: {error}")));
+        return protocol::encode(id, &result).map_err(|error| {
+            return Failure::internal(format!("{name}: {}", format_error_chain(&error)));
+        });
     };
     let entry = Entry {
         description,

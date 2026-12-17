@@ -15,6 +15,7 @@ use std::{
 use termtrace_control::read_completed;
 use termtrace_evidence::session::{manifest_hash, read_manifest};
 use termtrace_media::native_capture::verify_original_capture;
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::original::OriginalCaptureState,
     execution::{environment::EnvironmentSpec, layout::SessionLayout, session::SessionLineage},
@@ -73,7 +74,7 @@ impl RegistryService {
                 return Error::InvalidJson {
                     path: "<restart-options>".into(),
                     json_path: "$".into(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })
             .map_err(admission)?;
@@ -84,7 +85,7 @@ impl RegistryService {
                 return Error::InvalidJson {
                     path: "<environment-spec-stdin>".into(),
                     json_path: "$".into(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })
             .map_err(admission)?;
@@ -138,7 +139,7 @@ impl RegistryService {
                 return Error::InvalidJson {
                     path: "<environment-spec-stdin>".into(),
                     json_path: "$".into(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
 
@@ -237,7 +238,15 @@ impl RegistryService {
 
             facts.phase = RestartFailurePhase::SuccessorAllocated;
             let orphan = |reason: String| {
-                return Error::RecorderStartup { reason: format!("{reason}; alias may have changed concurrently; recoverable orphan: {}; stdout log: {}; stderr log: {}", paths.session.display(), paths.stdout_log.display(), paths.stderr_log.display()) };
+                return Error::RecorderStartup {
+                    reason: format!(
+                        "{reason}; alias may have changed concurrently; recoverable orphan: {}; stdout log: {}; stderr log: {}",
+                        paths.session.display(),
+                        paths.stdout_log.display(),
+                        paths.stderr_log.display()
+                    ),
+                    source: None,
+                };
             };
 
             let args = arguments(&predecessor, &paths.session)?;
@@ -325,9 +334,10 @@ fn await_published_capture(predecessor: &Path, deadline: Instant) -> Result<()> 
 
                 return verify_original_capture(predecessor, &completion, &capture).map_err(
                     |error| {
-                        return client_error(format!(
-                            "predecessor original capture does not verify: {error}"
-                        ));
+                        return Error::InvalidOperation {
+                            reason: "predecessor original capture does not verify".to_owned(),
+                            source: Some(Box::new(error)),
+                        };
                     },
                 );
             }

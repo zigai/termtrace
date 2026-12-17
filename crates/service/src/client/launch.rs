@@ -188,19 +188,19 @@ impl LaunchSpec {
 
         validate_visual_profile(self.visual_profile.as_ref())?;
 
-        return self
-            .environment
-            .validate()
-            .map_err(|source| return client_error(source.to_string()));
+        return self.environment.validate().map_err(|source| {
+            return Error::invalid_operation_with_source("invalid launch environment", source);
+        });
     }
 }
 
 pub(crate) fn validate_visual_profile(profile: Option<&VisualProfile>) -> Result<()> {
     if let Some(profile) = profile {
-        profile.normalized().map_err(|error| {
+        profile.normalized().map_err(|source| {
             return Error::Engine(termtrace_engine::Error::VisualProfile {
                 failure: VisualProfileFailure::InvalidVisualProfile,
-                reason: error.to_string(),
+                reason: "normalize profile".to_owned(),
+                source: Some(Box::new(source)),
             });
         })?;
     }

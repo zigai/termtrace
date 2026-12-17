@@ -680,8 +680,12 @@ impl ScreenshotInput {
         }
 
         if let Some(frame) = self.frame {
-            let json = serde_json::to_string(&frame)
-                .map_err(|error| return format!("serialize frame settings: {error}"))?;
+            let json = serde_json::to_string(&frame).map_err(|error| {
+                return format!(
+                    "serialize frame settings: {}",
+                    super::format_error_chain(&error)
+                );
+            })?;
             push_value(&mut arguments, "--frame-settings", &json);
         }
 
@@ -736,8 +740,12 @@ impl FrameInput {
         }
 
         if let Some(settings) = self.settings {
-            let json = serde_json::to_string(&settings)
-                .map_err(|error| return format!("serialize frame settings: {error}"))?;
+            let json = serde_json::to_string(&settings).map_err(|error| {
+                return format!(
+                    "serialize frame settings: {}",
+                    super::format_error_chain(&error)
+                );
+            })?;
             push_value(&mut arguments, "--frame-settings", &json);
         }
 
@@ -856,8 +864,12 @@ impl CompareInput {
         }
 
         if let Some(frame) = self.frame {
-            let json = serde_json::to_string(&frame)
-                .map_err(|error| return format!("serialize frame settings: {error}"))?;
+            let json = serde_json::to_string(&frame).map_err(|error| {
+                return format!(
+                    "serialize frame settings: {}",
+                    super::format_error_chain(&error)
+                );
+            })?;
             push_value(&mut arguments, "--frame-settings", &json);
         }
 
@@ -954,9 +966,12 @@ fn environment_spec(variables: BTreeMap<String, String>) -> Result<Option<NamedT
         ..EnvironmentSpec::default()
     };
 
-    let mut file = NamedTempFile::new().map_err(|error| return error.to_string())?;
-    serde_json::to_writer(&mut file, &spec).map_err(|error| return error.to_string())?;
-    file.flush().map_err(|error| return error.to_string())?;
+    let mut file =
+        NamedTempFile::new().map_err(|error| return super::format_error_chain(&error))?;
+    serde_json::to_writer(&mut file, &spec)
+        .map_err(|error| return super::format_error_chain(&error))?;
+    file.flush()
+        .map_err(|error| return super::format_error_chain(&error))?;
 
     return Ok(Some(file));
 }

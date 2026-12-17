@@ -15,6 +15,7 @@ use crate::{
 };
 use std::{fs, path::Path};
 use termtrace_model::{
+    error::format_error_chain,
     execution::layout::SessionLayout,
     execution::receipt::EvidenceReceiptPayload,
     execution::session::{
@@ -69,7 +70,7 @@ pub fn verify_session_with_trust(
             finding(
                 &mut report,
                 "session_manifest_unreadable",
-                error.to_string(),
+                format_error_chain(&error),
             );
             return report;
         }
@@ -80,14 +81,22 @@ pub fn verify_session_with_trust(
     let manifest = match read_manifest(session_directory) {
         Ok(manifest) => manifest,
         Err(error) => {
-            finding(&mut report, "session_manifest_invalid", error.to_string());
+            finding(
+                &mut report,
+                "session_manifest_invalid",
+                format_error_chain(&error),
+            );
             return report;
         }
     };
     report.session_id = Some(manifest.session_id);
 
     if let Err(error) = validate_manifest(&manifest) {
-        finding(&mut report, "session_format_unsupported", error.to_string());
+        finding(
+            &mut report,
+            "session_format_unsupported",
+            format_error_chain(&error),
+        );
         return report;
     }
 
@@ -109,7 +118,7 @@ pub fn verify_session_with_trust(
     }) {
         Ok(log) => log,
         Err(error) => {
-            finding(&mut report, "event_log_invalid", error.to_string());
+            finding(&mut report, "event_log_invalid", format_error_chain(&error));
             return report;
         }
     };
@@ -128,7 +137,7 @@ pub fn verify_session_with_trust(
             finding(
                 &mut report,
                 "completion_invalid_or_missing",
-                error.to_string(),
+                format_error_chain(&error),
             );
             return report;
         }
@@ -138,7 +147,7 @@ pub fn verify_session_with_trust(
         finding(
             &mut report,
             "completion_format_unsupported",
-            error.to_string(),
+            format_error_chain(&error),
         );
         return report;
     }
@@ -156,7 +165,7 @@ pub fn verify_session_with_trust(
         &completion,
     ) {
         let code = content_finding_code(error.kind);
-        finding(&mut report, code, error.error.to_string());
+        finding(&mut report, code, format_error_chain(&error.error));
         return report;
     }
 
@@ -167,7 +176,11 @@ pub fn verify_session_with_trust(
     ) {
         Ok(count) => report.artifact_roots_verified = count,
         Err(error) => {
-            finding(&mut report, "artifact_integrity_invalid", error.to_string());
+            finding(
+                &mut report,
+                "artifact_integrity_invalid",
+                format_error_chain(&error),
+            );
             return report;
         }
     }
@@ -191,7 +204,7 @@ pub fn verify_session_with_trust(
             }
             Err(error) => {
                 report.mutation_journal_status = MutationJournalStatus::Invalid;
-                report.mutation_journal_error = Some(error.to_string());
+                report.mutation_journal_error = Some(format_error_chain(&error));
                 if matches!(
                     level,
                     VerificationLevel::DurabilityRecord | VerificationLevel::Signature
@@ -240,7 +253,11 @@ fn verify_signature(
     let expected = match expected_receipt_payload(session, completion, &receipt_path) {
         Ok(payload) => payload,
         Err(error) => {
-            finding(report, "signature_receipt_invalid", error.to_string());
+            finding(
+                report,
+                "signature_receipt_invalid",
+                format_error_chain(&error),
+            );
 
             return;
         }
@@ -278,7 +295,11 @@ fn verify_signature(
                 report.valid = true;
             }
         }
-        Err(error) => finding(report, "signature_receipt_invalid", error.to_string()),
+        Err(error) => finding(
+            report,
+            "signature_receipt_invalid",
+            format_error_chain(&error),
+        ),
     }
 }
 
@@ -288,10 +309,7 @@ fn expected_receipt_payload(
     receipt_path: &Path,
 ) -> Result<EvidenceReceiptPayload, Error> {
     let receipt = read_receipt(receipt_path).map_err(|error| {
-        return Error::InvalidEvidence {
-            reason: error.to_string(),
-            source: None,
-        };
+        return Error::invalid_with_source("unreadable signature receipt", error);
     })?;
 
     let layout = SessionLayout::new(session);

@@ -1,7 +1,7 @@
 //! Shared pieces of framed video composition: decoded frames, pane placement, and masking.
 
 use crate::{
-    error::{frame_error, Result},
+    error::{frame_error, frame_error_with_source, Result},
     frame::{sample_background, ChromeLayer},
     raster::encode_pixmap_png,
 };
@@ -101,7 +101,7 @@ impl VideoFrame {
     /// Returns an error when PNG encoding fails.
     pub fn png(&self) -> Result<Vec<u8>> {
         return encode_pixmap_png(&self.0)
-            .map_err(|error| return frame_error(format!("encode video frame PNG: {error}")));
+            .map_err(|error| return frame_error_with_source("encode video frame PNG", error));
     }
 }
 
@@ -147,9 +147,8 @@ impl VideoCanvas {
             .pixmap
             .as_ref()
             .ok_or_else(|| return frame_error("video canvas was never composed"))?;
-
         return encode_pixmap_png(pixmap)
-            .map_err(|error| return frame_error(format!("encode video frame PNG: {error}")));
+            .map_err(|error| return frame_error_with_source("encode video frame PNG", error));
     }
 
     pub(crate) fn into_frame(self) -> Result<VideoFrame> {

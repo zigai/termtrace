@@ -17,6 +17,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::{
         derivative::GifLoop,
@@ -306,7 +307,7 @@ impl Pane {
                 return Error::InvalidJson {
                     path: probe_path.to_path_buf(),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
         let (width, height, frame_count) = encoded_pane_geometry(&probe, plan)?;
@@ -400,7 +401,7 @@ pub(super) fn render_pane(
             return Error::InvalidJson {
                 path: manifest_path,
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 
@@ -544,8 +545,12 @@ fn encoded_pane_geometry(
     plan: &PresentationPlan,
 ) -> Result<(u32, u32, u64)> {
     let raw = serde_json::to_string(probe).unwrap_or_default();
-    let probe: DeliveryProbe = serde_json::from_value(probe.clone())
-        .map_err(|error| return invalid(format!("pane probe is invalid: {error}: {raw}")))?;
+    let probe: DeliveryProbe = serde_json::from_value(probe.clone()).map_err(|error| {
+        return Error::invalid_operation_with_source(
+            format!("pane probe is invalid: {raw}"),
+            error,
+        );
+    })?;
     let mut streams = probe.streams.into_iter();
     let stream = streams
         .next()
@@ -618,7 +623,7 @@ impl Decoder {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|source| {
-                return external_command("start ffmpeg video decoder", source.to_string());
+                return external_command_io("start ffmpeg video decoder", source);
             })?;
         let stdout = child
             .stdout
@@ -657,7 +662,7 @@ impl Decoder {
                 return Err(process_failure(
                     &mut self.child,
                     format!("decode video frame {}", self.decoded),
-                    source.to_string(),
+                    source,
                 ));
             }
 
@@ -699,7 +704,7 @@ impl Decoder {
             return Err(process_failure(
                 &mut self.child,
                 "drain pane video decoder",
-                source.to_string(),
+                source,
             ));
         }
         return wait_success(&mut self.child, "decode pane video");
@@ -800,7 +805,7 @@ impl Encoder {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|source| {
-                return external_command("start ffmpeg video encoder", source.to_string());
+                return external_command_io("start ffmpeg video encoder", source);
             })?;
         let stdin = child
             .stdin
@@ -824,7 +829,7 @@ impl Encoder {
             return Err(process_failure(
                 &mut self.child,
                 "write composed video frame",
-                source.to_string(),
+                source,
             ));
         }
         return Ok(());
@@ -895,7 +900,7 @@ fn run(mut command: Command, operation: &str) -> Result<()> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .map_err(|source| return external_command(operation, source.to_string()))?;
+        .map_err(|source| return external_command_io(operation, source))?;
 
     if !output.status.success() {
         return Err(external_command(
@@ -922,7 +927,7 @@ fn wait_success(child: &mut Child, operation: &str) -> Result<()> {
     }
 
     let status = child.wait().map_err(|source| {
-        return external_command(format!("wait for {operation}"), source.to_string());
+        return external_command_io(format!("wait for {operation}"), source);
     })?;
 
     if !status.success() {
@@ -949,7 +954,7 @@ fn stop(child: &mut Child) {
     let _reaped = child.wait();
 }
 
-fn process_failure(child: &mut Child, operation: impl Into<String>, reason: String) -> Error {
+fn process_failure(child: &mut Child, operation: impl Into<String>, source: io::Error) -> Error {
     let _killed = child.kill();
     let mut stderr = String::new();
 
@@ -959,10 +964,11 @@ fn process_failure(child: &mut Child, operation: impl Into<String>, reason: Stri
 
     let _reaped = child.wait();
     let stderr = stderr.trim();
-    if !stderr.is_empty() {
-        return external_command(operation, format!("{reason}: {stderr}"));
-    }
-    return external_command(operation, reason);
+    return Error::Media(termtrace_media::Error::ExternalCommand {
+        operation: operation.into(),
+        reason: (!stderr.is_empty()).then(|| return stderr.to_owned()),
+        source: Some(Box::new(source)),
+    });
 }
 
 pub(super) fn filesystem(path: PathBuf, source: io::Error) -> Error {
@@ -976,7 +982,16 @@ pub(super) fn render_error(source: termtrace_render::Error) -> Error {
 fn external_command(operation: impl Into<String>, reason: impl Into<String>) -> Error {
     return Error::Media(termtrace_media::Error::ExternalCommand {
         operation: operation.into(),
-        reason: reason.into(),
+        reason: Some(reason.into()),
+        source: None,
+    });
+}
+
+fn external_command_io(operation: impl Into<String>, source: io::Error) -> Error {
+    return Error::Media(termtrace_media::Error::ExternalCommand {
+        operation: operation.into(),
+        reason: None,
+        source: Some(Box::new(source)),
     });
 }
 

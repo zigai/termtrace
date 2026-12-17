@@ -174,6 +174,7 @@ pub fn native_capture_target_with_dpi(
                     manifest.geometry.cols,
                     manifest.geometry.rows
                 ),
+                source: None,
             }
             .into());
         }
@@ -214,7 +215,8 @@ pub fn preflight_visual_profile(
     let recorded = profile.record().map_err(|error| {
         return EngineError::VisualProfile {
             failure: VisualProfileFailure::InvalidVisualProfile,
-            reason: error.to_string(),
+            reason: "visual profile failed validation".to_owned(),
+            source: Some(Box::new(error)),
         };
     })?;
 
@@ -222,6 +224,7 @@ pub fn preflight_visual_profile(
         return Err(EngineError::VisualProfile {
             failure: VisualProfileFailure::InvalidVisualProfile,
             reason: "preflight grid must be nonzero".to_owned(),
+            source: None,
         }
         .into());
     }

@@ -3,6 +3,7 @@
 use crate::locator::{QueryError, QueryResult, ScreenMatch, StyleFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use termtrace_model::error::JsonError;
 
 mod masked;
 
@@ -156,7 +157,7 @@ pub fn normalized_snapshot(
 ) -> Result<String, AssertionError> {
     let value = normalize_frame(frame, profile, options).map_err(AssertionError::Snapshot)?;
     return serde_json::to_string_pretty(&value)
-        .map_err(ScreenFrameError::serialization)
+        .map_err(|error| return ScreenFrameError::serialization(JsonError::new(error)))
         .map_err(AssertionError::Snapshot);
 }
 

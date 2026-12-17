@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::sync::{Mutex, MutexGuard};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::value::ExactPath;
 use termtrace_sdk::contracts::control::parse_request_id;
 use termtrace_sdk::contracts::OriginalLaunchOptions;
@@ -263,7 +264,7 @@ fn finish(call: &Call<'_>, params: FinishParams) -> Result<OriginalOutcome, Fail
         .as_deref()
         .map(parse_request_id)
         .transpose()
-        .map_err(|error| return Failure::invalid_params(error.to_string()))?
+        .map_err(|error| return Failure::invalid_params(format_error_chain(&error)))?
         .unwrap_or_else(Uuid::now_v7);
 
     let mut session = original.take()?;

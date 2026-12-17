@@ -1,5 +1,6 @@
 use crate::cli::frame::args::{is_video_output, FrameRendererArg, FrameStyleArgs, VideoOutputArgs};
 use clap::{Args, ValueEnum};
+use miette::Result as MietteResult;
 use std::path::PathBuf;
 use termtrace_model::artifact::compare::{CompareCrop, CompareLayout, CompareSettings};
 use termtrace_service::artifacts::CompareVideoMarkers;
@@ -165,7 +166,7 @@ impl CompareArgs {
         }));
     }
 
-    pub(in crate::cli) fn into_settings(self) -> Result<CompareSettings, String> {
+    pub(in crate::cli) fn into_settings(self) -> MietteResult<CompareSettings> {
         return Ok(CompareSettings {
             layout: self.layout.into(),
             max_width: self.max_width,
@@ -198,7 +199,7 @@ mod tests {
         args: CompareArgs,
     }
 
-    fn parse(extra: &[&str]) -> Result<CompareSettings, String> {
+    fn parse(extra: &[&str]) -> MietteResult<CompareSettings> {
         let mut argv = vec!["compare", "a.png", "b.png", "-o", "out.png"];
         argv.extend_from_slice(extra);
         let harness = Harness::try_parse_from(argv).expect("parse compare arguments");

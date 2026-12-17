@@ -214,7 +214,12 @@ fn load_work(session: &Path, request: &Request) -> Result<Loaded> {
         WorkKind::Native(state_id) => {
             let evidence =
                 validated_visual_manifests_for_state(session, *state_id, &request.cancelled)
-                    .map_err(|source| return review_error(source.to_string()))?;
+                    .map_err(|source| {
+                        return Error::InvalidReplay {
+                            reason: "failed to validate native visual manifests".to_owned(),
+                            source: Some(Box::new(source)),
+                        };
+                    })?;
 
             let completion = read_completion(session)?;
 

@@ -2,7 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use execute::{execute, Failure};
-use miette::{IntoDiagnostic as _, Result};
+use miette::{IntoDiagnostic as _, Result, WrapErr as _};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
@@ -17,9 +17,10 @@ use rmcp::{
 };
 use serde_json::{json, Value};
 use std::{
-    ffi::OsString, os::unix::ffi::OsStringExt as _, path::PathBuf, process::ExitCode,
-    result::Result as StdResult,
+    error::Error as StdError, ffi::OsString, os::unix::ffi::OsStringExt as _, path::PathBuf,
+    process::ExitCode, result::Result as StdResult,
 };
+use termtrace_model::error::format_error_chain;
 use termtrace_model::value::path_bytes::PathValue;
 use tokio::runtime::Builder;
 use tools::{
@@ -60,7 +61,8 @@ async fn serve() -> Result<ExitCode> {
     let service = Server::new()
         .serve(stdio())
         .await
-        .map_err(|error| return miette::miette!("MCP initialization failed: {error}"))?;
+        .into_diagnostic()
+        .wrap_err("MCP initialization failed")?;
 
     service.waiting().await.into_diagnostic()?;
 
@@ -398,6 +400,10 @@ fn error_result(message: &str) -> CallToolResult {
     return result;
 }
 
+fn internal_error(error: &(dyn StdError + 'static)) -> ErrorData {
+    return ErrorData::internal_error(format_error_chain(error), None);
+}
+
 fn screenshot_png(output: &Value) -> StdResult<Vec<u8>, String> {
     let (bytes, _) = screenshot_image(output)?;
     return Ok(bytes);
@@ -408,9 +414,8 @@ fn screenshot_image(output: &Value) -> StdResult<(Vec<u8>, &'static str), String
         .get("image")
         .or_else(|| return output.get("output"))
         .ok_or_else(|| return "image output has no `image` or `output` path".to_owned())?;
-
     let path: PathValue =
-        serde_json::from_value(path.clone()).map_err(|error| return error.to_string())?;
+        serde_json::from_value(path.clone()).map_err(|error| return format_error_chain(&error))?;
     let path = PathBuf::from(OsString::from_vec(path.into_bytes().into_bytes()));
     let mime = match path.extension().and_then(|ext| return ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("webp") => "image/webp",
@@ -418,6 +423,6 @@ fn screenshot_image(output: &Value) -> StdResult<(Vec<u8>, &'static str), String
         _ => "image/png",
     };
 
-    let bytes = fs_err::read(path).map_err(|error| return error.to_string())?;
+    let bytes = fs_err::read(path).map_err(|error| return format_error_chain(&error))?;
     return Ok((bytes, mime));
 }

@@ -13,7 +13,7 @@ mod path;
 mod poll;
 
 pub use child::{SupervisedChild, Termination};
-pub use group::ProcessGroup;
+pub use group::{ProcessGroup, SignalError};
 pub use identity::{ProcessIdentity, ProcessImage};
 pub use lock::ExclusiveLock;
 pub use path::{executables_on_path, find_executable, is_executable};

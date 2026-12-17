@@ -600,11 +600,7 @@ fn resolve_source(
 
             let manifest: VisualManifest =
                 serde_json::from_slice(&manifest_bytes).map_err(|source| {
-                    return Error::InvalidJson {
-                        path: manifest_path.clone(),
-                        json_path: "$".to_owned(),
-                        source,
-                    };
+                    return Error::invalid_json(manifest_path.clone(), "$", source);
                 })?;
 
             validate_visual_manifest_binding(
@@ -771,11 +767,7 @@ pub(super) fn native_capture_clock_origin(
         })?;
 
         let timing: Timing = serde_json::from_slice(&bytes).map_err(|source| {
-            return Error::InvalidJson {
-                path,
-                json_path: "$".into(),
-                source,
-            };
+            return Error::invalid_json(path, "$", source);
         })?;
 
         if timing.execution_origin_unix_ns != session.started_unix_ns
@@ -860,11 +852,7 @@ pub(super) fn hash_edit_identity(edit: &EditPlan) -> Result<String> {
 
     return Ok(
         blake3::hash(&serde_json::to_vec(&edit_identity).map_err(|source| {
-            return Error::InvalidJson {
-                path: PathBuf::from("<edit-plan>"),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json("<edit-plan>", "$", source);
         })?)
         .to_hex()
         .to_string(),

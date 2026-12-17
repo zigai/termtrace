@@ -4,10 +4,10 @@ use super::super::{
     actor::SessionActor,
     model::ResponseSender,
     presentation::LiveTerminal,
-    support::{actor_boundaries, control_error_response, deliver_response, terminal_error},
+    support::{actor_boundaries, control_error_response, deliver_response},
 };
 use super::commands::{screen_frame_error, CachedTextBaseline};
-use crate::Result;
+use crate::{Error, Result};
 use std::{
     mem::take,
     time::{Duration, Instant},
@@ -295,10 +295,10 @@ impl SessionActor<'_> {
                 };
 
                 let encoded = serde_json::to_vec(&self.live.presented).map_err(|error| {
-                    return terminal_error("serialize presented state", error.to_string());
+                    return Error::terminal_failed("serialize presented state", error);
                 })?;
                 let compressed = encode_all(encoded.as_slice(), 3).map_err(|error| {
-                    return terminal_error("compress presented state", error.to_string());
+                    return Error::terminal_failed("compress presented state", error);
                 })?;
 
                 ControlPayload::StableSnapshot {

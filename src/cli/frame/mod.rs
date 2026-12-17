@@ -59,10 +59,7 @@ pub(super) fn run(response: &mut ResponseWriter, arguments: FrameArgs) -> Result
     let at = arguments.at.clone();
     let clipboard = arguments.style.clipboard;
     let capture_options = arguments.style.capture_options();
-    let settings = arguments
-        .into_settings()
-        .map_err(|message| return miette::miette!(message))?;
-
+    let settings = arguments.into_settings()?;
     let binary = env::current_exe().into_diagnostic()?;
 
     if let Some(options) = video {
@@ -111,8 +108,7 @@ pub(super) fn run(response: &mut ResponseWriter, arguments: FrameArgs) -> Result
         .map_err(capability_report)?;
 
         let png_bytes = fs_err::read(&scratch.0).into_diagnostic()?;
-        let backend =
-            copy_png_to_clipboard(&png_bytes).map_err(|message| return miette::miette!(message))?;
+        let backend = copy_png_to_clipboard(&png_bytes)?;
 
         if let Some(out_path) = &out {
             let written = write_image_output(out_path, &png_bytes, capture_options.overwrite)
@@ -139,10 +135,7 @@ pub(super) fn run(response: &mut ResponseWriter, arguments: FrameArgs) -> Result
 
         let backend = if clipboard {
             let png_bytes = fs_err::read(out_path).into_diagnostic()?;
-            Some(
-                copy_png_to_clipboard(&png_bytes)
-                    .map_err(|message| return miette::miette!(message))?,
-            )
+            Some(copy_png_to_clipboard(&png_bytes)?)
         } else {
             None
         };

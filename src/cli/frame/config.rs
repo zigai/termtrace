@@ -1,3 +1,4 @@
+use miette::{IntoDiagnostic as _, Result, WrapErr as _};
 use serde_json::Value;
 use std::{
     env, io,
@@ -10,29 +11,34 @@ pub(in crate::cli) struct ParsedFrameJson {
     pub(in crate::cli) has_preset: bool,
 }
 
-pub(in crate::cli) fn parse_frame_json_arg(raw: &str) -> Result<ParsedFrameJson, String> {
+pub(in crate::cli) fn parse_frame_json_arg(raw: &str) -> Result<ParsedFrameJson> {
     let text = if let Some(path) = raw.strip_prefix('@') {
         if path.is_empty() {
-            return Err("frame settings file path after `@` must not be empty".to_owned());
+            return Err(miette::miette!(
+                "frame settings file path after `@` must not be empty"
+            ));
         }
 
         fs_err::read_to_string(path)
-            .map_err(|error| return format!("read frame settings `{path}`: {error}"))?
+            .into_diagnostic()
+            .wrap_err_with(|| return format!("read frame settings `{path}`"))?
     } else {
         raw.to_owned()
     };
     return parse_frame_json_str(&text, "frame settings");
 }
 
-fn parse_frame_json_str(text: &str, label: &str) -> Result<ParsedFrameJson, String> {
+fn parse_frame_json_str(text: &str, label: &str) -> Result<ParsedFrameJson> {
     let value: Value = serde_json::from_str(text)
-        .map_err(|error| return format!("invalid {label} JSON: {error}"))?;
+        .into_diagnostic()
+        .wrap_err_with(|| return format!("invalid {label} JSON"))?;
     let has_preset = value
         .as_object()
         .is_some_and(|object| return object.contains_key("preset"));
 
     let settings: FrameSettings = serde_json::from_value(value)
-        .map_err(|error| return format!("invalid {label}: {error}"))?;
+        .into_diagnostic()
+        .wrap_err_with(|| return format!("invalid {label}"))?;
 
     return Ok(ParsedFrameJson {
         settings,
@@ -56,7 +62,7 @@ pub(in crate::cli) fn user_config_path() -> Option<PathBuf> {
 pub(in crate::cli) fn resolve_user_config_settings(
     no_config: bool,
     user_preset: Option<&str>,
-) -> Result<FrameSettings, String> {
+) -> Result<FrameSettings> {
     return resolve_user_config_from_path(user_config_path().as_deref(), no_config, user_preset);
 }
 
@@ -64,17 +70,19 @@ pub(in crate::cli) fn resolve_user_config_from_path(
     path: Option<&Path>,
     no_config: bool,
     user_preset: Option<&str>,
-) -> Result<FrameSettings, String> {
+) -> Result<FrameSettings> {
     if no_config {
         if user_preset.is_some() {
-            return Err("--user-preset cannot be combined with --no-config".to_owned());
+            return Err(miette::miette!(
+                "--user-preset cannot be combined with --no-config"
+            ));
         }
         return Ok(FrameSettings::default());
     }
 
     let Some(path) = path else {
         if let Some(name) = user_preset {
-            return Err(format!(
+            return Err(miette::miette!(
                 "cannot resolve --user-preset `{name}`: neither XDG_CONFIG_HOME nor HOME is set"
             ));
         }
@@ -84,7 +92,7 @@ pub(in crate::cli) fn resolve_user_config_from_path(
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if let Some(name) = user_preset {
-                return Err(format!(
+                return Err(miette::miette!(
                     "user preset `{name}` not found because {} does not exist",
                     path.display()
                 ));
@@ -92,14 +100,18 @@ pub(in crate::cli) fn resolve_user_config_from_path(
             return Ok(FrameSettings::default());
         }
         Err(error) => {
-            return Err(format!("read frame config {}: {error}", path.display()));
+            return Err(error)
+                .into_diagnostic()
+                .wrap_err_with(|| return format!("read frame config {}", path.display()));
         }
     };
 
     let raw_value: Value = serde_json::from_str(&raw)
-        .map_err(|error| return format!("parse frame config {}: {error}", path.display()))?;
+        .into_diagnostic()
+        .wrap_err_with(|| return format!("parse frame config {}", path.display()))?;
     let config: FrameUserConfig = serde_json::from_value(raw_value.clone())
-        .map_err(|error| return format!("invalid frame config {}: {error}", path.display()))?;
+        .into_diagnostic()
+        .wrap_err_with(|| return format!("invalid frame config {}", path.display()))?;
 
     let mut resolved = FrameSettings::default();
 
@@ -120,12 +132,12 @@ pub(in crate::cli) fn resolve_user_config_from_path(
                 .collect::<Vec<_>>();
 
             if available.is_empty() {
-                return Err(format!(
+                return Err(miette::miette!(
                     "user preset `{name}` is not defined in {} (no presets configured)",
                     path.display()
                 ));
             }
-            return Err(format!(
+            return Err(miette::miette!(
                 "user preset `{name}` is not defined in {} (available: {})",
                 path.display(),
                 available.join(", ")
@@ -334,7 +346,7 @@ mod tests {
 
         let missing = resolve_user_config_from_path(Some(&path), false, Some("nope"))
             .expect_err("unknown preset must fail");
-        assert!(missing.contains("docs"), "{missing}");
+        assert!(missing.to_string().contains("docs"), "{missing}");
         let disabled = resolve_user_config_from_path(Some(&path), true, None).expect("no-config");
         assert_eq!(disabled.preset, FramePreset::Macos);
         assert!(!disabled.hide_cursor);

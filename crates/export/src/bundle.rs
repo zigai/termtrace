@@ -195,9 +195,10 @@ pub(super) fn verify_profile_identity(
         {
             return Error::invalid(reason.clone());
         }
-        return Error::invalid(format!(
-            "bundle payload members or semantic metadata failed validation: {error}"
-        ));
+        return Error::invalid_with_source(
+            "bundle payload members or semantic metadata failed validation",
+            error,
+        );
     })?;
 
     verify_member_policy(policy.profile, &manifest.members)?;

@@ -1,35 +1,56 @@
 //! Schema-owned SDK codecs, separate from canonical evidence serialization.
 
-use std::time::Duration;
-use termtrace_model::{artifact::sdk::MediaArtifactResult, terminal::screen::ScreenRegion};
+use std::time::{Duration, TryFromFloatSecsError};
+use termtrace_model::{
+    artifact::sdk::MediaArtifactResult, error::JsonError, terminal::screen::ScreenRegion,
+};
 
 pub mod control;
 pub mod diagnostics;
 pub mod types;
 
+/// A portable media artifact that could not be encoded or decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaArtifactCodecError {
+    /// The document is not valid media artifact JSON.
+    #[error("invalid media artifact JSON")]
+    Json(#[source] JsonError),
+    /// The artifact violates an envelope invariant.
+    #[error("invalid media artifact: {0}")]
+    Invalid(String),
+}
+
 /// Decode only the versioned portable artifact schema, never arbitrary evidence JSON.
 /// # Errors
 /// Rejects malformed JSON, decimal numbers, `Base64`, and envelope invariants.
-pub fn decode_media_artifact(json: &str) -> Result<MediaArtifactResult, String> {
-    let result: MediaArtifactResult =
-        serde_json::from_str(json).map_err(|e| return e.to_string())?;
-    result.validate()?;
+pub fn decode_media_artifact(json: &str) -> Result<MediaArtifactResult, MediaArtifactCodecError> {
+    let result: MediaArtifactResult = serde_json::from_str(json)
+        .map_err(|error| return MediaArtifactCodecError::Json(JsonError::new(error)))?;
+
+    result
+        .validate()
+        .map_err(MediaArtifactCodecError::Invalid)?;
     return Ok(result);
 }
 
 /// Encode without rewriting canonical manifests or member bytes.
 /// # Errors
 /// Rejects invalid envelope invariants.
-pub fn encode_media_artifact(result: &MediaArtifactResult) -> Result<String, String> {
-    result.validate()?;
-    return serde_json::to_string(result).map_err(|e| return e.to_string());
+pub fn encode_media_artifact(
+    result: &MediaArtifactResult,
+) -> Result<String, MediaArtifactCodecError> {
+    result
+        .validate()
+        .map_err(MediaArtifactCodecError::Invalid)?;
+    return serde_json::to_string(result)
+        .map_err(|error| return MediaArtifactCodecError::Json(JsonError::new(error)));
 }
 
 /// Convert explicitly named milliseconds. Fractions are allowed, negatives/non-finite values are not.
 /// # Errors
 /// Rejects invalid or unrepresentable durations.
-pub fn timeout_from_ms(timeout_ms: f64) -> Result<Duration, String> {
-    return Duration::try_from_secs_f64(timeout_ms / 1000.0).map_err(|e| return e.to_string());
+pub fn timeout_from_ms(timeout_ms: f64) -> Result<Duration, TryFromFloatSecsError> {
+    return Duration::try_from_secs_f64(timeout_ms / 1000.0);
 }
 
 /// Validate half-open bounds without silently saturating reversed regions.

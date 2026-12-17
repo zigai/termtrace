@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use std::io::{self, Write};
+use termtrace_model::error::JsonError;
 pub use termtrace_model::terminal::screen::*;
 use termtrace_model::{
     terminal::observation::CaptureQuality,
@@ -823,7 +824,8 @@ pub fn screen_frame_hash_and_bytes(frame: &ScreenFrame) -> Result<(String, u64),
 
     let mut writer = CountingHashWriter::new();
     writer.hasher.update(SCREEN_FRAME_HASH_DOMAIN);
-    serde_json::to_writer(&mut writer, &input).map_err(ScreenFrameError::serialization)?;
+    serde_json::to_writer(&mut writer, &input)
+        .map_err(|error| return ScreenFrameError::serialization(JsonError::new(error)))?;
     let (hash, count) = writer.finalize();
     let hash = hash.to_hex().to_string();
     let total_bytes = count.saturating_add(80);
@@ -912,7 +914,8 @@ fn normalized_value<T: Serialize>(
     normalized.insert("colors".to_owned(), serde_json::json!(frame.colors));
     normalized.insert(
         "rows".to_owned(),
-        serde_json::to_value(rows).map_err(ScreenFrameError::serialization)?,
+        serde_json::to_value(rows)
+            .map_err(|error| return ScreenFrameError::serialization(JsonError::new(error)))?,
     );
 
     if options.include_cursor {

@@ -9,8 +9,9 @@ use percent_encoding::percent_decode;
 use std::{
     borrow::Cow,
     env,
+    error::Error as StdError,
     ffi::{OsStr, OsString},
-    fmt::{Display, Write as _},
+    fmt::Write as _,
     os::unix::{
         ffi::{OsStrExt as _, OsStringExt as _},
         fs::{FileTypeExt as _, MetadataExt as _},
@@ -137,19 +138,30 @@ impl TmuxClient {
 
     fn checked_raw(&self, mut command: Command) -> Result<Vec<u8>> {
         let output = command.output().map_err(|error| {
-            return Error::Tmux(format!(
-                "could not run tmux executable {}: {error}",
-                self.executable.display()
-            ));
+            return Error::tmux_with_source(
+                format!(
+                    "could not run tmux executable {}",
+                    self.executable.display()
+                ),
+                error,
+            );
         })?;
 
         if !output.status.success() {
-            return Err(Error::Tmux(format!(
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = format!(
                 "tmux command failed with {}: {}",
                 output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+                stderr.trim()
+            );
+
+            // tmux reports a missing server only through its diagnostic text.
+            if stderr.contains("no server running") || stderr.contains("error connecting to") {
+                return Err(Error::ServerUnavailable { message });
+            }
+            return Err(Error::tmux(message));
         }
+
         return Ok(output.stdout);
     }
 
@@ -185,11 +197,11 @@ impl TmuxClient {
             .ok()
             .zip(minor.parse::<u32>().ok())
             .ok_or_else(|| {
-                return Error::Tmux(format!("cannot read the tmux version from `{reported}`"));
+                return Error::tmux(format!("cannot read the tmux version from `{reported}`"));
             })?;
 
         if parsed < MINIMUM_VERSION {
-            return Err(Error::Tmux(format!(
+            return Err(Error::tmux(format!(
                 "{reported} is too old; Termtrace needs tmux {}.{} or newer",
                 MINIMUM_VERSION.0, MINIMUM_VERSION.1
             )));
@@ -228,7 +240,7 @@ impl TmuxClient {
     pub fn parse_option<T>(&self, name: &str) -> Result<T>
     where
         T: str::FromStr,
-        T::Err: Display,
+        T::Err: StdError + Send + Sync + 'static,
     {
         return parse_option(name, self.option(name)?);
     }
@@ -319,7 +331,7 @@ impl TmuxClient {
     /// Returns tmux failures or non-UTF-8 output.
     pub fn pane_text(&self, pane: &str, format: &str) -> Result<String> {
         return String::from_utf8(self.pane_format(pane, format)?).map_err(|error| {
-            return Error::Tmux(format!("tmux format {format} is not UTF-8: {error}"));
+            return Error::tmux_with_source(format!("tmux format {format} is not UTF-8"), error);
         });
     }
 
@@ -330,12 +342,11 @@ impl TmuxClient {
     pub fn pane_number<T>(&self, pane: &str, format: &str) -> Result<T>
     where
         T: str::FromStr,
-        T::Err: Display,
+        T::Err: StdError + Send + Sync + 'static,
     {
-        return self
-            .pane_text(pane, format)?
-            .parse()
-            .map_err(|error| return Error::Tmux(format!("invalid tmux format {format}: {error}")));
+        return self.pane_text(pane, format)?.parse().map_err(|error| {
+            return Error::tmux_with_source(format!("invalid tmux format {format}"), error);
+        });
     }
 
     /// Resolve a user target to a stable object ID through `format`.
@@ -357,10 +368,10 @@ impl TmuxClient {
             .arg(target)
             .arg(format);
         let bytes = self.checked(command).map_err(|error| {
-            return Error::Tmux(format!(
-                "tmux target {} is unavailable: {error}",
-                target.to_string_lossy()
-            ));
+            return Error::tmux_with_source(
+                format!("tmux target {} is unavailable", target.to_string_lossy()),
+                error,
+            );
         })?;
 
         return parse_identifier(Some(&bytes), prefix, kind);
@@ -548,7 +559,7 @@ impl TmuxClient {
         return parse_rows(&output)?
             .into_iter()
             .next()
-            .ok_or_else(|| return Error::Tmux(format!("tmux pane {pane} is unavailable")));
+            .ok_or_else(|| return Error::tmux(format!("tmux pane {pane} is unavailable")));
     }
 }
 
@@ -680,7 +691,7 @@ impl OptionValues {
             .iter()
             .find(|(read, _)| return *read == name)
             .map(|(_, value)| return value.as_slice())
-            .ok_or_else(|| return Error::Tmux(format!("tmux option {name} was not read")));
+            .ok_or_else(|| return Error::tmux(format!("tmux option {name} was not read")));
     }
 
     /// A read option as UTF-8.
@@ -706,7 +717,7 @@ impl OptionValues {
     pub fn parse_option<T>(&self, name: &str) -> Result<T>
     where
         T: str::FromStr,
-        T::Err: Display,
+        T::Err: StdError + Send + Sync + 'static,
     {
         return parse_option(name, self.option(name)?.to_vec());
     }
@@ -719,12 +730,10 @@ impl OptionValues {
         let pid = str::from_utf8(&self.pid)
             .ok()
             .and_then(|pid| return pid.parse::<u32>().ok())
-            .ok_or_else(|| return Error::Tmux("tmux returned an invalid server PID".to_owned()))?;
+            .ok_or_else(|| return Error::tmux("tmux returned an invalid server PID"))?;
 
         if self.socket_path.is_empty() {
-            return Err(Error::Tmux(
-                "tmux returned an empty server socket path".to_owned(),
-            ));
+            return Err(Error::tmux("tmux returned an empty server socket path"));
         }
 
         let path = Path::new(OsStr::from_bytes(&self.socket_path));
@@ -732,7 +741,7 @@ impl OptionValues {
             .map_err(|error| return Error::filesystem(path, error))?;
 
         if !metadata.file_type().is_socket() {
-            return Err(Error::Tmux(format!(
+            return Err(Error::tmux(format!(
                 "tmux server path is not a Unix socket: {}",
                 path.display()
             )));
@@ -748,7 +757,7 @@ impl OptionValues {
 
 fn option_text(name: &str, bytes: Vec<u8>) -> Result<String> {
     return String::from_utf8(bytes).map_err(|error| {
-        return Error::Tmux(format!("tmux option {name} is not UTF-8: {error}"));
+        return Error::tmux_with_source(format!("tmux option {name} is not UTF-8"), error);
     });
 }
 
@@ -759,11 +768,11 @@ fn option_path(bytes: Vec<u8>) -> Option<PathBuf> {
 fn parse_option<T>(name: &str, bytes: Vec<u8>) -> Result<T>
 where
     T: str::FromStr,
-    T::Err: Display,
+    T::Err: StdError + Send + Sync + 'static,
 {
-    return option_text(name, bytes)?
-        .parse()
-        .map_err(|error| return Error::Tmux(format!("invalid tmux option {name}: {error}")));
+    return option_text(name, bytes)?.parse().map_err(|error| {
+        return Error::tmux_with_source(format!("invalid tmux option {name}"), error);
+    });
 }
 
 fn encoded_format(fields: impl IntoIterator<Item = String>) -> String {
@@ -818,7 +827,7 @@ fn parse_rows(output: &[u8]) -> Result<Vec<PaneRow>> {
             .windows(ROW_END.len())
             .position(|window| return window == ROW_END)
             .ok_or_else(|| {
-                return Error::Tmux("tmux returned an unterminated pane row".to_owned());
+                return Error::tmux("tmux returned an unterminated pane row");
             })?;
         let (row, tail) = rest.split_at(end);
         rest = tail.get(ROW_END.len()..).unwrap_or_default();
@@ -833,7 +842,7 @@ fn parse_row(row: &[u8]) -> Result<PaneRow> {
     let [dead, pane_id, pid, grandfathered, selected, excluded, session_id, session_name, window_id, window_index, window_name, layout, window_active, zoomed, pane_active, in_mode, pane_mode, current_command, recording_session] =
         fields.as_slice()
     else {
-        return Err(Error::Tmux("tmux returned an invalid pane row".to_owned()));
+        return Err(Error::tmux("tmux returned an invalid pane row"));
     };
 
     let text = |field: &[u8]| -> Result<String> {
@@ -861,7 +870,7 @@ fn parse_row(row: &[u8]) -> Result<PaneRow> {
             session_name: text(session_name)?,
             window_id: parse_identifier(Some(window_id), b'@', "window")?,
             window_index: number(window_index).ok_or_else(|| {
-                return Error::Tmux("tmux returned an invalid window index".to_owned());
+                return Error::tmux("tmux returned an invalid window index");
             })?,
             layout: text(layout)?,
             window_active: window_active.as_slice() == b"1",
@@ -904,7 +913,7 @@ pub fn parse_identifier(value: Option<&[u8]>, prefix: u8, kind: &str) -> Result<
         .and_then(|value| return str::from_utf8(value).ok())
         .filter(|value| return valid_identifier(value, prefix))
         .map(str::to_owned)
-        .ok_or_else(|| return Error::Tmux(format!("tmux returned an invalid {kind} ID")));
+        .ok_or_else(|| return Error::tmux(format!("tmux returned an invalid {kind} ID")));
 }
 
 /// Guarded hook name at Termtrace's reserved index.
@@ -917,15 +926,13 @@ fn parse_options_output(names: &[&'static str], output: &[u8]) -> Result<(Option
         .windows(ROW_END.len())
         .position(|window| return window == ROW_END)
         .ok_or_else(|| {
-            return Error::Tmux("tmux returned an unterminated option row".to_owned());
+            return Error::tmux("tmux returned an unterminated option row");
         })?;
     let (row, tail) = output.split_at(end);
     let tail = trim_one_newline(tail.get(ROW_END.len()..).unwrap_or_default().to_vec());
     let mut fields = decode_fields(row).into_iter();
     let (Some(pid), Some(socket_path)) = (fields.next(), fields.next()) else {
-        return Err(Error::Tmux(
-            "tmux returned an invalid option row".to_owned(),
-        ));
+        return Err(Error::tmux("tmux returned an invalid option row"));
     };
     let values = names
         .iter()
@@ -934,9 +941,7 @@ fn parse_options_output(names: &[&'static str], output: &[u8]) -> Result<(Option
         .collect::<Vec<_>>();
 
     if values.len() != names.len() || fields.next().is_some() {
-        return Err(Error::Tmux(
-            "tmux returned an invalid option row".to_owned(),
-        ));
+        return Err(Error::tmux("tmux returned an invalid option row"));
     }
     return Ok((
         OptionValues {

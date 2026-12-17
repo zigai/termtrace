@@ -348,7 +348,7 @@ pub(super) fn extract_archive(archive: &Path, destination: &Path) -> Result<()> 
             }
 
             let mut entry = entry.map_err(|source| {
-                return Error::invalid(format!("tar archive is invalid: {source}"));
+                return Error::invalid_with_source("tar archive is invalid", source);
             })?;
 
             if !entry.header().entry_type().is_file() {

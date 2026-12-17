@@ -20,24 +20,13 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     })?;
 
     return serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     });
-}
-
-pub(super) fn external_error(program: &str, error: impl ToString) -> Error {
-    return Error::ExternalCommand {
-        operation: program.to_owned(),
-        reason: error.to_string(),
-    };
 }
 
 pub(super) fn check_cancelled(cancelled: &AtomicBool, operation: &str) -> Result<()> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err(external_error(operation, "capture cancelled"));
+        return Err(Error::external(operation, "capture cancelled"));
     }
     return Ok(());
 }
@@ -50,10 +39,7 @@ pub(super) fn status_error_with_logs(program: &str, status: ExitStatus, staging:
         Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) => format!("stderr log unavailable: {error}"),
     };
-    return Error::ExternalCommand {
-        operation: program.to_owned(),
-        reason: format!("exited with {status}: {}", stderr.trim()),
-    };
+    return Error::external(program, format!("exited with {status}: {}", stderr.trim()));
 }
 
 pub(super) fn command_output(program: &'static str, args: &[&str]) -> Result<Vec<u8>> {

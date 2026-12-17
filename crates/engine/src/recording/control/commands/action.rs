@@ -7,6 +7,7 @@ use super::{
     MutationEffect, ResponseSender, Result, SessionActor, Uuid, CONTROL_PROTOCOL_VERSION,
 };
 use std::result::Result as StdResult;
+use termtrace_model::error::format_error_chain;
 
 pub(in crate::recording) struct PendingInputSequence {
     pub(in crate::recording) request: ControlRequest,
@@ -320,15 +321,13 @@ pub(super) fn input_sequence_error_response(
             failed_atom_bytes_written,
             first_intent_event_seq,
             last_result_event_seq,
-            reason,
+            ..
         } => ControlResponse {
             version: CONTROL_PROTOCOL_VERSION,
             request_id,
             result: ControlResult::Error {
                 code: "input_sequence_incomplete".to_owned(),
-                message: format!(
-                    "input sequence `{sequence_id}` stopped at atom {failed_atom_index}: {reason}"
-                ),
+                message: format_error_chain(outcome),
                 effect,
                 details: Some(ControlErrorDetails {
                     current_presented_state_hash: current_state_hash,

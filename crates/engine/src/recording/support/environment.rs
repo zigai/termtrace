@@ -1,4 +1,3 @@
-use super::terminal_error;
 use crate::{Error, Result};
 use nix::{libc, unistd::geteuid};
 use std::{
@@ -95,15 +94,12 @@ pub fn parse_environment_spec(bytes: &[u8], source_path: &Path) -> Result<Enviro
     })?;
 
     spec.validate()
-        .map_err(|error| return terminal_error("validate environment", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("validate environment", error))?;
     return Ok(spec);
 }
 
 fn environment_error(reason: impl Into<String>) -> Error {
-    return Error::TerminalOperation {
-        operation: "read environment specification",
-        reason: reason.into(),
-    };
+    return Error::terminal("read environment specification", reason);
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{artifact::bundle::BundleManifest, artifact::metadata::ArtifactMember};
 use uuid::Uuid;
 
@@ -196,7 +197,7 @@ impl BundleDraft {
                 return Error::InvalidJson {
                     path: manifest_path.clone(),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
             writer

@@ -11,7 +11,7 @@ use super::{
         resolve_working_directory, spawn_command,
     },
     raw_terminal::RawTerminalGuard,
-    support::{finish_with_cleanup, terminal_error},
+    support::finish_with_cleanup,
 };
 use crate::{Error, Result};
 use portable_pty::PtySize;
@@ -32,6 +32,8 @@ use termtrace_evidence::{
     request_journal::MutationJournal,
     session::{canonical_manifest_bytes, manifest_hash, validate_completion_summary_candidate},
 };
+use termtrace_model::error::format_error_chain;
+use termtrace_model::error::JsonError;
 use termtrace_model::execution::layout::{self, SessionLayout};
 use termtrace_model::{
     execution::event::{Event, EventLogHeader, LifecycleKind, TerminalColors},
@@ -188,7 +190,7 @@ fn record_to(
         return Error::InvalidJson {
             path: SessionLayout::new(&options.output_directory).event_log(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -217,7 +219,7 @@ fn record_to(
         Err(error) => {
             let failure = SessionFailure {
                 code: recorder_failure_code(&error).to_owned(),
-                message: error.to_string(),
+                message: format_error_chain(&error),
             };
             let closure_result = close_failed_recording(
                 options,
@@ -242,7 +244,7 @@ fn record_to(
         Err(error) => {
             let failure = SessionFailure {
                 code: recorder_failure_code(&error).to_owned(),
-                message: error.to_string(),
+                message: format_error_chain(&error),
             };
             let closure_result = close_failed_recording(
                 options,
@@ -289,7 +291,7 @@ fn record_to(
         Err(error) => {
             let failure = SessionFailure {
                 code: recorder_failure_code(&error).to_owned(),
-                message: error.to_string(),
+                message: format_error_chain(&error),
             };
             let closure_result = close_failed_recording(
                 options,
@@ -452,7 +454,7 @@ fn publish_session_completion(
         let error = Error::from(error);
         let validation_failure = SessionFailure {
             code: "completion_validation_failed".to_owned(),
-            message: error.to_string(),
+            message: format_error_chain(&error),
         };
         let failure = completion.failure.as_ref().unwrap_or(&validation_failure);
         let closure_failure = completion
@@ -572,7 +574,7 @@ fn write_incomplete_session_diagnostic(
 fn canonical_log_failure(error: &Error) -> SessionFailure {
     return SessionFailure {
         code: "canonical_log_failed".to_owned(),
-        message: error.to_string(),
+        message: format_error_chain(error),
     };
 }
 
@@ -581,7 +583,7 @@ fn write_json_secure(path: &Path, value: &impl serde::Serialize) -> Result<()> {
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -615,11 +617,11 @@ fn recorder_failure_code(error: &Error) -> &'static str {
 
 fn validate_options(options: &RecordOptions) -> Result<PtySize> {
     if options.command.is_empty() {
-        return Err(terminal_error("validate command", "command is empty"));
+        return Err(Error::terminal("validate command", "command is empty"));
     }
 
     if options.resource_limits.output_bytes == Some(0) {
-        return Err(terminal_error(
+        return Err(Error::terminal(
             "validate resource limits",
             "resource budgets must be greater than zero",
         ));
@@ -628,14 +630,14 @@ fn validate_options(options: &RecordOptions) -> Result<PtySize> {
     options.environment.validate()?;
 
     if options.cell_width_px == 0 {
-        return Err(terminal_error(
+        return Err(Error::terminal(
             "validate geometry",
             "resolved terminal cell width must be greater than zero",
         ));
     }
 
     if options.cell_height_px == 0 {
-        return Err(terminal_error(
+        return Err(Error::terminal(
             "validate geometry",
             "resolved terminal cell height must be greater than zero",
         ));

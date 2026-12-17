@@ -3,6 +3,7 @@ use super::{
     MutationEffect, ScreenFrameError, ScreenFrameFailureDetails, ScreenFrameLimitKind, Uuid,
     CONTROL_PROTOCOL_VERSION,
 };
+use termtrace_model::error::format_error_chain;
 
 pub(in crate::recording::control) fn screen_frame_error_code(
     error: &ScreenFrameError,
@@ -29,7 +30,7 @@ pub(in crate::recording::control) fn screen_frame_error(
         request_id,
         result: ControlResult::Error {
             code: screen_frame_error_code(error).to_owned(),
-            message: error.to_string(),
+            message: format_error_chain(error),
             effect,
             details: Some(ControlErrorDetails {
                 current_presented_state_hash: current_state_hash,
@@ -102,7 +103,7 @@ pub(in crate::recording::control) fn screen_frame_failure_details(
 pub(super) fn control_error_message(error: &Error) -> String {
     return match error {
         Error::ControlRejected { message, .. } => message.clone(),
-        error => error.to_string(),
+        error => format_error_chain(error),
     };
 }
 
@@ -186,7 +187,8 @@ mod tests {
             failed_atom_bytes_written,
             first_intent_event_seq: 1,
             last_result_event_seq: 4,
-            reason: "closed".to_owned(),
+            reason: "closed".into(),
+            source: None,
         };
     }
 
@@ -224,10 +226,7 @@ mod tests {
 
     #[test]
     fn other_failures_are_unknown_once_the_mutation_recorded_events() {
-        let failure = Error::TerminalOperation {
-            operation: "resize child PTY",
-            reason: "failed".to_owned(),
-        };
+        let failure = Error::terminal("resize child PTY", "failed");
         assert_eq!(
             mutation_failure_effect(&failure, false),
             MutationEffect::NotApplied

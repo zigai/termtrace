@@ -13,6 +13,7 @@ use std::{
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
+use termtrace_model::error::JsonError;
 pub use termtrace_model::execution::receipt::{EVIDENCE_RECEIPT_FORMAT, EVIDENCE_RECEIPT_VERSION};
 use termtrace_model::{
     artifact::metadata::ArtifactRootRecord,
@@ -198,7 +199,7 @@ fn sign_ssh_receipt(
             // The launch failure is the reported outcome; leftover temporaries are secondary.
             drop(cleanup_temporary(&temporary, &signature_path));
 
-            return Err(command_error("launch OpenSSH signer", error.to_string()));
+            return Err(Error::external_command("launch OpenSSH signer", error));
         }
     };
 
@@ -239,7 +240,7 @@ fn sign_ssh_receipt(
         return Error::InvalidJson {
             path: receipt_path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -270,7 +271,7 @@ pub fn read_receipt(receipt_path: &Path) -> Result<EvidenceReceipt> {
         return Error::InvalidJson {
             path: receipt_path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -376,7 +377,7 @@ fn signed_payload_bytes(payload: &EvidenceReceiptPayload) -> Result<Vec<u8>> {
         return Error::InvalidJson {
             path: PathBuf::from("<evidence-receipt-payload>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?);
     return Ok(bytes);
@@ -403,7 +404,7 @@ fn run_ssh_verification(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| return command_error("launch OpenSSH verifier", error.to_string()))?;
+        .map_err(|error| return Error::external_command("launch OpenSSH verifier", error))?;
     let write_result = child
         .stdin
         .take()
@@ -411,13 +412,13 @@ fn run_ssh_verification(
         .write_all(payload);
     let status = child
         .wait()
-        .map_err(|error| return command_error("wait for OpenSSH verifier", error.to_string()))?;
+        .map_err(|error| return Error::external_command("wait for OpenSSH verifier", error))?;
 
     if let Err(error) = write_result {
         if error.kind() == ErrorKind::BrokenPipe && !status.success() {
             return Ok(false);
         }
-        return Err(command_error("write verifier payload", error.to_string()));
+        return Err(Error::external_command("write verifier payload", error));
     }
     return Ok(status.success());
 }
@@ -461,6 +462,7 @@ fn remove_temporary(path: &Path) -> Result<()> {
 fn command_error(operation: &'static str, reason: impl Into<String>) -> Error {
     return Error::ExternalCommand {
         operation,
-        reason: reason.into(),
+        reason: Some(reason.into()),
+        source: None,
     };
 }

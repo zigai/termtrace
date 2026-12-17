@@ -2,6 +2,7 @@
 
 use crate::{Error, Result};
 use std::{collections::BTreeMap, env};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::{
     protocol::capability::{
         Capability, CapabilityReport, CapabilityStatus, CAPABILITY_IDS, CORE_CAPABILITY,
@@ -54,7 +55,7 @@ pub fn semantic_capability() -> Capability {
         Err(error) => blocked(
             SEMANTIC_CAPABILITY,
             "semantic_engine_probe_failed",
-            error.to_string(),
+            format_error_chain(&error),
             "reinstall a build containing the pinned semantic engine",
         ),
     };

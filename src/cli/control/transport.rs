@@ -3,6 +3,7 @@ use crate::cli::output::path_value;
 use std::{ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _};
 use termtrace_engine::registry::SessionRegistry;
 use termtrace_model::artifact::original::{original_capture_status_path, OriginalCaptureStatus};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::protocol::control::ClockSample;
 use termtrace_model::value::path_bytes::PathValue;
 use termtrace_sdk::session::{original_capture_status, SessionStatus, SessionTarget};
@@ -256,7 +257,7 @@ pub(in crate::cli) fn run_stop(
                     "kind": "control_rejected",
                     "operation": "stop",
                     "code": error.code(),
-                    "message": error.to_string(),
+                    "message": format_error_chain(&error),
                     "details": error.details(),
                     "effect": error.effect(),
                     "retry": error.retry(),

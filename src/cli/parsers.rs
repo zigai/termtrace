@@ -1,6 +1,10 @@
 use miette::{IntoDiagnostic as _, Result, WrapErr as _};
-use std::{ffi::OsStr, path::PathBuf, result::Result as StdResult, time::Duration};
+use std::{
+    error::Error as StdError, ffi::OsStr, fmt, path::PathBuf, result::Result as StdResult,
+    time::Duration,
+};
 pub(super) use termtrace_engine::timeline::parse_time_offset_ns;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::{
     artifact::frame::FrameSettings, execution::provenance::ProvenanceCapture,
     execution::session::CaptureTarget, execution::visual_profile::VisualProfile,
@@ -8,6 +12,49 @@ use termtrace_model::{
     terminal::screen::ScreenRegion,
 };
 use termtrace_sdk::{defaults, events::EVENT_TYPES};
+
+// Clap reports a value-parser error only through its `Display`, so the cause chain is rendered
+// there instead of being exposed through `source()`.
+#[derive(Debug)]
+pub(in crate::cli) struct ParseArgError {
+    message: String,
+    source: Option<Box<dyn StdError + Send + Sync>>,
+}
+
+impl ParseArgError {
+    pub(in crate::cli) fn new(message: impl Into<String>) -> Self {
+        return Self {
+            message: message.into(),
+            source: None,
+        };
+    }
+
+    pub(in crate::cli) fn with_source(
+        message: impl Into<String>,
+        source: impl StdError + Send + Sync + 'static,
+    ) -> Self {
+        return Self {
+            message: message.into(),
+            source: Some(Box::new(source)),
+        };
+    }
+}
+
+impl fmt::Display for ParseArgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return match &self.source {
+            Some(source) => write!(
+                f,
+                "{}: {}",
+                self.message,
+                format_error_chain(source.as_ref())
+            ),
+            None => f.write_str(&self.message),
+        };
+    }
+}
+
+impl StdError for ParseArgError {}
 
 pub(super) fn parse_row_predicate(value: &str) -> Result<(u16, String)> {
     let (row, text) = value
@@ -108,38 +155,38 @@ pub(super) fn parse_diagnostic_check(value: &str) -> StdResult<DiagnosticCheck, 
     };
 }
 
-fn parse_duration(value: &str, domain: &str) -> StdResult<Duration, String> {
-    let nanoseconds =
-        parse_time_offset_ns(value).map_err(|error| return format!("{domain} {error}"))?;
+fn parse_duration(value: &str, domain: &str) -> StdResult<Duration, ParseArgError> {
+    let nanoseconds = parse_time_offset_ns(value)
+        .map_err(|error| return ParseArgError::with_source(format!("invalid {domain}"), error))?;
 
     return Ok(Duration::from_nanos(nanoseconds));
 }
 
-pub(super) fn parse_pace_duration(value: &str) -> StdResult<Duration, String> {
+pub(super) fn parse_pace_duration(value: &str) -> StdResult<Duration, ParseArgError> {
     let duration = parse_duration(value, "pace duration")?;
     if duration > Duration::from_secs(60) {
-        return Err("pace duration must not exceed 60s".to_owned());
+        return Err(ParseArgError::new("pace duration must not exceed 60s"));
     }
     return Ok(duration);
 }
 
-pub(super) fn parse_stability_duration(value: &str) -> StdResult<Duration, String> {
+pub(super) fn parse_stability_duration(value: &str) -> StdResult<Duration, ParseArgError> {
     return parse_duration(value, "stability duration");
 }
 
 /// Parse an idle interval; a flag given without a value selects the shared default.
-pub(super) fn parse_idle_interval(value: &str) -> StdResult<Duration, String> {
+pub(super) fn parse_idle_interval(value: &str) -> StdResult<Duration, ParseArgError> {
     if value.is_empty() {
         return Ok(defaults::IDLE_STABLE_FOR);
     }
     return parse_stability_duration(value);
 }
 
-pub(super) fn parse_wait_deadline_duration(value: &str) -> StdResult<Duration, String> {
+pub(super) fn parse_wait_deadline_duration(value: &str) -> StdResult<Duration, ParseArgError> {
     return parse_duration(value, "wait deadline");
 }
 
-pub(super) fn parse_media_hold_duration(value: &str) -> StdResult<Duration, String> {
+pub(super) fn parse_media_hold_duration(value: &str) -> StdResult<Duration, ParseArgError> {
     return parse_duration(value, "media hold duration");
 }
 
@@ -208,31 +255,35 @@ pub(super) fn parse_provenance_rule(value: &str) -> StdResult<(String, Provenanc
     return Ok((name.to_owned(), capture));
 }
 
-pub(super) fn parse_capture_target(value: &str) -> StdResult<CaptureTarget, String> {
+pub(super) fn parse_capture_target(value: &str) -> StdResult<CaptureTarget, ParseArgError> {
     let Some((width, height)) = value.split_once(['x', 'X']) else {
-        return Err("viewport must use WIDTHxHEIGHT, for example 1920x1080".to_owned());
+        return Err(ParseArgError::new(
+            "viewport must use WIDTHxHEIGHT, for example 1920x1080",
+        ));
     };
     let width = width
         .parse::<u16>()
-        .map_err(|error| return format!("invalid viewport width: {error}"))?;
+        .map_err(|error| return ParseArgError::with_source("invalid viewport width", error))?;
 
     let height = height
         .parse::<u16>()
-        .map_err(|error| return format!("invalid viewport height: {error}"))?;
+        .map_err(|error| return ParseArgError::with_source("invalid viewport height", error))?;
 
     if width == 0 || height == 0 {
-        return Err("viewport dimensions must be non-zero".to_owned());
+        return Err(ParseArgError::new("viewport dimensions must be non-zero"));
     }
     return Ok(CaptureTarget::new(width, height));
 }
 
-pub(super) fn parse_font_size(value: &str) -> StdResult<String, String> {
+pub(super) fn parse_font_size(value: &str) -> StdResult<String, ParseArgError> {
     let size = value
         .parse::<f32>()
-        .map_err(|error| return format!("invalid font size: {error}"))?;
+        .map_err(|error| return ParseArgError::with_source("invalid font size", error))?;
 
     if !size.is_finite() || size <= 0.0 {
-        return Err("font size must be a positive finite number".to_owned());
+        return Err(ParseArgError::new(
+            "font size must be a positive finite number",
+        ));
     }
     return Ok(value.to_owned());
 }
@@ -247,31 +298,33 @@ pub(super) fn parse_rgb_color(value: &str) -> StdResult<String, String> {
     return Ok(format!("#{}", hex.to_ascii_lowercase()));
 }
 
-pub(super) fn parse_visual_profile(value: &str) -> StdResult<VisualProfile, String> {
+pub(super) fn parse_visual_profile(value: &str) -> StdResult<VisualProfile, ParseArgError> {
     let profile: VisualProfile = serde_json::from_str(value)
-        .map_err(|error| return format!("invalid visual profile: {error}"))?;
+        .map_err(|error| return ParseArgError::with_source("invalid visual profile", error))?;
     return profile
         .normalized()
-        .map_err(|error| return error.to_string());
+        .map_err(|error| return ParseArgError::with_source("invalid visual profile", error));
 }
 
-pub(super) fn parse_frame_settings(value: &str) -> StdResult<FrameSettings, String> {
+pub(super) fn parse_frame_settings(value: &str) -> StdResult<FrameSettings, ParseArgError> {
     let json = match value.strip_prefix('@') {
-        Some(path) => fs_err::read_to_string(path).map_err(|error| return error.to_string())?,
+        Some(path) => fs_err::read_to_string(path).map_err(|error| {
+            return ParseArgError::with_source(format!("read frame settings `{path}`"), error);
+        })?,
         None => value.to_owned(),
     };
     return serde_json::from_str(&json)
-        .map_err(|error| return format!("invalid frame settings: {error}"));
+        .map_err(|error| return ParseArgError::with_source("invalid frame settings", error));
 }
 
-pub(super) fn parse_bounded_screen_regex(value: &str) -> StdResult<String, String> {
+pub(super) fn parse_bounded_screen_regex(value: &str) -> StdResult<String, ParseArgError> {
     let predicate = ScreenPredicate::MatchesRegex {
         pattern: value.to_owned(),
     };
 
     predicate
         .compile()
-        .map_err(|error| return error.to_string())?;
+        .map_err(|error| return ParseArgError::with_source("invalid screen regex", error))?;
 
     return Ok(value.to_owned());
 }
@@ -298,16 +351,22 @@ mod tests {
 
     #[test]
     fn duration_parsers_enforce_domain_limits() {
-        assert_eq!(parse_pace_duration("60s"), Ok(Duration::from_secs(60)));
-        assert!(parse_pace_duration("61s").is_err());
-        assert_eq!(parse_stability_duration("90s"), Ok(Duration::from_secs(90)));
         assert_eq!(
-            parse_wait_deadline_duration("2m"),
-            Ok(Duration::from_secs(120))
+            parse_pace_duration("60s").expect("valid pace duration"),
+            Duration::from_secs(60)
+        );
+        assert!(parse_pace_duration("61s").is_err());
+        assert_eq!(
+            parse_stability_duration("90s").expect("valid stability duration"),
+            Duration::from_secs(90)
         );
         assert_eq!(
-            parse_media_hold_duration("01:30"),
-            Ok(Duration::from_secs(90))
+            parse_wait_deadline_duration("2m").expect("valid wait deadline"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            parse_media_hold_duration("01:30").expect("valid media hold duration"),
+            Duration::from_secs(90)
         );
         assert!(parse_stability_duration("invalid").is_err());
         assert!(parse_wait_deadline_duration("invalid").is_err());
@@ -333,11 +392,15 @@ mod tests {
         let missing =
             parse_frame_settings(&format!("@{}", directory.path().join("absent").display()))
                 .expect_err("a missing file must fail");
-        assert!(missing.contains("absent"), "{missing}");
+        assert!(missing.to_string().contains("absent"), "{missing}");
 
         let unknown =
             parse_frame_settings(r#"{"unknown": true}"#).expect_err("an unknown field must fail");
-        assert!(unknown.contains("invalid frame settings"), "{unknown}");
+        let unknown = unknown.to_string();
+        assert!(
+            unknown.contains("invalid frame settings") && unknown.contains("unknown field"),
+            "{unknown}"
+        );
     }
 }
 

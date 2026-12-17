@@ -10,7 +10,7 @@ use super::super::{
     presentation::{find_text_regions, LiveTerminal},
     support::{
         actor_boundaries, control_error_response, control_rejected, deliver_response,
-        finish_with_cleanup, terminal_error, validate_control_input,
+        finish_with_cleanup, validate_control_input,
     },
     termination::Fact,
 };
@@ -19,7 +19,6 @@ use super::screen::{
     MAX_SCREEN_WAITERS,
 };
 use crate::{Error, Result};
-use nix::errno::Errno;
 use std::time::{Duration, Instant};
 use termtrace_evidence::event_log::EventLogWriter;
 use termtrace_model::terminal::screen::viewport_text;

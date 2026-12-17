@@ -5,6 +5,7 @@
 //! returns the original bytes. Each model type converts through the same code; nothing
 //! here knows field names.
 
+use crate::errors::value_error;
 use crate::input::Input;
 use pyo3::{
     exceptions::PyValueError,
@@ -19,7 +20,7 @@ use termtrace_model::value::{ByteString, BYTES_MARKER, DECIMAL_MARKER, PATH_MARK
 use termtrace_sdk::contracts::types::input_name;
 
 /// Python module that defines every generated model type.
-pub const TYPES_MODULE: &str = "termtrace.types";
+pub(crate) const TYPES_MODULE: &str = "termtrace.types";
 
 /// A model value returned to Python as plain data of its generated type.
 pub struct Model<T>(pub T);
@@ -98,7 +99,7 @@ fn model_type<T: JsonSchema>() -> TypeInfo {
 /// # Errors
 ///
 /// Fails when the value's `Serialize` implementation fails or a marker carries malformed data.
-pub fn to_python<'py, T: Serialize + ?Sized>(
+pub(crate) fn to_python<'py, T: Serialize + ?Sized>(
     py: Python<'py>,
     value: &T,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -114,12 +115,12 @@ pub fn to_python<'py, T: Serialize + ?Sized>(
 /// # Errors
 ///
 /// Raises `TypeError` or `ValueError` describing the first value that does not match `T`.
-pub fn from_python<T: DeserializeOwned>(object: &Bound<'_, PyAny>) -> PyResult<T> {
+pub(crate) fn from_python<T: DeserializeOwned>(object: &Bound<'_, PyAny>) -> PyResult<T> {
     return T::deserialize(Input::new(object)).map_err(|error| return error.0);
 }
 
 /// Serialization failure carrying the Python exception to raise.
-pub struct HostError(PyErr);
+pub(crate) struct HostError(PyErr);
 
 impl fmt::Debug for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -168,7 +169,7 @@ impl<'py> Host<'py> {
             serde::Deserialize::deserialize(serde::de::value::StrDeserializer::<
                 serde::de::value::Error,
             >::new(text.to_str()?))
-            .map_err(|error| return HostError(PyValueError::new_err(error.to_string())))?;
+            .map_err(|error| return HostError(value_error(&error)))?;
 
         return Ok(PyBytes::new(self.py, bytes.as_bytes()).into_any());
     }
@@ -179,7 +180,7 @@ impl<'py> Host<'py> {
             .to_str()
             .map_err(HostError)?
             .parse::<u128>()
-            .map_err(|error| return HostError(PyValueError::new_err(error.to_string())))?;
+            .map_err(|error| return HostError(value_error(&error)))?;
 
         let Ok(int) = value.into_pyobject(self.py);
 

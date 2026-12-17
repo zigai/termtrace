@@ -1,8 +1,11 @@
 use crate::{Error, Result};
 use std::path::PathBuf;
+use termtrace_model::error::JsonError;
 use termtrace_model::terminal::{
     observation::ObservationFrame, screen::viewport_text, state::SemanticState,
 };
+
+pub(super) const OBSERVE_OPERATION: &str = "observe terminal state";
 
 pub(super) fn frame_from_state(state: &SemanticState) -> ObservationFrame {
     return ObservationFrame {
@@ -26,16 +29,9 @@ pub(super) fn frame_hash(frame: &ObservationFrame) -> Result<String> {
         return Error::InvalidJson {
             path: PathBuf::from("<observation-frame>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
     return Ok(blake3::hash(&bytes).to_hex().to_string());
-}
-
-pub(super) fn observation_error(reason: impl Into<String>) -> Error {
-    return Error::TerminalOperation {
-        operation: "observe terminal state",
-        reason: reason.into(),
-    };
 }

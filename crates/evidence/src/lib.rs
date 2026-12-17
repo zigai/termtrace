@@ -6,7 +6,6 @@
 mod auxiliary;
 mod storage;
 
-/// Evidence storage failure.
 pub use storage::{Error, Result};
 
 /// Derived-artifact storage and verification.

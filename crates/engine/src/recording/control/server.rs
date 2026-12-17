@@ -7,7 +7,7 @@
 use super::super::{
     inbox::RuntimeSender,
     model::{ResponseSender, RuntimeMessage},
-    support::{finish_with_cleanup, terminal_error, thread_panicked},
+    support::{finish_with_cleanup, thread_panicked},
 };
 use super::transport::{control_socket_address, validate_frame};
 use crate::{Error, Result};
@@ -32,6 +32,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use termtrace_model::error::format_error_chain;
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     protocol::control::{
         ActionPostconditionResult, ControlErrorDetails, ControlPayload, ControlRequest,
@@ -83,28 +85,22 @@ pub(in crate::recording) fn spawn(
 ) -> Result<ControlWorker> {
     let address = control_socket_address(socket_name)?;
     let listener = UnixListener::bind_addr(&address).map_err(|error| {
-        return terminal_error("bind abstract control socket", error.to_string());
+        return Error::terminal_failed("bind abstract control socket", error);
     })?;
     listener.set_nonblocking(true).map_err(|error| {
-        return terminal_error("configure abstract control socket", error.to_string());
+        return Error::terminal_failed("configure abstract control socket", error);
     })?;
 
     let (stop_accepting_read, stop_accepting) = pipe().map_err(|error| {
-        return terminal_error(
-            "create control listener cancellation pipe",
-            error.to_string(),
-        );
+        return Error::terminal_failed("create control listener cancellation pipe", error);
     })?;
 
     let (cancel_read, cancel) = pipe().map_err(|error| {
-        return terminal_error(
-            "create control request cancellation pipe",
-            error.to_string(),
-        );
+        return Error::terminal_failed("create control request cancellation pipe", error);
     })?;
 
     let (wake_read, wake) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).map_err(|error| {
-        return terminal_error("create control response wake-up pipe", error.to_string());
+        return Error::terminal_failed("create control response wake-up pipe", error);
     })?;
 
     let thread = thread::Builder::new()
@@ -120,7 +116,7 @@ pub(in crate::recording) fn spawn(
             };
 
             if let Err(error) = server.run() {
-                let reason = error.to_string();
+                let reason = format_error_chain(&error);
 
                 if let Err(delivery) = sender.try_send(RuntimeMessage::ControlServerFailed(reason))
                 {
@@ -136,7 +132,7 @@ pub(in crate::recording) fn spawn(
                 tracing::debug!("recording runtime stopped before the control server finished");
             }
         })
-        .map_err(|error| return terminal_error("spawn control server", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("spawn control server", error))?;
 
     tracing::debug!(socket = socket_name, "abstract control socket ready");
 
@@ -253,7 +249,7 @@ impl ControlServer<'_> {
                     Ok(_) => {}
                     Err(Errno::EINTR) => continue,
                     Err(error) => {
-                        return Err(terminal_error("poll control socket", error.to_string()));
+                        return Err(Error::terminal_failed("poll control socket", error));
                     }
                 }
 
@@ -323,10 +319,7 @@ impl ControlServer<'_> {
                 Ok((stream, _)) => stream,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => {
-                    return Err(terminal_error(
-                        "accept control connection",
-                        error.to_string(),
-                    ));
+                    return Err(Error::terminal_failed("accept control connection", error));
                 }
             };
 
@@ -359,9 +352,9 @@ impl ControlServer<'_> {
                 Ok(0) | Err(Errno::EAGAIN) => return Ok(()),
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => {
-                    return Err(terminal_error(
+                    return Err(Error::terminal_failed(
                         "read control response wake-up",
-                        error.to_string(),
+                        error,
                     ));
                 }
             }
@@ -462,7 +455,7 @@ impl ControlServer<'_> {
             return Error::InvalidJson {
                 path: PathBuf::from("<control-socket>"),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 
@@ -566,7 +559,7 @@ impl ControlServer<'_> {
 
 fn authenticate(stream: &UnixStream) -> Result<()> {
     let credentials = getsockopt(stream, PeerCredentials)
-        .map_err(|error| return terminal_error("authenticate control peer", error.to_string()))?;
+        .map_err(|error| return Error::terminal_failed("authenticate control peer", error))?;
 
     if credentials.uid() != Uid::effective().as_raw() {
         return Err(Error::ControlRejected {
@@ -576,10 +569,7 @@ fn authenticate(stream: &UnixStream) -> Result<()> {
     }
 
     stream.set_nonblocking(true).map_err(|error| {
-        return terminal_error(
-            "configure nonblocking control connection",
-            error.to_string(),
-        );
+        return Error::terminal_failed("configure nonblocking control connection", error);
     })?;
 
     return Ok(());
@@ -657,13 +647,13 @@ fn read_request(
             Err(error) if error.kind() == ErrorKind::WouldBlock => break,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {
-                return Err(terminal_error("read control request", error.to_string()));
+                return Err(Error::terminal_failed("read control request", error));
             }
         }
     }
 
     if wakeup.now >= deadline {
-        return Err(terminal_error(
+        return Err(Error::terminal(
             "read control request",
             "request read deadline exceeded",
         ));
@@ -724,7 +714,7 @@ fn actor_failure(
     operation: &'static str,
     now: Instant,
 ) -> Transition {
-    tracing::warn!(error = %terminal_error(operation, message), "control connection failed");
+    tracing::warn!(error = %Error::terminal(operation, message), "control connection failed");
 
     let response = ControlResponse {
         version: CONTROL_PROTOCOL_VERSION,
@@ -777,7 +767,7 @@ fn write_response(
     {
         match stream.write(remaining) {
             Ok(0) => {
-                return Err(terminal_error(
+                return Err(Error::terminal(
                     "write control response",
                     "control peer closed connection prematurely",
                 ));
@@ -785,7 +775,7 @@ fn write_response(
             Ok(count) => written = written.saturating_add(count),
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 if now >= deadline {
-                    return Err(terminal_error(
+                    return Err(Error::terminal(
                         "write control response",
                         "response write deadline exceeded",
                     ));
@@ -798,7 +788,7 @@ fn write_response(
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {
-                return Err(terminal_error("write control response", error.to_string()));
+                return Err(Error::terminal_failed("write control response", error));
             }
         }
     }
@@ -811,7 +801,7 @@ fn encode_response(response: &ControlResponse, success_effect: MutationEffect) -
         return Error::InvalidJson {
             path: PathBuf::from("<control-socket>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -837,7 +827,7 @@ fn encode_response(response: &ControlResponse, success_effect: MutationEffect) -
             return Error::InvalidJson {
                 path: PathBuf::from("<control-socket>"),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?
     } else {
@@ -942,9 +932,9 @@ impl ControlWorker {
     pub(in crate::recording) fn begin_shutdown(&self) -> Result<()> {
         return match fd_write(&self.stop_accepting, b"x") {
             Ok(_) | Err(Errno::EPIPE) => Ok(()),
-            Err(error) => Err(terminal_error(
+            Err(error) => Err(Error::terminal_failed(
                 "stop accepting control connections",
-                error.to_string(),
+                error,
             )),
         };
     }
@@ -953,7 +943,7 @@ impl ControlWorker {
         let stop_accepting_result = self.begin_shutdown();
         let cancel_result = match fd_write(&self.cancel, b"x") {
             Ok(_) | Err(Errno::EPIPE) => Ok(()),
-            Err(error) => Err(terminal_error("cancel control server", error.to_string())),
+            Err(error) => Err(Error::terminal_failed("cancel control server", error)),
         };
 
         let join_result = self

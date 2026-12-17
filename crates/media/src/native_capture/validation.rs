@@ -15,6 +15,7 @@ use termtrace_model::artifact::visual::VideoMapEntry;
 use termtrace_model::artifact::visual::{
     VisualManifest, GHOSTTY_EFFECTIVE_CONFIG_NAME, VISUAL_MANIFEST_VERSION,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::terminal::replay::ReplayEndpoint;
 
 /// Verify a persistent-worker screenshot and its exact canonical replay endpoint.
@@ -107,11 +108,7 @@ fn bounded_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         return Err(invalid("native artifact JSON exceeds 1 MiB"));
     }
     return serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     });
 }
 
@@ -483,7 +480,10 @@ pub fn validated_visual_manifests_for_state(
                         total_bytes.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
 
                     let mapped: VideoMapEntry = serde_json::from_slice(&line).map_err(|error| {
-                        return invalid(format!("invalid native video-map entry: {error}"));
+                        return Error::InvalidReplay {
+                            reason: "invalid native video-map entry".to_owned(),
+                            source: Some(Box::new(JsonError::new(error))),
+                        };
                     })?;
 
                     if mapped.state_id == state_id {

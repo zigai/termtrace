@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     str,
 };
+use termtrace_model::error::JsonError;
 pub use termtrace_model::execution::request_journal::{
     MUTATION_JOURNAL_FORMAT, MUTATION_JOURNAL_VERSION,
 };
@@ -243,7 +244,7 @@ impl MutationJournal {
             return Error::InvalidJson {
                 path: self.path.clone(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         };
         let response_json = to_raw_value(&response).map_err(invalid_json)?;
@@ -354,7 +355,7 @@ pub fn guarded_command_hash(
         return Error::InvalidJson {
             path: PathBuf::from("<guarded-control-command>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -700,7 +701,7 @@ impl JournalObserver<'_> {
                 return Error::InvalidJson {
                     path: self.path.to_path_buf(),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })
             .and_then(|header_bytes| {
@@ -820,7 +821,7 @@ fn decode_record(
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -841,7 +842,7 @@ fn decode_record(
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     };
     let stored: StoredRecord<'_> = serde_json::from_str(line).map_err(invalid_json)?;
@@ -924,7 +925,7 @@ fn hash_body<Response: Serialize + ?Sized>(
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 

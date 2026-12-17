@@ -372,11 +372,8 @@ fn run_direct(
         }
     }
 
-    let clipboard_backend = if options.clipboard {
-        Some(copy_png_to_clipboard(&png).map_err(|message| return miette::miette!(message))?)
-    } else {
-        None
-    };
+    let clipboard_backend =
+        if options.clipboard { Some(copy_png_to_clipboard(&png)?) } else { None };
 
     let byte_count = if let Some(out) = &options.out {
         write_image_output(out, &png, options.overwrite).into_diagnostic()?

@@ -1,5 +1,5 @@
 use super::{
-    analysis_error, detect_cursor_jumps, detect_dirty_discrepancies, detect_redundant_full_redraw,
+    detect_cursor_jumps, detect_dirty_discrepancies, detect_redundant_full_redraw,
     detect_transients, native_correlations_for_state, BoundedFindings, EffectEvidence, IdSample,
     ValidatedVisualManifest,
 };
@@ -9,7 +9,7 @@ use crate::{
         ValidatedSession,
     },
     timeline::stream::TokenCursor,
-    Result,
+    Error, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension as _, Statement};
 use std::{
@@ -397,7 +397,9 @@ fn diagnose_recording(
     });
 
     if source != SourceIdentity::capture_candidate(session)? {
-        return Err(analysis_error("canonical source changed during diagnosis"));
+        return Err(Error::invalid_replay(
+            "canonical source changed during diagnosis",
+        ));
     }
     return Ok(DiagnoseReport {
         format: "termtrace-diagnose".to_owned(),
@@ -424,7 +426,10 @@ struct DiagnosticStore {
 impl DiagnosticStore {
     fn new() -> Result<Self> {
         let directory = tempfile::tempdir().map_err(|error| {
-            return analysis_error(format!("create diagnostic temporary directory: {error}"));
+            return Error::invalid_replay_with_source(
+                "create diagnostic temporary directory",
+                error,
+            );
         })?;
         let connection =
             Connection::open(directory.path().join("diagnostics.sqlite3")).map_err(sql_error)?;
@@ -654,5 +659,5 @@ fn finding(
 }
 
 fn sql_error(error: rusqlite::Error) -> crate::Error {
-    return analysis_error(format!("diagnostic temporary index: {error}"));
+    return Error::invalid_replay_with_source("diagnostic temporary index", error);
 }

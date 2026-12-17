@@ -1,9 +1,10 @@
 use crate::{
-    error::{invalid, operation},
+    error::{invalid, invalid_with_source, operation},
     Error, Result,
 };
 use serde::de::Error as _;
 use std::{collections::BTreeMap, path::Path};
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::environment::EnvironmentSpec,
     scenario::{Scenario, ScenarioEnvironment, ScenarioStep, SCENARIO_VERSION},
@@ -37,14 +38,14 @@ pub(super) fn read(path: impl AsRef<Path>) -> Result<Scenario> {
             return Error::InvalidJson {
                 path: path.to_path_buf(),
                 json_path,
-                source,
+                source: JsonError::new(source),
             };
         })?;
     deserializer.end().map_err(|source| {
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -82,7 +83,7 @@ pub(super) fn validate(scenario: &Scenario) -> Result<()> {
 
     to_environment_spec(&scenario.launch.environment)?
         .validate()
-        .map_err(|error| return invalid(error.to_string()))?;
+        .map_err(|error| return invalid_with_source("invalid launch environment", error))?;
 
     for step in &scenario.steps {
         match step {
@@ -265,6 +266,7 @@ pub(crate) fn validate_snapshot_name(name: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use termtrace_model::error::format_error_chain;
 
     #[test]
     fn strict_scenario_parses_typed_steps() {
@@ -446,17 +448,13 @@ mod tests {
         .expect("write scenario");
 
         let error = read(&path).expect_err("invalid environment value");
-        assert!(!error.to_string().contains("100000000"));
+        assert!(!format_error_chain(&error).contains("100000000"));
 
-        let Error::InvalidJson {
-            json_path, source, ..
-        } = error
-        else {
+        let Error::InvalidJson { json_path, .. } = error else {
             panic!("expected JSON diagnostic");
         };
 
         assert_eq!(json_path, "launch.environment.set.TOKEN");
-        assert!(!source.to_string().contains("100000000"));
     }
 
     #[test]

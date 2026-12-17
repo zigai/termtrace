@@ -1,8 +1,7 @@
 use super::{
     capture::{preserve_failed, require_native_tools, validate_options, DisplayScaling},
     capture_io::{
-        check_cancelled, command_output, command_output_in_profile, external_error, outcome,
-        secure_permissions,
+        check_cancelled, command_output, command_output_in_profile, outcome, secure_permissions,
     },
     index::{validate_acquisition_frames, write_original_acquisition_map},
     media::{
@@ -171,7 +170,7 @@ pub fn capture_original(
         || !request.helper.is_absolute()
         || options.session_directory.exists()
     {
-        return Err(external_error(
+        return Err(Error::external(
             "original capture",
             "requires a new session and full execution video",
         ));
@@ -180,7 +179,7 @@ pub fn capture_original(
     if request.backend == OriginalCaptureBackend::WaylandPortal
         && (request.window.is_some() || request.grid != OriginalGrid::ViewportDerived)
     {
-        return Err(external_error(
+        return Err(Error::external(
             "original capture",
             "window layout and exact grids require the private X11 backend",
         ));
@@ -189,7 +188,7 @@ pub fn capture_original(
     if request.window.is_some_and(|window| {
         return window.width > options.width || window.height > options.height;
     }) {
-        return Err(external_error(
+        return Err(Error::external(
             "original capture",
             "the terminal window must fit inside the capture canvas",
         ));
@@ -199,7 +198,7 @@ pub fn capture_original(
         .session_directory
         .parent()
         .filter(|path| return path.is_dir())
-        .ok_or_else(|| return external_error("original capture", "session parent must exist"))?;
+        .ok_or_else(|| return Error::external("original capture", "session parent must exist"))?;
 
     let destination = options
         .destination
@@ -214,7 +213,7 @@ pub fn capture_original(
         .parent()
         .filter(|parent| return parent.is_dir() || *parent == options.session_directory)
         .ok_or_else(|| {
-            return external_error(
+            return Error::external(
                 "original capture",
                 "destination parent must exist or be the new session",
             );
@@ -234,7 +233,7 @@ pub fn capture_original(
     );
 
     if request.staging.parent() != Some(parent) || request.staging.exists() {
-        return Err(external_error(
+        return Err(Error::external(
             "original capture",
             "staging must be a new directory beside the session",
         ));
@@ -423,7 +422,7 @@ fn publish(
 
     result
         .validate()
-        .map_err(|reason| return external_error("original capture result", reason))?;
+        .map_err(|reason| return Error::external("original capture result", reason))?;
     return Ok(result);
 }
 
@@ -453,7 +452,7 @@ fn stage<E: Into<Error>>(
 fn grid_mismatch(expected: CellGrid, observed: CellGrid, stage: &str) -> Error {
     return Error::OriginalCapture {
         code: OriginalCaptureFailure::GridMismatch,
-        source: Box::new(external_error(
+        source: Box::new(Error::external(
             "original capture",
             format!(
                 "{stage}: Ghostty shows {}x{} cells instead of the requested {}x{}",
@@ -493,7 +492,7 @@ fn prepare_terminal(
         },
     )?
     .ok_or_else(|| {
-        return external_error(
+        return Error::external(
             "original capture",
             "timed out waiting for the captured terminal device",
         );
@@ -511,7 +510,7 @@ fn prepare_terminal(
             check_cancelled(cancelled, "original capture")?;
 
             if Instant::now() >= deadline {
-                return Err(external_error(
+                return Err(Error::external(
                     "original capture",
                     "the terminal window did not take the requested size",
                 ));
@@ -530,7 +529,7 @@ fn prepare_terminal(
                 |(code, message)| {
                     return Error::OriginalCapture {
                         code: OriginalCaptureFailure::GridMismatch,
-                        source: Box::new(external_error(code, message)),
+                        source: Box::new(Error::external(code, message)),
                     };
                 },
             )?;
@@ -605,11 +604,7 @@ fn write_window_resizes(staging: &Path, records: &[WindowResizeRecord]) -> Resul
 
     for record in records {
         serde_json::to_writer(&mut bytes, record).map_err(|source| {
-            return Error::InvalidJson {
-                path: path.clone(),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(path.clone(), "$", source);
         })?;
         bytes.push(b'\n');
     }
@@ -660,11 +655,7 @@ fn capture_staged(
     if let Some(report) = &options.geometry_solver {
         let path = staging.join("geometry-solver.json");
         let bytes = serde_json::to_vec_pretty(report).map_err(|source| {
-            return Error::InvalidJson {
-                path: path.clone(),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(path.clone(), "$", source);
         })?;
 
         write_secure(&path, &bytes).map_err(stage(StartupFailed, cancelled))?;
@@ -812,7 +803,7 @@ fn capture_staged(
         return classify(
             AcquisitionFailed,
             cancelled,
-            external_error("original capture", "capture process was not started"),
+            Error::external("original capture", "capture process was not started"),
         );
     })?;
 
@@ -874,7 +865,7 @@ fn capture_staged(
 
         validate_completion_summary_candidate(&options.session_directory, &summary, &completion)?;
         if completion.failure.is_some() {
-            return Err(external_error(
+            return Err(Error::external(
                 "original capture",
                 "recorder reported an evidence failure",
             ));
@@ -890,7 +881,7 @@ fn capture_staged(
         let recorder_status = status
             .trim()
             .parse::<u8>()
-            .map_err(|error| return external_error("original capture", error))?;
+            .map_err(|error| return Error::external_with_source("original capture", error))?;
 
         let expected_status = recorder_exit_status(
             completion.exit_code,
@@ -899,7 +890,7 @@ fn capture_staged(
         );
 
         if Some(recorder_status) != expected_status {
-            return Err(external_error(
+            return Err(Error::external(
                 "original capture",
                 "recorder exit status does not match canonical completion",
             ));
@@ -919,7 +910,7 @@ fn capture_staged(
         return Err(classify(
             RecordingFailed,
             cancelled,
-            external_error(
+            Error::external(
                 "original capture",
                 "recorded configuration differs from original terminal configuration",
             ),
@@ -994,7 +985,7 @@ fn capture_staged(
             .and_then(serde_json::Value::as_str)
             .and_then(|value| return value.parse().ok())
             .ok_or_else(|| {
-                return external_error("original capture", "missing encoded frame count");
+                return Error::external("original capture", "missing encoded frame count");
             })?;
 
         let capture_started = match backend {
@@ -1005,7 +996,7 @@ fn capture_staged(
         };
 
         if capture_started > session.started_unix_ns {
-            return Err(external_error(
+            return Err(Error::external(
                 "original capture",
                 "first frame was acquired after execution began",
             ));
@@ -1088,11 +1079,7 @@ fn capture_staged(
 
         validate_visual_manifest(&manifest)?;
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|source| {
-            return Error::InvalidJson {
-                path: staging.join("manifest.json"),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(staging.join("manifest.json"), "$", source);
         })?;
 
         write_secure(&staging.join("manifest.json"), &bytes)?;
@@ -1141,7 +1128,7 @@ fn wait_for_acquisition(
         },
     )?
     .ok_or_else(|| {
-        return external_error(
+        return Error::external(
             "original capture",
             "timed out waiting for first acquired video frame",
         );
@@ -1159,7 +1146,7 @@ pub fn verify_original_capture(
     completion: &SessionCompletion,
     result: &MediaArtifactResult,
 ) -> Result<()> {
-    let mismatch = |reason: &str| return external_error("original capture verification", reason);
+    let mismatch = |reason: &str| return Error::external("original capture verification", reason);
     result
         .validate()
         .map_err(|reason| return mismatch(&reason))?;
@@ -1217,11 +1204,7 @@ pub fn verify_original_capture(
     }
 
     let manifest: VisualManifest = serde_json::from_slice(&manifest_bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: manifest_path,
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(manifest_path, "$", source);
     })?;
 
     let colors = EventLogSummary::read(session.join(&session_manifest.event_log))?

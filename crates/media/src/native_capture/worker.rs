@@ -1,8 +1,8 @@
 use super::{
     capture::{preserve_failed, DisplayScaling},
     capture_io::{
-        check_cancelled, command_output, command_output_in_profile, external_error, read_json,
-        secure_permissions, unix_now_ns,
+        check_cancelled, command_output, command_output_in_profile, read_json, secure_permissions,
+        unix_now_ns,
     },
     media::{capture_stable_x11_frame_with_check, probe_screenshot},
     process::{
@@ -18,6 +18,7 @@ use crate::playback::worker::{
 use serde::Serialize;
 use std::{
     env::temp_dir,
+    error::Error as StdError,
     fs,
     io::{self, Read as _, Write as _},
     net::Shutdown,
@@ -42,6 +43,7 @@ use termtrace_evidence::{
     event_log::{CanonicalBoundary, EventLogCursor},
     session::read_manifest,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::execution::layout::{self, SessionLayout};
 use termtrace_model::{
     artifact::metadata::{ArtifactMember, ArtifactSensitivity},
@@ -504,11 +506,13 @@ impl NativeReplayWorker {
         let mut request = serde_json::to_vec(&WorkerRequest::Advance {
             endpoint: endpoint.clone(),
         })
-        .map_err(|error| return failure(&error.to_string()))?;
+        .map_err(|error| {
+            return failure_with_source("could not encode worker request", JsonError::new(error));
+        })?;
         request.push(b'\n');
-        self.stream
-            .write_all(&request)
-            .map_err(|error| return failure(&error.to_string()))?;
+        self.stream.write_all(&request).map_err(|error| {
+            return failure_with_source("could not write worker request", error);
+        })?;
 
         let mut response = Vec::new();
 
@@ -536,7 +540,9 @@ impl NativeReplayWorker {
                 {
                     return Ok(None);
                 }
-                Err(error) => return Err(failure(&error.to_string())),
+                Err(error) => {
+                    return Err(failure_with_source("could not read worker response", error));
+                }
             }
 
             if response.len() > 65536 {
@@ -546,9 +552,9 @@ impl NativeReplayWorker {
         })?
         .ok_or_else(|| return failure("worker request timed out"))?;
 
-        match serde_json::from_slice(&response)
-            .map_err(|error| return failure(&error.to_string()))?
-        {
+        match serde_json::from_slice(&response).map_err(|error| {
+            return failure_with_source("could not decode worker response", JsonError::new(error));
+        })? {
             WorkerResponse::Ready {
                 endpoint: actual,
                 geometry,
@@ -707,19 +713,22 @@ impl Drop for NativeReplayWorker {
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
-    })?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|source| return Error::invalid_json(path, "$", source))?;
 
     return write_secure(path, &bytes).map_err(Error::from);
 }
 
 fn failure(reason: &str) -> Error {
-    return external_error(WORKER, reason);
+    return Error::external(WORKER, reason);
+}
+
+fn failure_with_source(reason: &str, source: impl StdError + Send + Sync + 'static) -> Error {
+    return Error::ExternalCommand {
+        operation: WORKER.to_owned(),
+        reason: Some(reason.to_owned()),
+        source: Some(Box::new(source)),
+    };
 }
 
 fn filesystem(path: &Path, source: io::Error) -> Error {

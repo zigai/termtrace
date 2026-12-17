@@ -104,11 +104,7 @@ pub(super) fn write_presentation_map(
                 cursor_mask_state_id: cursor_mask.map(|mask| return mask.state_id),
             };
             serde_json::to_writer(&mut writer, &entry).map_err(|source| {
-                return Error::InvalidJson {
-                    path: path.to_path_buf(),
-                    json_path: format!("output frame {output_frame}"),
-                    source,
-                };
+                return Error::invalid_json(path, format!("output frame {output_frame}"), source);
             })?;
             writer.write_all(b"\n").map_err(|source| {
                 return Error::Filesystem {
@@ -137,11 +133,11 @@ pub(super) fn read_semantic_frame_spans(path: &Path) -> Result<Vec<SemanticFrame
         .map(|(index, line)| {
             let line = line.map_err(filesystem)?;
             return serde_json::from_str(&line).map_err(|source| {
-                return Error::InvalidJson {
-                    path: path.to_path_buf(),
-                    json_path: format!("line {}", index.saturating_add(1)),
+                return Error::invalid_json(
+                    path,
+                    format!("line {}", index.saturating_add(1)),
                     source,
-                };
+                );
             });
         })
         .collect();

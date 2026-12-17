@@ -43,7 +43,9 @@ pub use client::{
     SendLastStep, SendOutcome, SendRequest, SendStep, Session, SessionStatus, SessionTarget,
     StopOutcome, StopRequest, Terminal,
 };
-pub use error::{ControlError, Error, ErrorKind, Result};
+pub use error::{
+    ControlError, Error, ErrorKind, ManagementContextError, ProvenEffectError, Result,
+};
 pub use events::{EventCursor, EventPage, EventsService};
 pub use integrity::IntegrityService;
 pub use locator::ScreenFrameQuery;

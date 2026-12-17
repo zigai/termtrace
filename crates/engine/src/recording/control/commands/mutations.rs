@@ -2,9 +2,9 @@ use super::{
     actor_boundaries, apply, apply_resize, control_rejected, encode_focus, find_text_regions,
     finish_with_cleanup, interpolate_cell, mode_hash, mouse_button_name, prepare_bytes,
     prepare_key, prepare_paste, presented_state_hash, supported_geometry_cell_count,
-    terminal_error, validate_control_input, ByteString, ControlCommand, ControlPayload, Errno,
-    Error, Event, EventLogWriter, Fact, FocusEvent, InputDescriptor, InputKind, InputSource,
-    Instant, MouseAction, MouseButton, OperationStatus, PointerOperation, ProcessSignal, Result,
+    validate_control_input, ByteString, ControlCommand, ControlPayload, Error, Event,
+    EventLogWriter, Fact, FocusEvent, InputDescriptor, InputKind, InputSource, Instant,
+    MouseAction, MouseButton, OperationStatus, PointerOperation, ProcessSignal, Result,
     SessionActor, TerminalGeometry, Uuid, ValidatedCommand,
 };
 use crate::recording::process::host_signal;
@@ -73,7 +73,7 @@ impl SessionActor<'_> {
                 });
             }
             ControlCommand::InputSequence { .. } | ControlCommand::Act { .. } => {
-                return Err(terminal_error(
+                return Err(Error::terminal(
                     "dispatch input sequence",
                     "paced input sequence was not scheduled by the actor",
                 ));
@@ -757,7 +757,7 @@ pub(in crate::recording) fn apply_signal(
 
     let signal_result = pid
         .and_then(ProcessGroup::from_leader)
-        .ok_or(Errno::ESRCH)
+        .ok_or_else(termtrace_process::SignalError::no_such_process)
         .and_then(|group| return group.signal(signal));
 
     let status = if signal_result.is_ok() {
@@ -773,7 +773,7 @@ pub(in crate::recording) fn apply_signal(
             error_code: signal_result
                 .as_ref()
                 .err()
-                .map(|error| format!("os_errno_{}", *error as i32)),
+                .map(|error| format!("os_errno_{}", error.raw_os_error())),
         })
         .map(|_| ())
         .map_err(Error::from);
@@ -781,7 +781,7 @@ pub(in crate::recording) fn apply_signal(
     let Some(error) = signal_result.err() else {
         return result_write;
     };
-    if missing_is_ok && error == Errno::ESRCH {
+    if missing_is_ok && error.is_no_such_process() {
         return result_write;
     }
     return finish_with_cleanup(

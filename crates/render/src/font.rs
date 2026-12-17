@@ -1,6 +1,6 @@
 //! Identity, validation, and loading for bundled deterministic semantic fonts.
 
-use crate::error::{render_error, Error, Result};
+use crate::error::{render_error, render_error_with_source, Error, FontFaceError, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use resvg::usvg::fontdb::{Database, Source};
@@ -316,10 +316,10 @@ fn load_font_set() -> Result<SemanticFontSet> {
     for face in &faces {
         let role = face.resource.role.as_str().as_bytes();
         let role_length = u16::try_from(role.len())
-            .map_err(|error| return render_error(format!("hash semantic font role: {error}")))?;
+            .map_err(|error| return render_error_with_source("hash semantic font role", error))?;
 
         let font_length = u64::try_from(face.bytes.bytes().len())
-            .map_err(|error| return render_error(format!("hash semantic font size: {error}")))?;
+            .map_err(|error| return render_error_with_source("hash semantic font size", error))?;
 
         hasher.update(&role_length.to_le_bytes());
         hasher.update(role);
@@ -422,7 +422,7 @@ fn load_font(
                 "bundled semantic font {} has unexpected family/style metadata",
                 spec.role.as_str()
             ),
-            source,
+            source: FontFaceError::new(source),
         };
     })?;
 
@@ -440,7 +440,7 @@ fn load_font(
     let coverage = load_coverage(&face);
 
     let decompressed_size = u64::try_from(bytes.bytes().len())
-        .map_err(|error| return render_error(format!("measure semantic font: {error}")))?;
+        .map_err(|error| return render_error_with_source("measure semantic font", error))?;
 
     let resource = SemanticFontResource {
         role: spec.role,
@@ -493,7 +493,7 @@ fn load_coverage(face: &Face<'_>) -> Coverage {
 
 fn decompress_font_bundle() -> Result<DecompressedFontBundle> {
     let bundle = decode_all(Cursor::new(FONT_BUNDLE_COMPRESSED)).map_err(|error| {
-        return render_error(format!("decompress bundled semantic font set: {error}"));
+        return render_error_with_source("decompress bundled semantic font set", error);
     })?;
 
     let mut cursor = 0;

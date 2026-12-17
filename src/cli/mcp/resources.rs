@@ -110,7 +110,7 @@ pub(super) async fn list(
     let arguments = ["status".to_owned(), "--json".to_owned()];
     let completed = run(&arguments, context).await?;
     let sessions = serde_json::from_slice::<Vec<ListedSession>>(&completed.stdout)
-        .map_err(|error| return ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(|error| return super::internal_error(&error))?;
 
     let resources = sessions
         .iter()
@@ -168,8 +168,7 @@ pub(super) async fn read(
             ResourceContents::text(String::from_utf8_lossy(&completed.stdout), uri)
         }
         View::Screenshot => {
-            let directory = TempDir::new()
-                .map_err(|error| return ErrorData::internal_error(error.to_string(), None))?;
+            let directory = TempDir::new().map_err(|error| return super::internal_error(&error))?;
             let destination = directory.path().join("screenshot");
             let arguments = [
                 "screenshot".to_owned(),
@@ -179,7 +178,7 @@ pub(super) async fn read(
             ];
             let completed = run(&arguments, context).await?;
             let png = serde_json::from_slice::<Value>(&completed.stdout)
-                .map_err(|error| return error.to_string())
+                .map_err(|error| return super::format_error_chain(&error))
                 .and_then(|output| return super::screenshot_png(&output))
                 .map_err(|message| return ErrorData::internal_error(message, None))?;
 

@@ -2,6 +2,7 @@ use super::args::{SendArgs, SendScreen};
 use super::input::parse_atom;
 use super::*;
 use std::{fmt::Write as _, mem::take};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::{
     protocol::control::{PointerOperation, ProcessSignal},
     protocol::mutation::{MutationEffect, Retry},
@@ -1169,7 +1170,7 @@ pub(super) fn error_response(
         ok: false,
         response_type: "action",
         code: error.code(),
-        message: error.to_string(),
+        message: format_error_chain(error),
         request_id,
         input: ActionFailedInputSummary {
             effect,

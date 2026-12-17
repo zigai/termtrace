@@ -19,6 +19,7 @@ use termtrace_evidence::{
     artifact::{commit_directory, write_secure},
     event_log::EventLogCursor,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::event::Event,
     execution::layout::SessionLayout,
@@ -84,7 +85,7 @@ pub fn summarize(
     }
 
     if state_count == 0 {
-        return Err(review_error(
+        return Err(Error::invalid_replay(
             "completed session contains no semantic states",
         ));
     }
@@ -176,7 +177,10 @@ pub fn export_state(
     let validated = ValidatedSession::open(&session)?;
     let inspection = inspect_validated(&validated, StateSelector::StateId(state_id), None)
         .map_err(|error| {
-            return review_error(format!("review state {state_id} does not exist: {error}"));
+            return Error::invalid_replay_with_source(
+                format!("review state {state_id} does not exist"),
+                error,
+            );
         })?;
 
     validated.check()?;
@@ -185,7 +189,7 @@ pub fn export_state(
         return Error::InvalidJson {
             path: PathBuf::from("<review-state>"),
             json_path: "$".to_owned(),
-            source: source_error,
+            source: JsonError::new(source_error),
         };
     })?;
 
@@ -193,12 +197,14 @@ pub fn export_state(
 
     let destination = destination.as_ref();
     if destination.exists() {
-        return Err(review_error("review export destination already exists"));
+        return Err(Error::invalid_replay(
+            "review export destination already exists",
+        ));
     }
 
     let parent = destination
         .parent()
-        .ok_or_else(|| return review_error("review export destination has no parent"))?;
+        .ok_or_else(|| return Error::invalid_replay("review export destination has no parent"))?;
 
     fs::create_dir_all(parent)
         .map_err(|source_error| return filesystem_error(parent, source_error))?;
@@ -251,7 +257,7 @@ fn export_into(
         return Error::InvalidJson {
             path: temporary.join("manifest.json"),
             json_path: "$".to_owned(),
-            source: source_error,
+            source: JsonError::new(source_error),
         };
     })?;
     manifest_json.push(b'\n');
@@ -259,7 +265,7 @@ fn export_into(
 
     let parent = destination
         .parent()
-        .ok_or_else(|| return review_error("review export destination has no parent"))?;
+        .ok_or_else(|| return Error::invalid_replay("review export destination has no parent"))?;
 
     commit_directory(parent, temporary, destination, false)?;
 
@@ -290,7 +296,7 @@ fn validate_query(query: &str) -> Result<()> {
     if !query.is_empty() && query.len() <= 4096 {
         return Ok(());
     }
-    return Err(review_error(
+    return Err(Error::invalid_replay(
         "review search must contain 1 through 4096 bytes",
     ));
 }
@@ -298,9 +304,7 @@ fn validate_query(query: &str) -> Result<()> {
 fn temporary_export_path(parent: &Path) -> Result<PathBuf> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|source| {
-            return review_error(format!("system clock precedes Unix epoch: {source}"));
-        })?
+        .map_err(|source| return Error::ClockBeforeEpoch { source })?
         .as_nanos();
 
     return Ok(parent.join(format!(".review-export-{}-{timestamp}.tmp", process::id())));
@@ -310,12 +314,5 @@ fn filesystem_error(path: &Path, source: io::Error) -> Error {
     return Error::Filesystem {
         path: path.to_path_buf(),
         source,
-    };
-}
-
-fn review_error(reason: impl Into<String>) -> Error {
-    return Error::InvalidReplay {
-        reason: reason.into(),
-        source: None,
     };
 }

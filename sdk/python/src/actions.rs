@@ -1,6 +1,6 @@
 //! Fluent action builder for executing state-guarded terminal input in Python.
 
-use crate::errors::{mutation_err, to_py_err};
+use crate::errors::{mutation_err, to_py_err, value_error};
 use crate::host::{Arg, Model};
 use crate::screen::{PyFrame, PyResolvedState};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -25,9 +25,9 @@ use termtrace_sdk::Uuid;
 /// # Errors
 ///
 /// Returns `ValueError` when `key` is not a valid key chord or names an unknown key.
-pub fn parse_key(key: &str) -> PyResult<KeyChord> {
+pub(crate) fn parse_key(key: &str) -> PyResult<KeyChord> {
     return KeyChord::parse(key)
-        .map_err(|error| return PyValueError::new_err(error.to_string()))?
+        .map_err(|error| return value_error(&error))?
         .ok_or_else(|| {
             return PyValueError::new_err(format!(
                 "unknown key name: '{key}'; send plain characters as text"
@@ -41,7 +41,7 @@ pub fn parse_key(key: &str) -> PyResult<KeyChord> {
 ///
 /// Raises `TypeError` for other types and `TermtraceError` (`invalid_operation`) for text that is
 /// not a hyphenated non-nil UUID.
-pub fn request_id_arg(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Uuid>> {
+pub(crate) fn request_id_arg(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Uuid>> {
     let Some(value) = value.filter(|value| return !value.is_none()) else {
         return Ok(None);
     };
@@ -62,7 +62,7 @@ pub fn request_id_arg(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Uuid>
 /// # Errors
 ///
 /// Raises `ValueError` above the bound.
-pub fn wait_millis(milliseconds: u64) -> PyResult<Duration> {
+pub(crate) fn wait_millis(milliseconds: u64) -> PyResult<Duration> {
     let duration = Duration::from_millis(milliseconds);
     if duration > MAX_CONTROL_WAIT {
         return Err(PyValueError::new_err(format!(
@@ -142,7 +142,7 @@ impl PyActionResult {
     /// Raises `ValueError` when the report cannot be encoded.
     pub fn to_json(&self) -> PyResult<String> {
         return serde_json::to_string(self.outcome.as_ref())
-            .map_err(|error| return PyValueError::new_err(error.to_string()));
+            .map_err(|error| return value_error(&error));
     }
 
     /// Decode portable JSON, rejecting numeric, signed, or non-canonical wide fields and any
@@ -155,7 +155,7 @@ impl PyActionResult {
     pub fn from_json(json: &str) -> PyResult<Self> {
         return serde_json::from_str::<ActOutcome>(json)
             .map(|outcome| return Self::new(Arc::new(outcome)))
-            .map_err(|error| return PyValueError::new_err(error.to_string()));
+            .map_err(|error| return value_error(&error));
     }
 
     fn __repr__(&self) -> String {

@@ -7,6 +7,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::error::Error as StdError;
+use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
@@ -14,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use termtrace_model::error::format_error_chain;
 use termtrace_sdk::client::Terminal;
 use termtrace_sdk::instrumentation::Instrumentation;
 use termtrace_sdk::locator::WaitCancellation;
@@ -116,14 +119,14 @@ impl Server {
 
     fn initialize(&self, params: &RawValue, id: &Value) -> Result<Encoded, Failure> {
         let params: methods::termtrace::InitializeParams = serde_json::from_str(params.get())
-            .map_err(|error| return Failure::invalid_params(error.to_string()))?;
+            .map_err(|error| return Failure::invalid_params(format_error_chain(&error)))?;
         let terminal = params.terminal();
 
         if self.terminal.set(terminal).is_err() {
             return Err(Failure::plain("initialize was already called".to_owned()));
         }
         return protocol::encode(id, &methods::termtrace::InitializeResult::current())
-            .map_err(|error| return Failure::internal(error.to_string()));
+            .map_err(|error| return Failure::internal(format_error_chain(&error)));
     }
 
     fn terminal(&self) -> Result<&Terminal, Failure> {
@@ -161,7 +164,7 @@ impl Server {
         self.lock_cancellations()
             .insert(key.clone(), cancellation.clone());
 
-        if let Err(reason) = workers.submit(Box::new(move || {
+        if let Err(error) = workers.submit(Box::new(move || {
             let call = Call {
                 server: &server,
                 cancellation,
@@ -190,8 +193,10 @@ impl Server {
         })) {
             self.lock_cancellations().remove(&key);
 
-            let failure =
-                Failure::internal(format!("worker pool unavailable for `{method}`: {reason}"));
+            let failure = Failure::internal(format!(
+                "worker pool unavailable for `{method}`: {}",
+                format_error_chain(&error)
+            ));
 
             if let Err(error) = responder.respond(&id, Err(failure)) {
                 report_write_failure(&error);
@@ -223,6 +228,34 @@ fn report_write_failure(error: &io::Error) {
 }
 
 type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Debug)]
+enum SubmitError {
+    ShuttingDown,
+    LimitReached(usize),
+    Spawn(io::Error),
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return match self {
+            Self::ShuttingDown => write!(f, "server is shutting down"),
+            Self::LimitReached(limit) => {
+                write!(f, "worker limit of {limit} concurrent requests reached")
+            }
+            Self::Spawn(_) => write!(f, "could not spawn worker thread"),
+        };
+    }
+}
+
+impl StdError for SubmitError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return match self {
+            Self::Spawn(source) => Some(source),
+            Self::ShuttingDown | Self::LimitReached(_) => None,
+        };
+    }
+}
 
 const MAX_WORKERS: usize = 64;
 const MAX_WARM_IDLE_WORKERS: usize = 4;
@@ -271,10 +304,10 @@ impl Workers {
             .unwrap_or_else(|poisoned| return poisoned.into_inner());
     }
 
-    fn submit(self: &Arc<Self>, job: Job) -> Result<(), String> {
+    fn submit(self: &Arc<Self>, job: Job) -> Result<(), SubmitError> {
         let mut state = self.lock();
         if state.finished {
-            return Err("server is shutting down".to_owned());
+            return Err(SubmitError::ShuttingDown);
         }
 
         if state.idle > state.jobs.len() {
@@ -287,17 +320,14 @@ impl Workers {
 
         state.threads.retain(|thread| return !thread.is_finished());
         if state.active >= self.max_workers {
-            return Err(format!(
-                "worker limit of {} concurrent requests reached",
-                self.max_workers
-            ));
+            return Err(SubmitError::LimitReached(self.max_workers));
         }
 
         let workers = Arc::clone(self);
         let handle = thread::Builder::new()
             .name("sdk-worker".to_owned())
             .spawn(move || return workers.work())
-            .map_err(|error| return format!("could not spawn worker thread: {error}"))?;
+            .map_err(SubmitError::Spawn)?;
 
         state.active = state.active.saturating_add(1);
         state.threads.push(handle);

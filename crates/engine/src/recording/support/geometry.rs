@@ -6,6 +6,8 @@ use termtrace_model::{
     terminal::state::{supported_geometry_cell_count, terminal_geometry_limits},
 };
 
+const GEOMETRY_OPERATION: &str = "resolve terminal geometry";
+
 /// Measure the controlling terminal through the kernel window-size record.
 ///
 /// Pixel dimensions are used when present. Otherwise the supplied cell dimensions
@@ -18,22 +20,27 @@ pub fn inherited_geometry(
     fallback_cell_width: u16,
     fallback_cell_height: u16,
 ) -> Result<SessionGeometry> {
-    let size = tcgetwinsize(io::stdin())
-        .map_err(|error| return geometry_error(format!("read terminal size: {error}")))?;
+    let size = tcgetwinsize(io::stdin()).map_err(|error| {
+        return Error::terminal_with_source(GEOMETRY_OPERATION, "read terminal size", error);
+    })?;
 
     if size.ws_col == 0 || size.ws_row == 0 {
-        return Err(geometry_error(
+        return Err(Error::terminal(
+            GEOMETRY_OPERATION,
             "controlling terminal has no usable grid size",
         ));
     }
 
     if supported_geometry_cell_count(size.ws_col, size.ws_row).is_none() {
-        return Err(geometry_error(format!(
-            "controlling terminal is {}x{}; the supported limits are {}",
-            size.ws_col,
-            size.ws_row,
-            terminal_geometry_limits()
-        )));
+        return Err(Error::terminal(
+            GEOMETRY_OPERATION,
+            format!(
+                "controlling terminal is {}x{}; the supported limits are {}",
+                size.ws_col,
+                size.ws_row,
+                terminal_geometry_limits()
+            ),
+        ));
     }
 
     let cell_width = size
@@ -49,22 +56,29 @@ pub fn inherited_geometry(
         .unwrap_or(fallback_cell_height);
 
     if cell_width == 0 || cell_height == 0 {
-        return Err(geometry_error(
+        return Err(Error::terminal(
+            GEOMETRY_OPERATION,
             "controlling terminal has invalid cell dimensions",
         ));
     }
 
     let pixel_width = size.ws_col.checked_mul(cell_width).ok_or_else(|| {
-        return geometry_error(format!(
-            "inherited cell width {cell_width}px is too wide for {} columns",
-            size.ws_col
-        ));
+        return Error::terminal(
+            GEOMETRY_OPERATION,
+            format!(
+                "inherited cell width {cell_width}px is too wide for {} columns",
+                size.ws_col
+            ),
+        );
     })?;
     let pixel_height = size.ws_row.checked_mul(cell_height).ok_or_else(|| {
-        return geometry_error(format!(
-            "inherited cell height {cell_height}px is too tall for {} rows",
-            size.ws_row
-        ));
+        return Error::terminal(
+            GEOMETRY_OPERATION,
+            format!(
+                "inherited cell height {cell_height}px is too tall for {} rows",
+                size.ws_row
+            ),
+        );
     })?;
 
     return Ok(SessionGeometry {
@@ -73,11 +87,4 @@ pub fn inherited_geometry(
         pixel_width,
         pixel_height,
     });
-}
-
-fn geometry_error(reason: impl Into<String>) -> Error {
-    return Error::TerminalOperation {
-        operation: "resolve terminal geometry",
-        reason: reason.into(),
-    };
 }

@@ -78,11 +78,7 @@ pub fn verify_saved_artifact(directory: &Path, expected: &SaveManifest) -> Resul
     }
 
     let manifest: SaveManifest = serde_json::from_slice(&manifest_bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: manifest_path.clone(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(manifest_path.clone(), "$", source);
     })?;
 
     if &manifest != expected {
@@ -246,11 +242,7 @@ pub fn save(
         {
             let mut writer = BudgetWriter::new(&mut output, remaining_bytes);
             serde_json::to_writer_pretty(&mut writer, &save_manifest).map_err(|source| {
-                return Error::InvalidJson {
-                    path: manifest_path.clone(),
-                    json_path: "$".to_owned(),
-                    source,
-                };
+                return Error::invalid_json(manifest_path.clone(), "$", source);
             })?;
             writer
                 .write_all(b"\n")
@@ -477,11 +469,7 @@ fn observation_from_inspection(
         modes: inspection.state.modes.clone(),
     };
     let frame_bytes = serde_json::to_vec(&frame).map_err(|source| {
-        return Error::InvalidJson {
-            path: PathBuf::from("<observation-frame>"),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json("<observation-frame>", "$", source);
     })?;
 
     return Ok(Observation {
@@ -558,11 +546,7 @@ fn save_rendered_file(
                 .map_err(|source| return filesystem_error(&target, source))?,
             SaveFormat::Json => {
                 serde_json::to_writer_pretty(&mut writer, observation).map_err(|source| {
-                    return Error::InvalidJson {
-                        path: target.clone(),
-                        json_path: "$".to_owned(),
-                        source,
-                    };
+                    return Error::invalid_json(target.clone(), "$", source);
                 })?;
                 writer
                     .write_all(b"\n")
@@ -570,11 +554,7 @@ fn save_rendered_file(
             }
             SaveFormat::DeepJson => {
                 serde_json::to_writer_pretty(&mut writer, inspection).map_err(|source| {
-                    return Error::InvalidJson {
-                        path: target.clone(),
-                        json_path: "$".to_owned(),
-                        source,
-                    };
+                    return Error::invalid_json(target.clone(), "$", source);
                 })?;
                 writer
                     .write_all(b"\n")
@@ -700,11 +680,7 @@ pub(crate) fn semantic_image_resource() -> Result<SemanticImageResource> {
 
 fn pretty_json(value: &impl serde::Serialize, path: &Path) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path, "$", source);
     })?;
     bytes.push(b'\n');
     return Ok(bytes);

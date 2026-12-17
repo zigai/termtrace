@@ -9,6 +9,7 @@ use crate::{Error, Result};
 use std::cell::Cell;
 use std::{collections::VecDeque, io::BufRead, path::PathBuf};
 use termtrace_evidence::event_log::EventLog;
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::event::Event,
     terminal::effect::TerminalEffectRecord,
@@ -313,7 +314,7 @@ impl IndexedTokenTimelineCursor {
                 return Error::InvalidJson {
                     path: self.path.clone(),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
 
@@ -540,7 +541,7 @@ fn locate_range_control_offset(
             return Error::InvalidJson {
                 path: source_index_path.clone(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 

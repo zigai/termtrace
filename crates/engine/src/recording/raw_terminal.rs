@@ -1,7 +1,6 @@
 //! Native terminal mode lifecycle for interactive recording.
 
-use super::support::terminal_error;
-use crate::Result;
+use crate::{Error, Result};
 use nix::{
     sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg, Termios},
     unistd::isatty,
@@ -17,18 +16,18 @@ impl RawTerminalGuard {
         let stdin = io::stdin();
         if !enabled
             || !isatty(&stdin).map_err(|error| {
-                return terminal_error("inspect standard input", error.to_string());
+                return Error::terminal_failed("inspect standard input", error);
             })?
         {
             return Ok(Self { original: None });
         }
 
         let original = tcgetattr(&stdin)
-            .map_err(|error| return terminal_error("read terminal mode", error.to_string()))?;
+            .map_err(|error| return Error::terminal_failed("read terminal mode", error))?;
         let mut raw = original.clone();
         cfmakeraw(&mut raw);
         tcsetattr(&stdin, SetArg::TCSANOW, &raw)
-            .map_err(|error| return terminal_error("enter raw terminal mode", error.to_string()))?;
+            .map_err(|error| return Error::terminal_failed("enter raw terminal mode", error))?;
 
         return Ok(Self {
             original: Some(original),
@@ -40,7 +39,7 @@ impl RawTerminalGuard {
             return Ok(());
         };
         let res = tcsetattr(io::stdin(), SetArg::TCSANOW, &original)
-            .map_err(|error| return terminal_error("restore terminal mode", error.to_string()));
+            .map_err(|error| return Error::terminal_failed("restore terminal mode", error));
 
         // Standard output may not be the terminal, so resetting its screen modes stays best-effort.
         let mut stdout = io::stdout().lock();

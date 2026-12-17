@@ -180,7 +180,7 @@ fn kill_encoder(tree: &[ProcessIdentity]) {
     reason = "test helper should stop on an unexpected error"
 )]
 fn capture_failure(error: &Error) -> &OriginalCaptureFacts {
-    let Error::OriginalCaptureFailed { facts } = error else {
+    let Error::OriginalCaptureFailed { facts, .. } = error else {
         panic!("unexpected error {error:?}");
     };
     return facts;
@@ -525,7 +525,7 @@ fn cancelled_startup_tears_down_and_reports_cancellation() {
     let Err(error) = started else {
         panic!("cancelled startup returned a session");
     };
-    let Error::OriginalCaptureFailed { facts } = &error else {
+    let Error::OriginalCaptureFailed { facts, .. } = &error else {
         panic!("unexpected error {error:?}");
     };
 
@@ -593,7 +593,7 @@ fn cancellation_during_profile_resolution_stops_the_query_and_reports_cancellati
     let Err(error) = outcome else {
         panic!("a cancelled launch returned a session");
     };
-    let Error::OriginalCaptureFailed { facts } = &error else {
+    let Error::OriginalCaptureFailed { facts, .. } = &error else {
         panic!("unexpected error {error:?}");
     };
 
@@ -892,7 +892,7 @@ fn assert_rejected(attached: &mut OriginalSession, session_id: Uuid) {
         .wait_finished(FINISH)
         .expect_err("a capture that does not belong to this session");
 
-    let Error::OriginalCaptureFailed { facts } = &error else {
+    let Error::OriginalCaptureFailed { facts, .. } = &error else {
         panic!("unexpected error {error:?}");
     };
     assert_eq!(facts.code, Some(OriginalCaptureFailure::PublicationFailed));

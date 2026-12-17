@@ -23,7 +23,7 @@ mod validation;
 pub use baseline::{typed_text, ScreenBaseline, TextMatch, TextMatchBaseline};
 pub use validation::{
     is_lowercase_blake3_hex, is_text_match, CommandError, CompiledScreenPredicate, PredicateError,
-    ValidatedCommand, MAX_CONTROL_WAIT,
+    RegexPatternError, ValidatedCommand, MAX_CONTROL_WAIT,
 };
 
 /// A system monotonic clock bracket around a session-relative clock sample.

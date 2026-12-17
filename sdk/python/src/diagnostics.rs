@@ -4,7 +4,7 @@
 //! Cancellation of a calling thread never rolls an admitted operation back.
 
 use crate::{
-    errors::to_py_err,
+    errors::{to_py_err, value_error},
     host::{Arg, Model, PathArg},
     locator::PyCancelToken,
 };
@@ -74,7 +74,7 @@ fn range(start: Option<u64>, end: Option<u64>) -> PyResult<Option<SourceRange>> 
 
 fn timeout(timeout_ms: Option<f64>, default: std::time::Duration) -> PyResult<std::time::Duration> {
     return timeout_ms.map_or(Ok(default), |ms| {
-        return timeout_from_ms(ms).map_err(PyValueError::new_err);
+        return timeout_from_ms(ms).map_err(|error| return value_error(&error));
     });
 }
 
@@ -802,7 +802,7 @@ pub struct PyInstrumentation {
 }
 
 fn span_id(text: &str) -> PyResult<Uuid> {
-    return Uuid::parse_str(text).map_err(|error| return PyValueError::new_err(error.to_string()));
+    return Uuid::parse_str(text).map_err(|error| return value_error(&error));
 }
 
 type Attributes = HashMap<String, Arg<serde_json::Value>>;

@@ -1,8 +1,9 @@
 //! Bounded capability probes owned by the media layer.
 
-use crate::{native_capture::process::probe_output, tool_probe::cached_probe, Result};
-use std::{process::Command, result::Result as StdResult, time::Duration};
+use crate::{native_capture::process::probe_output, tool_probe::cached_probe, Error, Result};
+use std::{process::Command, time::Duration};
 use termtrace_model::artifact::derivative::DerivativeFormat;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::protocol::capability::{
     Capability, CapabilityStatus, DELIVERY_TOOLS, GIF_DELIVERY_CAPABILITY, PRESENTATION_CAPABILITY,
     PRESENTATION_TOOLS, SEMANTIC_VIDEO_CAPABILITY, SEMANTIC_VIDEO_TOOLS, WEBM_DELIVERY_CAPABILITY,
@@ -43,7 +44,7 @@ pub fn semantic_video_capability(semantic_ready: bool) -> Capability {
         Err(error) => blocked(
             SEMANTIC_VIDEO_CAPABILITY,
             "semantic_video_probe_failed",
-            format!("the libx264rgb encode probe failed: {error}"),
+            format!("the libx264rgb encode probe failed: {}", format_error_chain(&error)),
             "install an FFmpeg build with the libx264rgb encoder",
         ),
     };
@@ -142,13 +143,13 @@ fn ffmpeg_has_entry(argument: &str, entry: &str) -> bool {
     });
 }
 
-pub(crate) fn probe_semantic_video_encode() -> StdResult<(), String> {
-    let ffmpeg =
-        find_executable("ffmpeg").ok_or_else(|| return "FFmpeg is unavailable".to_owned())?;
+fn probe_semantic_video_encode() -> Result<()> {
+    let ffmpeg = find_executable("ffmpeg").ok_or_else(|| {
+        return Error::external("semantic video encode probe", "FFmpeg is unavailable");
+    })?;
 
-    ffprobe_version().map_err(|error| return error.to_string())?;
-
-    return cached_probe(&["ffmpeg"], "semantic-encode", "", || {
+    let _ = ffprobe_version()?;
+    let _ = cached_probe(&["ffmpeg"], "semantic-encode", "", || {
         return probe_output(
             "ffmpeg",
             Command::new(ffmpeg).args([
@@ -176,9 +177,9 @@ pub(crate) fn probe_semantic_video_encode() -> StdResult<(), String> {
             ]),
             DEPENDENCY_PROBE_TIMEOUT,
         );
-    })
-    .map(|_| return)
-    .map_err(|error| return error.to_string());
+    })?;
+
+    return Ok(());
 }
 
 fn ffprobe_version() -> Result<Vec<u8>> {
@@ -203,23 +204,32 @@ pub fn derivative_capability(
         DerivativeFormat::Webm {} => WEBM_DELIVERY_CAPABILITY,
     };
 
-    let probe = || -> StdResult<(), String> {
+    let probe = || -> Result<()> {
         if !missing(DELIVERY_TOOLS).is_empty() {
-            return Err("FFmpeg/FFprobe unavailable".into());
+            return Err(Error::external(
+                "derivative delivery probe",
+                "FFmpeg/FFprobe unavailable",
+            ));
         }
 
         if needs_ass && !ffmpeg_has_entry("-filters", "ass") {
-            return Err("ASS/libass filter unavailable".into());
+            return Err(Error::external(
+                "derivative delivery probe",
+                "ASS/libass filter unavailable",
+            ));
         }
 
         if needs_drawtext && !ffmpeg_has_entry("-filters", "drawtext") {
-            return Err("drawtext filter unavailable".into());
+            return Err(Error::external(
+                "derivative delivery probe",
+                "drawtext filter unavailable",
+            ));
         }
 
-        ffprobe_version().map_err(|e| return e.to_string())?;
+        let _ = ffprobe_version()?;
 
         // Composition availability is independent of the legacy H.264 delivery encoder.
-        cached_probe(&["ffmpeg"], "ffv1-composition", "", || {
+        let _ = cached_probe(&["ffmpeg"], "ffv1-composition", "", || {
             return probe_output(
                 "ffmpeg",
                 Command::new("ffmpeg").args([
@@ -249,7 +259,9 @@ pub fn derivative_capability(
                 DEPENDENCY_PROBE_TIMEOUT,
             );
         })
-        .map_err(|e| format!("FFV1 RGB composition unavailable: {e}"))?;
+        .map_err(|source| {
+            return Error::external_with_source("FFV1 RGB composition probe", source);
+        })?;
 
         let mut command = Command::new("ffmpeg");
         command.args([
@@ -294,16 +306,15 @@ pub fn derivative_capability(
             }
         }
 
-        cached_probe(&["ffmpeg"], "derivative-encode", format.name(), || {
+        let _ = cached_probe(&["ffmpeg"], "derivative-encode", format.name(), || {
             return probe_output("ffmpeg", &mut command, DEPENDENCY_PROBE_TIMEOUT);
-        })
-        .map_err(|e| return e.to_string())?;
+        })?;
 
         return Ok(());
     };
 
     match probe() {
         Ok(()) => return ready(id, "derivative_tools_ready", format!("{} encoder/filter/muxer bounded encode verified", format.name())),
-        Err(error) => return blocked(id, "derivative_encoder_unavailable", format!("{}: {error}", format.name()), "install FFmpeg/FFprobe with gif, palettegen/paletteuse, FFV1 and libvpx-vp9 (and libass only for subtitles)"),
+        Err(error) => return blocked(id, "derivative_encoder_unavailable", format!("{}: {}", format.name(), format_error_chain(&error)), "install FFmpeg/FFprobe with gif, palettegen/paletteuse, FFV1 and libvpx-vp9 (and libass only for subtitles)"),
     }
 }

@@ -1,10 +1,10 @@
 //! Canonical event and output pages for Python.
 
 use crate::{
-    errors::to_py_err,
+    errors::{to_py_err, value_error},
     host::{Arg, Model, PathArg},
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::path::PathBuf;
 use termtrace_model::{
@@ -17,14 +17,13 @@ use termtrace_sdk::{
 };
 
 fn cursor_text<T: serde::Serialize>(cursor: &T) -> PyResult<String> {
-    return serde_json::to_string(cursor)
-        .map_err(|error| return PyValueError::new_err(error.to_string()));
+    return serde_json::to_string(cursor).map_err(|error| return value_error(&error));
 }
 
 fn cursor_value<T: serde::de::DeserializeOwned>(text: &str) -> PyResult<Model<T>> {
     return serde_json::from_str(text)
         .map(Model)
-        .map_err(|error| return PyValueError::new_err(error.to_string()));
+        .map_err(|error| return value_error(&error));
 }
 
 /// Source-bound canonical PTY-byte pages.

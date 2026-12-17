@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use termtrace_control::{is_completed, read_completed};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::value::ByteString;
 use uuid::Uuid;
 
@@ -149,7 +150,7 @@ fn record_inner(
         Ok(manifest) => Ok((store, manifest)),
         Err(error) => {
             if let Err(release) = store.release() {
-                tracing::warn!(%release, "could not release a tmux recording that failed to start");
+                tracing::warn!(release = %format_error_chain(&release), "could not release a tmux recording that failed to start");
             }
 
             Err(error)
@@ -250,7 +251,7 @@ fn start(
             if let Some(enabled) = enabled
                 && let Err(rollback) = enabled.roll_back(&client)
             {
-                tracing::warn!(%rollback, "could not restore tmux options after a failed start");
+                tracing::warn!(rollback = %format_error_chain(&rollback), "could not restore tmux options after a failed start");
             }
 
             return Err(error);
@@ -262,7 +263,7 @@ fn start(
         .apply(Input::CompositeLinked(link), unix_time_ns())?;
 
     if let Err(error) = refresh(store, &client) {
-        tracing::warn!(%error, "aggregate tmux recording started before its first server snapshot");
+        tracing::warn!(error = %format_error_chain(&error), "aggregate tmux recording started before its first server snapshot");
     }
 
     return store.read();

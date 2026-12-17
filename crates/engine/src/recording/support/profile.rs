@@ -9,9 +9,11 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     env::temp_dir,
+    error::Error as StdError,
     ffi::OsStr,
+    fmt,
     fs::File,
-    io::Read as _,
+    io::{self, Read as _},
     os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -32,6 +34,7 @@ use termtrace_model::{
 use termtrace_process::{find_executable, poll_until, SupervisedChild};
 use uuid::Uuid;
 
+const PROFILE_OPERATION: &str = "resolve Ghostty profile";
 static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
 const GHOSTTY_QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 const GHOSTTY_QUERY_POLL: Duration = Duration::from_millis(10);
@@ -66,9 +69,10 @@ struct ExecutableIdentity {
 impl ExecutableIdentity {
     fn of(path: &Path) -> Result<Self> {
         let metadata = fs_err::metadata(path).map_err(|source| {
-            return visual_error(
+            return Error::visual_profile_with_source(
                 VisualProfileFailure::NativeProfileUnavailable,
-                format!("inspect Ghostty executable: {source}"),
+                "inspect Ghostty executable",
+                source,
             );
         })?;
 
@@ -145,9 +149,10 @@ pub fn resolve_visual_profile(
     cancelled: &AtomicBool,
 ) -> Result<Option<NativeProfileResolution>> {
     let normalized = profile.normalized().map_err(|error| {
-        return visual_error(
+        return Error::visual_profile_with_source(
             VisualProfileFailure::InvalidVisualProfile,
-            error.to_string(),
+            "normalize profile",
+            error,
         );
     })?;
 
@@ -163,7 +168,7 @@ pub fn resolve_visual_profile(
 
     let (mut base, source_config) = match (native.base, &native.config) {
         (NativeProfileBase::User, Some(_)) => {
-            return Err(visual_error(
+            return Err(Error::visual_profile(
                 VisualProfileFailure::InvalidVisualProfile,
                 "native config replaces the base and cannot be combined with base \"user\"",
             ));
@@ -282,7 +287,10 @@ pub fn resolve_ghostty_profile(
         })?;
 
         let Some(path) = canonical.to_str() else {
-            return Err(profile_error("Ghostty config path must be valid UTF-8"));
+            return Err(Error::terminal(
+                PROFILE_OPERATION,
+                "Ghostty config path must be valid UTF-8",
+            ));
         };
         let wrapper = format!("config-file = \"{}\"\n", escape_config_string(path));
 
@@ -374,8 +382,14 @@ fn materialize(root: &Path, config: &[u8]) -> Result<PathBuf> {
 }
 
 fn query_default_config(cancelled: &AtomicBool) -> Result<Vec<u8>> {
-    let output = run_bounded(Command::new("ghostty").arg("+show-config"), cancelled)
-        .map_err(|error| return profile_error(format!("run Ghostty config query: {error}")))?;
+    let output =
+        run_bounded(Command::new("ghostty").arg("+show-config"), cancelled).map_err(|error| {
+            return Error::terminal_with_source(
+                PROFILE_OPERATION,
+                "run Ghostty config query",
+                error,
+            );
+        })?;
     return checked_config_output(output, "query default Ghostty config");
 }
 
@@ -388,7 +402,11 @@ fn query_isolated_config(config: &[u8], cancelled: &AtomicBool) -> Result<Vec<u8
             cancelled,
         )
         .map_err(|error| {
-            return profile_error(format!("run isolated Ghostty config query: {error}"));
+            return Error::terminal_with_source(
+                PROFILE_OPERATION,
+                "run isolated Ghostty config query",
+                error,
+            );
         })?;
         return checked_config_output(output, "resolve Ghostty config");
     });
@@ -415,9 +433,10 @@ fn executable_report(executable: &Path, cancelled: &AtomicBool) -> Result<Execut
     }
 
     let executable_bytes = fs_err::read(executable).map_err(|source| {
-        return visual_error(
+        return Error::visual_profile_with_source(
             VisualProfileFailure::NativeProfileUnavailable,
-            format!("read Ghostty executable: {source}"),
+            "read Ghostty executable",
+            source,
         );
     })?;
 
@@ -443,7 +462,7 @@ fn executable_report(executable: &Path, cancelled: &AtomicBool) -> Result<Execut
 
 fn ghostty_executable() -> Result<PathBuf> {
     return find_executable("ghostty").ok_or_else(|| {
-        return visual_error(
+        return Error::visual_profile(
             VisualProfileFailure::NativeProfileUnavailable,
             "native visual profile requires Ghostty on PATH",
         );
@@ -474,7 +493,7 @@ fn require_font_families(
 
         let offered = listed_font_families(&listing);
         if !offered.iter().any(|candidate| return candidate == family) {
-            return Err(visual_error(
+            return Err(Error::visual_profile(
                 VisualProfileFailure::FontUnavailable,
                 format!(
                     "font family `{family}` is not installed; Ghostty offered {}",
@@ -504,9 +523,10 @@ fn validate_config_file(executable: &Path, config: &Path, cancelled: &AtomicBool
         cancelled,
     )
     .map_err(|error| {
-        return visual_error(
+        return Error::visual_profile_with_source(
             VisualProfileFailure::NativeProfileUnavailable,
-            format!("run Ghostty config validation: {error}"),
+            "run Ghostty config validation",
+            error,
         );
     })?;
 
@@ -530,7 +550,7 @@ fn validate_config_file(executable: &Path, config: &Path, cancelled: &AtomicBool
         .collect::<Vec<_>>()
         .join("; ");
 
-    return Err(visual_error(
+    return Err(Error::visual_profile(
         VisualProfileFailure::GhosttyConfigInvalid,
         format!(
             "Ghostty rejected the configuration ({}): {diagnostics}",
@@ -545,14 +565,15 @@ fn native_query(
     cancelled: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let output = run_bounded(command, cancelled).map_err(|error| {
-        return visual_error(
+        return Error::visual_profile_with_source(
             VisualProfileFailure::NativeProfileUnavailable,
-            format!("{operation}: {error}"),
+            operation,
+            error,
         );
     })?;
 
     if !output.status.success() {
-        return Err(visual_error(
+        return Err(Error::visual_profile(
             VisualProfileFailure::NativeProfileUnavailable,
             format!(
                 "{operation} exited with {}: {}",
@@ -564,8 +585,43 @@ fn native_query(
     return Ok(output.stdout);
 }
 
+#[derive(Debug)]
+enum QueryError {
+    Cancelled,
+    Timeout(Duration),
+    CreateDirectory(termtrace_evidence::Error),
+    Cleanup(io::Error),
+    Io {
+        operation: &'static str,
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Timeout(timeout) => write!(f, "did not finish within {} ms", timeout.as_millis()),
+            Self::CreateDirectory(_) => f.write_str("create query directory"),
+            Self::Cleanup(_) => f.write_str("remove query output"),
+            Self::Io { operation, .. } => f.write_str(operation),
+        };
+    }
+}
+
+impl StdError for QueryError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return match self {
+            Self::Cancelled | Self::Timeout(_) => None,
+            Self::CreateDirectory(source) => Some(source),
+            Self::Cleanup(source) => Some(source),
+            Self::Io { source, .. } => Some(source),
+        };
+    }
+}
+
 // Output goes to private files because Ghostty can block on a full pipe that nothing drains.
-fn run_bounded(command: &mut Command, cancelled: &AtomicBool) -> StdResult<Output, String> {
+fn run_bounded(command: &mut Command, cancelled: &AtomicBool) -> StdResult<Output, QueryError> {
     return run_bounded_for(command, GHOSTTY_QUERY_TIMEOUT, cancelled);
 }
 
@@ -573,20 +629,20 @@ fn run_bounded_for(
     command: &mut Command,
     timeout: Duration,
     cancelled: &AtomicBool,
-) -> StdResult<Output, String> {
+) -> StdResult<Output, QueryError> {
     if cancelled.load(Ordering::Acquire) {
-        return Err("cancelled".to_owned());
+        return Err(QueryError::Cancelled);
     }
 
     let root = temp_dir().join(format!("termtrace-ghostty-query-{}", Uuid::now_v7()));
-    create_private_directory(&root).map_err(|error| return error.to_string())?;
+    create_private_directory(&root).map_err(QueryError::CreateDirectory)?;
     let result = run_bounded_in(command, &root, timeout, cancelled);
     let cleanup = fs_err::remove_dir_all(&root);
 
     return match (result, cleanup) {
         (Ok(output), Ok(())) => Ok(output),
         (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(format!("remove query output: {error}")),
+        (Ok(_), Err(source)) => Err(QueryError::Cleanup(source)),
     };
 }
 
@@ -595,11 +651,16 @@ fn run_bounded_in(
     root: &Path,
     timeout: Duration,
     cancelled: &AtomicBool,
-) -> StdResult<Output, String> {
+) -> StdResult<Output, QueryError> {
     let stdout_path = root.join("stdout");
     let stderr_path = root.join("stderr");
     let create = |path: &Path| {
-        return File::create_new(path).map_err(|error| return error.to_string());
+        return File::create_new(path).map_err(|source| {
+            return QueryError::Io {
+                operation: "create query output file",
+                source,
+            };
+        });
     };
     let mut child = SupervisedChild::spawn(
         command
@@ -607,13 +668,23 @@ fn run_bounded_in(
             .stdout(create(&stdout_path)?)
             .stderr(create(&stderr_path)?),
     )
-    .map_err(|error| return error.to_string())?;
+    .map_err(|source| {
+        return QueryError::Io {
+            operation: "spawn Ghostty query",
+            source,
+        };
+    })?;
 
     let waited = poll_until(Instant::now() + timeout, GHOSTTY_QUERY_POLL, || {
         if cancelled.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
+            return Err(QueryError::Cancelled);
         }
-        return child.try_wait().map_err(|error| return error.to_string());
+        return child.try_wait().map_err(|source| {
+            return QueryError::Io {
+                operation: "poll Ghostty query",
+                source,
+            };
+        });
     });
 
     let status = match waited {
@@ -621,7 +692,7 @@ fn run_bounded_in(
         Ok(None) => {
             let _killed = child.kill();
 
-            return Err(format!("did not finish within {} ms", timeout.as_millis()));
+            return Err(QueryError::Timeout(timeout));
         }
         Err(error) => {
             let _killed = child.kill();
@@ -634,9 +705,14 @@ fn run_bounded_in(
         let mut bytes = Vec::new();
         File::open(path)
             .and_then(|file| return file.take(MAX_QUERY_OUTPUT_BYTES).read_to_end(&mut bytes))
-            .map_err(|error| return error.to_string())?;
+            .map_err(|source| {
+                return QueryError::Io {
+                    operation: "read query output",
+                    source,
+                };
+            })?;
 
-        return Ok::<_, String>(bytes);
+        return Ok::<_, QueryError>(bytes);
     };
 
     return Ok(Output {
@@ -675,11 +751,14 @@ fn listed_font_families(listing: &[u8]) -> Vec<String> {
 
 fn checked_config_output(output: Output, operation: &'static str) -> Result<Vec<u8>> {
     if !output.status.success() {
-        return Err(profile_error(format!(
-            "{operation} exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(Error::terminal(
+            PROFILE_OPERATION,
+            format!(
+                "{operation} exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
     }
     return Ok(output.stdout);
 }
@@ -688,21 +767,11 @@ fn native_failure(error: Error) -> Error {
     if matches!(error, Error::VisualProfile { .. }) {
         return error;
     }
-    return visual_error(VisualProfileFailure::NativeProfileFailed, error.to_string());
-}
-
-fn visual_error(failure: VisualProfileFailure, reason: impl Into<String>) -> Error {
-    return Error::VisualProfile {
-        failure,
-        reason: reason.into(),
-    };
-}
-
-fn profile_error(reason: impl Into<String>) -> Error {
-    return Error::TerminalOperation {
-        operation: "resolve Ghostty profile",
-        reason: reason.into(),
-    };
+    return Error::visual_profile_with_source(
+        VisualProfileFailure::NativeProfileFailed,
+        "resolve native visual profile",
+        error,
+    );
 }
 
 #[cfg(test)]
@@ -763,7 +832,7 @@ mod tests {
             Duration::from_millis(200),
             &NOT_CANCELLED,
         );
-        assert!(output.is_err_and(|error| return error.contains("did not finish")));
+        assert!(matches!(output, Err(QueryError::Timeout(_))));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -784,7 +853,7 @@ mod tests {
                 &cancelled,
             );
         });
-        assert!(output.is_err_and(|error| return error == "cancelled"));
+        assert!(matches!(output, Err(QueryError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let directory = tempfile::tempdir().expect("create marker directory");
@@ -797,7 +866,7 @@ mod tests {
             Duration::from_secs(5),
             &cancelled,
         );
-        assert!(output.is_err_and(|error| return error == "cancelled"));
+        assert!(matches!(output, Err(QueryError::Cancelled)));
         assert!(!marker.exists());
     }
 }

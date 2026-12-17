@@ -1,7 +1,7 @@
 //! Edit normalization, presentation videos, and frame mapping.
 
 use crate::host::{Arg, Model};
-use crate::{to_napi_err, Termtrace};
+use crate::{blocking_failure, to_napi_err, Termtrace};
 use napi_derive::napi;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -53,7 +53,7 @@ async fn video(
         .map_err(to_napi_err);
     })
     .await
-    .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+    .map_err(blocking_failure)?;
 }
 
 #[napi]
@@ -166,7 +166,7 @@ impl Termtrace {
             .map_err(to_napi_err);
         })
         .await
-        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Compare two native captures, each a PNG path or a completed session path, into `output`.
@@ -205,7 +205,7 @@ impl Termtrace {
             .map_err(to_napi_err);
         })
         .await
-        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Compare two completed sessions as one framed, side-by-side `.mp4`, `.gif`, or `.webm`
@@ -242,7 +242,7 @@ impl Termtrace {
             .map_err(to_napi_err);
         })
         .await
-        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 
     /// Frame one completed session as an `.mp4`, `.gif`, or `.webm` video. `settings` are the
@@ -277,7 +277,7 @@ impl Termtrace {
             .map_err(to_napi_err);
         })
         .await
-        .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+        .map_err(blocking_failure)?;
     }
 }
 
@@ -295,7 +295,7 @@ pub async fn normalize_edit(edit: Arg<EditSource>) -> napi::Result<Model<Normali
             .map_err(to_napi_err);
     })
     .await
-    .map_err(|error| return napi::Error::from_reason(error.to_string()))?;
+    .map_err(blocking_failure)?;
 }
 
 /// Clip, source frame, and operation (`source` or `hold`) shown on `outputFrame`, or `null`

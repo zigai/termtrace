@@ -90,7 +90,7 @@ fn range(start: Option<Arg<u64>>, end: Option<Arg<u64>>) -> napi::Result<Option<
 
 pub(crate) fn timeout(timeout_ms: Option<f64>, default: Duration) -> napi::Result<Duration> {
     return timeout_ms.map_or(Ok(default), |ms| {
-        return timeout_from_ms(ms).map_err(argument);
+        return timeout_from_ms(ms).map_err(|error| return crate::host::type_error_from(&error));
     });
 }
 
@@ -749,7 +749,7 @@ impl JsTmux {
 type Attributes = BTreeMap<String, serde_json::Value>;
 
 fn span_id(text: &str) -> napi::Result<Uuid> {
-    return Uuid::parse_str(text).map_err(|error| return argument(error.to_string()));
+    return Uuid::parse_str(text).map_err(|error| return crate::host::type_error_from(&error));
 }
 
 /// Application instrumentation; spans end only when the caller ends them.

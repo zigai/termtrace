@@ -2,6 +2,57 @@
 
 use std::{any::Any, error::Error as StdError, fmt};
 
+/// JSON decoding or encoding failure, kept opaque so `serde_json` stays out of public APIs.
+#[derive(Debug)]
+pub struct JsonError(serde_json::Error);
+
+impl JsonError {
+    /// Wrap a `serde_json` failure.
+    #[cfg_attr(
+        all(dylint_lib = "error_lints", not(test)),
+        expect(
+            public_dependency_error,
+            reason = "workspace crates share this wrapper so serde_json errors stay out of their own APIs"
+        )
+    )]
+    #[must_use]
+    pub fn new(source: serde_json::Error) -> Self {
+        return Self(source);
+    }
+
+    /// Whether the input was not syntactically valid JSON.
+    #[must_use]
+    pub fn is_syntax(&self) -> bool {
+        return self.0.is_syntax();
+    }
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return fmt::Display::fmt(&self.0, f);
+    }
+}
+
+impl StdError for JsonError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        return self.0.source();
+    }
+}
+
+/// Render an error and every cause in its `source()` chain as one `: `-separated line.
+#[must_use]
+pub fn format_error_chain(error: &(dyn StdError + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        current = source.source();
+    }
+
+    return message;
+}
+
 /// A precise failure to validate a caller-authored model value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelValidationError {

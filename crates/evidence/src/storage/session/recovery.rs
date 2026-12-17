@@ -17,6 +17,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{absolute, Path},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::execution::{
     event_log::RecoveryReport, layout::SessionLayout, session::SessionManifest,
 };
@@ -100,7 +101,7 @@ fn write_snapshot_record(
         return Error::InvalidJson {
             path: path.to_path_buf(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 
@@ -184,7 +185,7 @@ pub fn recover_session(source: &Path, destination: &Path) -> Result<RecoveryRepo
             return Error::InvalidJson {
                 path: recovery_path.clone(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 

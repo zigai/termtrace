@@ -1,7 +1,7 @@
 //! Before/after comparison of two native terminal captures.
 
 use crate::{
-    error::{frame_error, Result},
+    error::{frame_error, frame_error_with_source, Result},
     frame::{
         cell_is_empty, point_scale, prepare_content_with_bands, render_canvas_background,
         render_chrome, render_frame, FrameCard, FrameGrid, PreparedContent, DEFAULT_FRAME_DPI,
@@ -126,9 +126,8 @@ pub fn compare_captures(request: CompareRequest<'_>) -> Result<Vec<u8>> {
         render_canvas_background(placement.width, placement.height, &request.settings.frame)?;
     draw_frame(&mut canvas, &before_frame.pixmap, placement.before);
     draw_frame(&mut canvas, &after_frame.pixmap, placement.after);
-
     return encode_pixmap_png(&canvas)
-        .map_err(|error| return frame_error(format!("encode compare PNG: {error}")));
+        .map_err(|error| return frame_error_with_source("encode compare PNG", error));
 }
 
 fn content_columns(

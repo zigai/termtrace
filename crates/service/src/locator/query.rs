@@ -236,6 +236,13 @@ impl LocatorSpec {
     /// # Errors
     /// Returns `QueryError::InvalidQuery` when `source` is empty, does not compile, or can produce
     /// a zero-width match.
+    #[cfg_attr(
+        all(dylint_lib = "error_lints", not(test)),
+        expect(
+            flattened_error,
+            reason = "QueryError is a serialized wire error, so the compiler diagnostic must travel as bounded text"
+        )
+    )]
     pub fn native_regex(source: impl Into<String>) -> Result<Self, QueryError> {
         let source = source.into();
         if source.is_empty() {

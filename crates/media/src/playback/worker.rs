@@ -413,9 +413,5 @@ fn filesystem(path: &Path, source: io::Error) -> Error {
 }
 
 fn json_error(path: &Path, source: serde_json::Error) -> Error {
-    return Error::InvalidJson {
-        path: PathBuf::from(path),
-        json_path: "$".to_owned(),
-        source,
-    };
+    return Error::invalid_json(path, "$", source);
 }

@@ -80,7 +80,8 @@ pub(super) fn read_winsize(tty: &Path) -> Result<Winsize> {
     let size = tcgetwinsize(&file).map_err(|error| {
         return Error::TerminalOperation {
             operation: "read captured terminal size",
-            reason: error.to_string(),
+            reason: "could not query terminal window size".to_owned(),
+            source: Some(Box::new(error)),
         };
     })?;
 
@@ -187,7 +188,8 @@ impl ResizeServer {
         let socket_error = |error: io::Error| {
             return Error::TerminalOperation {
                 operation: "serve outer-terminal resizes",
-                reason: error.to_string(),
+                reason: "resize control socket failed".to_owned(),
+                source: Some(Box::new(error)),
             };
         };
         let listener = SocketAddr::from_abstract_name(socket.as_bytes())
@@ -212,7 +214,8 @@ impl ResizeServer {
             .map_err(|error| {
                 return Error::TerminalOperation {
                     operation: "spawn the resize server",
-                    reason: error.to_string(),
+                    reason: "could not spawn resize server thread".to_owned(),
+                    source: Some(Box::new(error)),
                 };
             })?;
 

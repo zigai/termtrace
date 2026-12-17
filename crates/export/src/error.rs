@@ -1,6 +1,7 @@
 use std::{error::Error as StdError, io, path::PathBuf, result::Result as StdResult};
 use termtrace_engine::Error as EngineError;
 use termtrace_evidence::Error as EvidenceError;
+use termtrace_model::error::JsonError;
 use termtrace_render::Error as RenderError;
 
 /// Failure while planning, publishing, or verifying an evidence export.
@@ -19,7 +20,7 @@ pub enum Error {
     #[error(transparent)]
     Tmux(#[from] termtrace_tmux::Error),
     /// A filesystem path could not be read, written, or published.
-    #[error("filesystem operation failed for `{path}`: {source}")]
+    #[error("filesystem operation failed for `{path}`")]
     Filesystem {
         /// Path involved in the failed operation.
         path: PathBuf,
@@ -27,12 +28,12 @@ pub enum Error {
         source: io::Error,
     },
     /// An export JSON document could not be decoded.
-    #[error("invalid JSON in `{path}`: {source}")]
+    #[error("invalid JSON in `{path}`")]
     InvalidJson {
         /// Path of the invalid JSON document.
         path: PathBuf,
         /// Underlying JSON decoding error.
-        source: serde_json::Error,
+        source: JsonError,
     },
     /// Export content or policy violates the evidence export contract.
     #[error("invalid evidence export: {reason}")]
@@ -72,7 +73,7 @@ impl Error {
     pub(super) fn json(path: impl Into<PathBuf>, source: serde_json::Error) -> Self {
         return Self::InvalidJson {
             path: path.into(),
-            source,
+            source: JsonError::new(source),
         };
     }
 }

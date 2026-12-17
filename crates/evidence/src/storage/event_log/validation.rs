@@ -113,26 +113,31 @@ where
         Ok(value) => value,
         Err(untracked) => {
             let mut tracked = serde_json::Deserializer::from_slice(bytes);
-            let reason = match serde_path_to_error::deserialize::<_, T>(&mut tracked) {
+            let (reason, source) = match serde_path_to_error::deserialize::<_, T>(&mut tracked) {
                 Err(error) => {
                     let json_path = error.path().to_string();
                     let source = error.into_inner();
 
-                    format!("JSON decoding failed at `{json_path}`: {source}")
+                    (format!("JSON decoding failed at `{json_path}`"), source)
                 }
-                Ok(_) => format!("JSON decoding failed: {untracked}"),
+                Ok(_) => ("JSON decoding failed".to_owned(), untracked),
             };
 
             return Err(Error::InvalidEventLog {
                 path: path.to_path_buf(),
                 line,
                 reason,
-                source: None,
+                source: Some(Box::new(source)),
             });
         }
     };
     deserializer.end().map_err(|source| {
-        return invalid_log(path, line, format!("trailing JSON input: {source}"));
+        return Error::InvalidEventLog {
+            path: path.to_path_buf(),
+            line,
+            reason: "trailing JSON input".to_owned(),
+            source: Some(Box::new(source)),
+        };
     })?;
 
     return Ok(value);

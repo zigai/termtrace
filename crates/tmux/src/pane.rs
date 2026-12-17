@@ -130,7 +130,7 @@ pub fn prepare(request: PaneRunRequest) -> Result<PaneLaunch> {
     let row = client.pane_row(&pane)?;
     let pid = row
         .pid
-        .ok_or_else(|| return Error::Tmux(format!("tmux pane {pane} has no process")))?;
+        .ok_or_else(|| return Error::tmux(format!("tmux pane {pane} has no process")))?;
 
     let scope = TmuxScopePolicy::from_options(&client)?;
 
@@ -224,10 +224,13 @@ pub fn exec_unrecorded(command: Vec<OsString>) -> Error {
         .env_remove("TERMTRACE_RESPONSE")
         .exec();
 
-    return Error::invalid(format!(
-        "could not execute unrecorded tmux pane command {}: {error}",
-        Path::new(&program).display()
-    ));
+    return Error::invalid_with_source(
+        format!(
+            "could not execute unrecorded tmux pane command {}",
+            Path::new(&program).display()
+        ),
+        error,
+    );
 }
 
 fn capture_provenance(
@@ -243,8 +246,8 @@ fn capture_provenance(
         || !valid_identifier(&window_id, b'@')
         || !valid_identifier(&pane_id, b'%')
     {
-        return Err(Error::Tmux(
-            "tmux returned invalid stable object identifiers".to_owned(),
+        return Err(Error::tmux(
+            "tmux returned invalid stable object identifiers",
         ));
     }
     return Ok(TmuxPaneProvenance {

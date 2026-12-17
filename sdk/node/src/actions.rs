@@ -2,8 +2,8 @@
 
 use crate::host::{self, Arg, Model};
 use crate::{
-    blocking_failure, parse_key, resolved_state, timeout_or_default, typed_error_with, JsFrame,
-    JsResolvedState,
+    blocking_failure, parse_key, reason_error, resolved_state, timeout_or_default,
+    typed_error_with, JsFrame, JsResolvedState,
 };
 use napi::bindgen_prelude::{Either, PromiseRaw, Uint8Array};
 use napi::Env;
@@ -155,7 +155,7 @@ impl JsActionResult {
     #[napi]
     pub fn to_json(&self) -> napi::Result<String> {
         return serde_json::to_string(self.outcome.as_ref())
-            .map_err(|e| napi::Error::from_reason(e.to_string()));
+            .map_err(|error| return reason_error(&error));
     }
 
     /// Decode canonical model JSON of an action outcome.
@@ -167,7 +167,7 @@ impl JsActionResult {
     pub fn from_json(json: String) -> napi::Result<Self> {
         return serde_json::from_str::<ActOutcome>(&json)
             .map(Self::new)
-            .map_err(|error| return host::type_error(error.to_string()));
+            .map_err(|error| return host::type_error_from(&error));
     }
 }
 

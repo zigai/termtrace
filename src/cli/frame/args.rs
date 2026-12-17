@@ -4,6 +4,7 @@ use crate::cli::{
     parsers::{parse_derivative_video_fps, parse_media_hold_duration},
 };
 use clap::{Args, ValueEnum};
+use miette::Result as MietteResult;
 use std::{
     path::{Path, PathBuf},
     str::FromStr as _,
@@ -419,7 +420,7 @@ impl FrameStyleArgs {
         };
     }
 
-    pub(in crate::cli) fn into_settings(self) -> Result<FrameSettings, String> {
+    pub(in crate::cli) fn into_settings(self) -> MietteResult<FrameSettings> {
         let mut resolved =
             resolve_user_config_settings(self.no_config, self.user_preset.as_deref())?;
 
@@ -447,14 +448,16 @@ impl FrameStyleArgs {
             self.shadow_offset_y,
             self.shadow_opacity,
             self.shadow_color,
-        )?;
+        )
+        .map_err(|message| return miette::miette!("{message}"))?;
 
         let background = background(
             self.background,
             self.background_top,
             self.background_bottom,
             self.background_angle,
-        )?;
+        )
+        .map_err(|message| return miette::miette!("{message}"))?;
 
         let cli_overlay = FrameSettings {
             preset: self.preset.map_or(FramePreset::Macos, FramePreset::from),
@@ -546,7 +549,7 @@ impl FrameArgs {
         }));
     }
 
-    pub(in crate::cli) fn into_settings(self) -> Result<FrameSettings, String> {
+    pub(in crate::cli) fn into_settings(self) -> MietteResult<FrameSettings> {
         let mut settings = self.style.into_settings()?;
 
         if let Some(title) = self.title {

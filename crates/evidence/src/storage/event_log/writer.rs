@@ -23,6 +23,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::event::{Event, EventLogHeader},
     execution::event_log::{CanonicalBoundary, DurabilityMode, DurabilityPolicy, DurabilityRecord},
@@ -421,7 +422,7 @@ impl EventLogWriter {
             return Error::InvalidJson {
                 path: path.clone(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 
@@ -867,7 +868,7 @@ impl EventLogWriter {
             return Error::InvalidJson {
                 path: self.path.clone(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 

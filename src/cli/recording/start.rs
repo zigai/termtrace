@@ -1,5 +1,6 @@
 use super::*;
 use crate::cli::output::path_value;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::value::path_bytes::PathValue;
 
 pub(super) fn run_detached_record(
@@ -75,9 +76,7 @@ pub(super) fn run_detached_record(
 
     // A detached recorder must reject a controlled variable before it is spawned to report it.
     if let Some(environment) = record::supplied_environment(&recording, stdin.as_deref())? {
-        environment
-            .validate()
-            .map_err(|error| return miette::miette!("{error}"))?;
+        environment.validate().into_diagnostic()?;
     }
 
     let started = registry
@@ -175,7 +174,7 @@ pub(super) fn report_start_outcome(
                         "ended": attach_session(&entry.session_path())
                             .and_then(|session| return session.completion().into_diagnostic())
                             .is_ok_and(|completion| return completion.is_some()),
-                        "error": error.to_string(),
+                        "error": format_error_chain(error.as_ref()),
                     }),
                 ),
             }

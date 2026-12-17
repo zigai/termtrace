@@ -18,6 +18,7 @@ use std::{
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::event::{Event, EventBody, EventLogHeader, EventLogPosition, EventRecord},
     execution::event_log::{
@@ -269,7 +270,7 @@ impl LogValidation {
             return Error::InvalidJson {
                 path: path.to_path_buf(),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 

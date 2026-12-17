@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 use termtrace_model::artifact::presentation::EditFailure;
+use termtrace_model::error::format_error_chain;
 use termtrace_model::protocol::control::ControlErrorDetails;
 use termtrace_model::protocol::management::{
     FailureContext, ManagementFailure, ManagementGuidance,
@@ -147,7 +148,7 @@ impl Failure {
         let report = ErrorReport::from(error);
         let mut data = ErrorData::new(&report.kind, &report.code, error.failure_context());
         data.edit = error.edit_failure().cloned();
-        return Self::typed(error.to_string(), data);
+        return Self::typed(format_error_chain(error), data);
     }
 
     pub(crate) fn mutation(error: &termtrace_sdk::Error, request_id: Uuid) -> Self {
@@ -172,7 +173,7 @@ impl Failure {
             data.action_result = Some((**result).clone());
         }
 
-        return Self::typed(error.to_string(), data);
+        return Self::typed(format_error_chain(error), data);
     }
 
     pub(crate) fn send(failure: SendFailure, send_request_id: Uuid) -> Self {
@@ -202,7 +203,7 @@ impl Failure {
             FailureContext::actor(MutationEffect::NotApplied),
         );
 
-        let message = error.to_string();
+        let message = format_error_chain(&error);
         data.mismatch = Some(error);
 
         return Self::typed(message, data);
@@ -212,7 +213,9 @@ impl Failure {
         return match error {
             AssertionError::Mismatch(error) => Self::mismatch(error),
             AssertionError::Query(error) => Self::query(&error),
-            AssertionError::Snapshot(error) => Self::snapshot_validation(error.to_string()),
+            AssertionError::Snapshot(error) => {
+                Self::snapshot_validation(format_error_chain(&error))
+            }
         };
     }
 
@@ -220,7 +223,7 @@ impl Failure {
         return match error {
             TerminalAssertionError::Assertion(error) => Self::assertion(error),
             TerminalAssertionError::Operation(error) => Self::sdk(&error),
-            other => Self::snapshot_validation(other.to_string()),
+            other => Self::snapshot_validation(format_error_chain(&other)),
         };
     }
 
@@ -237,14 +240,14 @@ impl Failure {
 
     pub(crate) fn query(error: &QueryError) -> Self {
         return Self::located(
-            error.to_string(),
+            format_error_chain(error),
             Some(LocatorFailure::Query(error.clone())),
             None,
         );
     }
 
     pub(crate) fn locator(error: LocatorError) -> Self {
-        let message = error.to_string();
+        let message = format_error_chain(&error);
         let details = error.failure();
 
         return match error {

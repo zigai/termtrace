@@ -1,6 +1,6 @@
 use super::{
-    frame_from_state, frame_hash, load_checkpoint, observation_error, publish_checkpoint,
-    publish_endpoint_checkpoint, CachedSemanticState,
+    frame_from_state, frame_hash, load_checkpoint, publish_checkpoint, publish_endpoint_checkpoint,
+    CachedSemanticState, OBSERVE_OPERATION,
 };
 use crate::completion;
 use crate::replay::{
@@ -20,6 +20,7 @@ use termtrace_evidence::{
     event_log::{CanonicalBoundary, EventLogCursor, EventLogSummary},
     session::{canonical_manifest_bytes, manifest_hash, read_completion, read_manifest},
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     execution::event::Event,
     execution::layout::SessionLayout,
@@ -63,7 +64,8 @@ pub fn replay_endpoint_for_prefix(
     if header.session_id != manifest.session_id
         || header.session_manifest_hash != manifest_hash(&canonical_manifest_bytes(&manifest)?)
     {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "prefix manifest does not match its canonical header",
         ));
     }
@@ -102,7 +104,8 @@ pub fn semantic_state_for_prefix(
     if header.session_id != manifest.session_id
         || header.session_manifest_hash != manifest_hash(&canonical_manifest_bytes(&manifest)?)
     {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "prefix manifest does not match its canonical header",
         ));
     }
@@ -122,7 +125,10 @@ pub fn replay_endpoint_for_session(
     cancelled: &AtomicBool,
 ) -> Result<ReplayEndpoint> {
     return presented_replay_endpoint_for_session(session, point, cancelled)?.ok_or_else(|| {
-        return observation_error("native replay requires a presentation eligible endpoint");
+        return Error::terminal(
+            OBSERVE_OPERATION,
+            "native replay requires a presentation eligible endpoint",
+        );
     });
 }
 
@@ -187,7 +193,7 @@ pub fn observe_session_with_options(
     })?;
 
     if completion::published(&canonical)?.is_none() {
-        return Err(observation_error(
+        return Err(Error::terminal(OBSERVE_OPERATION,
             "session is live; engine observation requires completed evidence or explicit validated-prefix observation",
         ));
     }
@@ -273,7 +279,8 @@ pub fn observation_from_live_snapshot(
         boundaries,
     } = snapshot
     else {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "actor returned an unexpected observation",
         ));
     };
@@ -332,17 +339,22 @@ pub fn observation_from_live_frame(session: &Path, frame: &ScreenFrame) -> Resul
         ..
     } = &frame.source
     else {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "live frame was not produced by the actor",
         ));
     };
 
     let ScreenFrameContent::Text { rows } = &frame.data else {
-        return Err(observation_error("live frame lacks text rows"));
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
+            "live frame lacks text rows",
+        ));
     };
 
     if *session_id != manifest.session_id || frame.returned_region != full_region(frame) {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "live frame does not cover this session's full viewport",
         ));
     }
@@ -416,7 +428,8 @@ pub fn observe_validated_prefix(
     let layout = SessionLayout::new(&canonical);
 
     if completion::published(&canonical)?.is_some() {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "validated-prefix observation requires incomplete evidence",
         ));
     }
@@ -432,13 +445,15 @@ pub fn observe_validated_prefix(
     if source != SourceIdentity::capture_candidate(&canonical)?
         || completion::published(&canonical)?.is_some()
     {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "canonical prefix changed during observation",
         ));
     }
 
     if !inspection.record.presented && !include_hidden {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "selected semantic state is hidden; pass explicit hidden-state permission",
         ));
     }
@@ -453,7 +468,7 @@ pub fn observe_validated_prefix(
                 return Error::InvalidJson {
                     path: PathBuf::from("<event-header>"),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
 
@@ -526,7 +541,8 @@ pub fn resolved_screen_state_for_session(
     let (state, resolution, completion) = resolve_completed_state(&canonical, &point, None)?;
 
     if !state.presented && !include_hidden {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "selected semantic state is hidden; pass explicit hidden-state permission",
         ));
     }
@@ -702,7 +718,8 @@ fn completed_observation_from_cached(
     resolution: ObservationResolution,
 ) -> Result<Observation> {
     if !state.presented && !include_hidden {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "selected semantic state is hidden; pass explicit hidden-state permission",
         ));
     }
@@ -763,13 +780,16 @@ fn unique_marker_event_seq(
         if matches!(&record.event, Event::Marker { label: value, .. } if value == label)
             && found.replace(record.seq).is_some()
         {
-            return Err(observation_error("marker label is ambiguous"));
+            return Err(Error::terminal(
+                OBSERVE_OPERATION,
+                "marker label is ambiguous",
+            ));
         }
     }
 
     let _pending = cursor.finish()?;
 
-    return found.ok_or_else(|| return observation_error("marker does not exist"));
+    return found.ok_or_else(|| return Error::terminal(OBSERVE_OPERATION, "marker does not exist"));
 }
 
 /// Resolve the complete semantic state behind a completed session observation.
@@ -834,7 +854,8 @@ fn semantic_state_with_hash_for_session_inner(
     })?;
 
     if completion::published(&canonical)?.is_none() {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "session is live; semantic state resolution requires completed evidence",
         ));
     }
@@ -842,7 +863,8 @@ fn semantic_state_with_hash_for_session_inner(
     let (state, _, _) = resolve_completed_state(&canonical, point, cancelled)?;
 
     if !state.presented && !include_hidden {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "selected semantic state is hidden; pass explicit hidden-state permission",
         ));
     }
@@ -864,12 +886,17 @@ pub fn semantic_state_from_live_snapshot(
         ..
     } = snapshot
     else {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "actor returned an unexpected semantic snapshot",
         ));
     };
     let decoder = Decoder::new(semantic_state_zstd.as_bytes()).map_err(|error| {
-        return observation_error(format!("decompress live semantic snapshot: {error}"));
+        return Error::terminal_with_source(
+            OBSERVE_OPERATION,
+            "decompress live semantic snapshot",
+            error,
+        );
     })?;
 
     let mut decoded: Vec<u8> = Vec::new();
@@ -877,11 +904,16 @@ pub fn semantic_state_from_live_snapshot(
         .take(MAX_LIVE_SEMANTIC_STATE_BYTES.saturating_add(1))
         .read_to_end(&mut decoded)
         .map_err(|error| {
-            return observation_error(format!("decompress live semantic snapshot: {error}"));
+            return Error::terminal_with_source(
+                OBSERVE_OPERATION,
+                "decompress live semantic snapshot",
+                error,
+            );
         })?;
 
     if u64::try_from(decoded.len()).unwrap_or(u64::MAX) > MAX_LIVE_SEMANTIC_STATE_BYTES {
-        return Err(observation_error(
+        return Err(Error::terminal(
+            OBSERVE_OPERATION,
             "live semantic snapshot exceeds the 32 MiB decoded limit",
         ));
     }
@@ -890,7 +922,7 @@ pub fn semantic_state_from_live_snapshot(
         return Error::InvalidJson {
             path: PathBuf::from("<live-semantic-snapshot>"),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 

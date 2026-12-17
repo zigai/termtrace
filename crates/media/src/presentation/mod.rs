@@ -23,7 +23,7 @@ pub use planning::{
     markers, plan, plan_with_capture_directory, plan_with_source, video_clip_ranges,
     video_clip_ranges_session, video_clips, VideoIdlePolicy,
 };
-use std::path::Path;
+use std::{error::Error as StdError, path::Path};
 pub use termtrace_model::artifact::presentation::{
     AnnotationAnchor, AnnotationPosition, AnnotationScope, AnnotationStyle, CaptionLayout,
     ChangeMode, ChangeRegion, ChangeSource, ChangeVisualization, CursorMaskFrame, EditClip,
@@ -43,6 +43,16 @@ fn plan_error(reason: impl Into<String>) -> Error {
     return Error::InvalidReplay {
         reason: reason.into(),
         source: None,
+    };
+}
+
+fn plan_error_with_source(
+    reason: impl Into<String>,
+    source: impl Into<Box<dyn StdError + Send + Sync>>,
+) -> Error {
+    return Error::InvalidReplay {
+        reason: reason.into(),
+        source: Some(source.into()),
     };
 }
 

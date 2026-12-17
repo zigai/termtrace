@@ -1,4 +1,4 @@
-use super::{plan_error, planning::hash_edit_identity};
+use super::{plan_error, plan_error_with_source, planning::hash_edit_identity};
 use crate::{Error, Result};
 use std::{
     path::{Path, PathBuf},
@@ -28,14 +28,8 @@ pub fn read_edit_plan(path: impl AsRef<Path>) -> Result<NormalizedEdit> {
             source,
         };
     })?;
-
-    let plan: EditPlan = serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.to_path_buf(),
-            json_path: "$".to_owned(),
-            source,
-        };
-    })?;
+    let plan: EditPlan = serde_json::from_slice(&bytes)
+        .map_err(|source| return Error::invalid_json(path, "$", source))?;
 
     let base = path.parent().unwrap_or_else(|| return Path::new("."));
 
@@ -438,11 +432,7 @@ pub(super) fn presentation_source_identity_hash(source: &PresentationSource) -> 
             });
 
             let bytes = serde_json::to_vec(&identity).map_err(|source| {
-                return Error::InvalidJson {
-                    path: PathBuf::from("<semantic-source-plan>"),
-                    json_path: "$".to_owned(),
-                    source,
-                };
+                return Error::invalid_json("<semantic-source-plan>", "$", source);
             })?;
 
             return Ok(blake3::hash(&bytes).to_hex().to_string());
@@ -495,7 +485,7 @@ pub(super) fn validate_ass_resource(path: &Path) -> Result<()> {
     })?;
 
     str::from_utf8(&bytes).map_err(|error| {
-        return plan_error(format!("ASS subtitle resource must be UTF-8: {error}"));
+        return plan_error_with_source("ASS subtitle resource must be UTF-8", error);
     })?;
 
     let escaped = super::filter_path_value(path)?;

@@ -13,6 +13,7 @@ use std::{
 };
 use termtrace_engine::recording::resolve_visual_profile;
 use termtrace_media::native_capture::preflight_visual_profile;
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::original::CellGrid,
     execution::visual_profile::{VisualProfile, VisualProfileReport},
@@ -94,7 +95,7 @@ impl Terminal {
                 return Error::InvalidJson {
                     path: PathBuf::from("<visual-profile>"),
                     json_path: "$".to_owned(),
-                    source,
+                    source: JsonError::new(source),
                 };
             })?;
 
@@ -116,7 +117,7 @@ impl Terminal {
             return Error::InvalidJson {
                 path: PathBuf::from("<environment-spec-stdin>"),
                 json_path: "$".to_owned(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 
@@ -186,7 +187,7 @@ impl Terminal {
             .ok_or_else(|| return client_error("recorder environment pipe was not created"))
             .and_then(|mut stdin| {
                 return stdin.write_all(&environment).map_err(|error| {
-                    return client_error(format!("write environment pipe: {error}"));
+                    return Error::invalid_operation_with_source("write environment pipe", error);
                 });
             });
 
@@ -203,6 +204,7 @@ impl Terminal {
                         "recorder exited before readiness with {status}; diagnostics: {}",
                         log_path.display()
                     ),
+                    source: None,
                 });
             }
             Ok(Readiness::TimedOut) => Error::RecorderStartup {
@@ -210,6 +212,7 @@ impl Terminal {
                     "recorder readiness timed out; diagnostics: {}",
                     log_path.display()
                 ),
+                source: None,
             },
             Err(error) => error,
         };

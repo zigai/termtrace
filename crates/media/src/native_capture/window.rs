@@ -173,5 +173,6 @@ fn window_error(operation: &'static str, reason: impl ToString) -> Error {
     return Error::TerminalOperation {
         operation,
         reason: reason.to_string(),
+        source: None,
     };
 }

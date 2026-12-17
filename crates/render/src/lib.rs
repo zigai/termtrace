@@ -18,7 +18,7 @@ pub use compare::{
     ComparePane, CompareRequest, VideoComparePlan, COMPARE_PNG_RENDERER,
 };
 pub use diff::{render_diff_png, render_diff_svg, SEMANTIC_DIFF_SVG_RENDERER};
-pub use error::{Error, Result};
+pub use error::{Error, FontFaceError, Result};
 pub use font::{semantic_font_set, SemanticFontSet};
 pub use frame::{
     compose_single_video_frame, compose_single_video_frame_into, frame_png, mask_native_cursor_png,

@@ -780,10 +780,7 @@ fn encode<T: Serialize>(path: &Path, value: &T) -> Result<String> {
 }
 
 fn sql_error(path: &Path, source: rusqlite::Error) -> Error {
-    return Error::Index {
-        path: path.to_path_buf(),
-        source,
-    };
+    return Error::index(path, source);
 }
 
 #[cfg(test)]

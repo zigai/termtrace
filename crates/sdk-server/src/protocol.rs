@@ -4,6 +4,7 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
+use termtrace_model::error::format_error_chain;
 
 pub(crate) const PARSE_ERROR: i64 = -32_700;
 pub(crate) const INVALID_REQUEST: i64 = -32_600;
@@ -67,17 +68,18 @@ pub(crate) fn parse(line: &str) -> Result<Incoming, (Value, Failure)> {
     // Params stay raw text, so the envelope and its id parse before any deep params are decoded,
     // and integers past the u64 range stay exact.
     let envelope: Envelope = serde_json::from_str(line).map_err(|error| {
+        let message = format_error_chain(&error);
         return serde_json::from_str::<Value>(line).map_or_else(
             |_| {
                 return (
                     Value::Null,
-                    Failure::protocol(PARSE_ERROR, format!("invalid JSON: {error}")),
+                    Failure::protocol(PARSE_ERROR, format!("invalid JSON: {message}")),
                 );
             },
             |value| {
                 return (
                     value.get("id").cloned().unwrap_or(Value::Null),
-                    Failure::protocol(INVALID_REQUEST, format!("invalid request: {error}")),
+                    Failure::protocol(INVALID_REQUEST, format!("invalid request: {message}")),
                 );
             },
         );
@@ -95,7 +97,7 @@ pub(crate) fn parse(line: &str) -> Result<Incoming, (Value, Failure)> {
     let params = match envelope.params {
         Some(params) => params,
         None => RawValue::from_string("{}".to_owned())
-            .map_err(|error| return (id.clone(), Failure::internal(error.to_string())))?,
+            .map_err(|error| return (id.clone(), Failure::internal(format_error_chain(&error))))?,
     };
 
     return Ok(match envelope.id {

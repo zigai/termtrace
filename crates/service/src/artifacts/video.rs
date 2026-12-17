@@ -46,6 +46,7 @@ use termtrace_media::{
     },
     Error as MediaError,
 };
+use termtrace_model::error::JsonError;
 use termtrace_model::{
     artifact::{
         derivative::{DerivativeExportOptions, DerivativeFormat, GifLoop},
@@ -693,7 +694,7 @@ fn ensure_native_capture(
             return Error::InvalidJson {
                 path,
                 json_path: "$".into(),
-                source,
+                source: JsonError::new(source),
             };
         })?;
 
@@ -1068,11 +1069,15 @@ fn sync_parent_directory(directory: &OwnedFd, out: &Path) -> Result<()> {
     })?;
 
     File::from(cloned).sync_all().map_err(|error| {
-        return invalid(format!(
-            "video published at {} but parent sync failed: {error}",
-            out.display()
-        ));
+        return Error::invalid_operation_with_source(
+            format!(
+                "video published at {} but parent sync failed",
+                out.display()
+            ),
+            error,
+        );
     })?;
+
     return Ok(());
 }
 

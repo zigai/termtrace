@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+use termtrace_model::error::JsonError;
 
 mod roots;
 mod secure_fs;
@@ -32,7 +33,7 @@ fn json_error(path: PathBuf, source: serde_json::Error) -> Error {
     return Error::InvalidJson {
         path,
         json_path: "$".to_owned(),
-        source,
+        source: JsonError::new(source),
     };
 }
 

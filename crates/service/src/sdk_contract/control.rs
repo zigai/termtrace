@@ -14,6 +14,7 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, mem, path::PathBuf, time::Duration};
+use termtrace_model::error::format_error_chain;
 use termtrace_model::{
     artifact::original::{CellGrid, PixelCanvas},
     execution::environment::EnvironmentSpec,
@@ -181,7 +182,12 @@ fn optional_millis(milliseconds: Option<u64>, default: Duration, what: &str) -> 
 /// Returns `invalid_operation` when the chord is malformed or names an unknown key.
 pub fn parse_key(key: &str) -> Result<KeyChord> {
     return KeyChord::parse(key)
-        .map_err(|error| return invalid(error.to_string()))?
+        .map_err(|source| {
+            return Error::InvalidOperation {
+                reason: format!("invalid key chord: '{key}'"),
+                source: Some(Box::new(source)),
+            };
+        })?
         .ok_or_else(|| {
             return invalid(format!(
                 "unknown key name: '{key}'; send plain characters as text"
@@ -823,7 +829,7 @@ impl From<&Error> for ErrorReport {
             code: error.code().to_owned(),
             effect: error.effect(),
             retry: error.retry(),
-            message: error.to_string(),
+            message: format_error_chain(error),
         };
     }
 }

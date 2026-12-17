@@ -100,11 +100,7 @@ impl StateIndexCursor {
         return serde_json::from_slice(&self.line)
             .map(Some)
             .map_err(|source| {
-                return Error::InvalidJson {
-                    path: self.source.path.clone(),
-                    json_path: "$".to_owned(),
-                    source,
-                };
+                return Error::invalid_json(self.source.path.clone(), "$", source);
             });
     }
 }
@@ -132,11 +128,7 @@ pub(super) fn validate_replay_manifest(
     })?;
 
     let manifest: ReplayManifest = serde_json::from_slice(&bytes).map_err(|source| {
-        return Error::InvalidJson {
-            path: path.clone(),
-            json_path: "$".to_owned(),
-            source,
-        };
+        return Error::invalid_json(path.clone(), "$", source);
     })?;
 
     verify_artifact_members(
@@ -251,11 +243,7 @@ pub(super) fn write_video_map(
             },
         )
         .map_err(|source| {
-            return Error::InvalidJson {
-                path: path.to_path_buf(),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(path, "$", source);
         })?;
         writer.write_all(b"\n").map_err(|source| {
             return Error::Filesystem {
@@ -328,11 +316,7 @@ pub(super) fn write_original_acquisition_map(
             }),
         )
         .map_err(|source| {
-            return Error::InvalidJson {
-                path: path.to_path_buf(),
-                json_path: "$".to_owned(),
-                source,
-            };
+            return Error::invalid_json(path, "$", source);
         })?;
         writer.write_all(b"\n").map_err(|source| {
             return Error::Filesystem {
@@ -372,8 +356,8 @@ impl<I: Iterator<Item = io::Result<String>>> AcquisitionFrames<I> {
         for line in self.lines.by_ref() {
             let line = line.map_err(|source| {
                 return Error::InvalidReplay {
-                    reason: format!("cannot read acquisition timestamps: {source}"),
-                    source: None,
+                    reason: "cannot read acquisition timestamps".to_owned(),
+                    source: Some(Box::new(source)),
                 };
             })?;
 

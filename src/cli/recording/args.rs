@@ -1,6 +1,7 @@
 use crate::cli::parsers::{
     parse_bounded_screen_regex, parse_capture_target, parse_font_size, parse_idle_interval,
     parse_provenance_rule, parse_rgb_color, parse_visual_profile, parse_wait_deadline_duration,
+    ParseArgError,
 };
 use clap::{parser::ValueSource, ArgMatches, Args, ValueEnum};
 use std::{ffi::OsString, path::PathBuf, time::Duration};
@@ -129,20 +130,22 @@ pub(in crate::cli) struct RecordArgs {
     pub(in crate::cli) recording: RecordingArgs,
 }
 
-fn parse_cell_grid(value: &str) -> Result<CellGrid, String> {
+fn parse_cell_grid(value: &str) -> Result<CellGrid, ParseArgError> {
     let Some((cols, rows)) = value.split_once(['x', 'X']) else {
-        return Err("grid must use COLSxROWS, for example 100x30".to_owned());
+        return Err(ParseArgError::new(
+            "grid must use COLSxROWS, for example 100x30",
+        ));
     };
     let cols = cols
         .parse::<u16>()
-        .map_err(|error| return format!("invalid grid columns: {error}"))?;
+        .map_err(|error| return ParseArgError::with_source("invalid grid columns", error))?;
 
     let rows = rows
         .parse::<u16>()
-        .map_err(|error| return format!("invalid grid rows: {error}"))?;
+        .map_err(|error| return ParseArgError::with_source("invalid grid rows", error))?;
 
     if cols == 0 || rows == 0 {
-        return Err("grid dimensions must be non-zero".to_owned());
+        return Err(ParseArgError::new("grid dimensions must be non-zero"));
     }
     return Ok(CellGrid { cols, rows });
 }

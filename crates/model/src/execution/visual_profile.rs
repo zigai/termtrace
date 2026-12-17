@@ -189,8 +189,10 @@ impl VisualProfile {
     /// Returns the normalization error.
     pub fn identity(&self) -> Result<String, ModelValidationError> {
         let normalized = self.normalized()?;
-        let bytes = serde_json::to_vec(&normalized)
-            .map_err(|error| return invalid(format!("serialize visual profile: {error}")))?;
+        // A derived struct with string keys always serializes, so the failure carries no cause worth keeping.
+        let Ok(bytes) = serde_json::to_vec(&normalized) else {
+            return Err(invalid("visual profile could not be serialized"));
+        };
 
         return Ok(blake3::hash(&bytes).to_hex().to_string());
     }
@@ -339,10 +341,9 @@ fn font_size(value: &str) -> Result<(), ModelValidationError> {
         return Err(malformed());
     }
 
-    let whole = whole
-        .parse::<u32>()
-        .map_err(|error| return invalid(format!("font_size_points: {error}")))?;
-
+    let Ok(whole) = whole.parse::<u32>() else {
+        return Err(malformed());
+    };
     if whole == 0 && fraction.is_empty() {
         return Err(invalid("font_size_points must be greater than zero"));
     }

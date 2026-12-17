@@ -1,5 +1,6 @@
 use super::snapshot::{open_regular_file_nofollow, testing_error};
 use super::*;
+use termtrace_model::error::JsonError;
 
 pub(super) fn capture_failure_artifacts(
     session: &Session,
@@ -71,7 +72,7 @@ pub(super) fn write_evidence_manifest(
         return Error::InvalidJson {
             path: path.clone(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
     bytes.push(b'\n');
@@ -94,7 +95,7 @@ pub(super) fn write_evidence_manifest(
         return Error::InvalidJson {
             path: path.clone(),
             json_path: "$".to_owned(),
-            source,
+            source: JsonError::new(source),
         };
     })?;
 

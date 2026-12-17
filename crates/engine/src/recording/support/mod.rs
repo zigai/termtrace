@@ -7,7 +7,7 @@ mod profile;
 
 pub(super) use actor::{
     actor_boundaries, control_error_response, control_rejected, deliver_response,
-    finish_with_cleanup, poll_ready, terminal_error, thread_panicked, validate_control_input,
+    finish_with_cleanup, poll_ready, thread_panicked, validate_control_input,
 };
 pub use environment::{parse_environment_spec, read_environment_spec};
 pub use geometry::inherited_geometry;

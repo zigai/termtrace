@@ -9,23 +9,23 @@
     reason = "PyO3 derive and function macros generate FFI code, single-char lifetimes, and implicit returns"
 )]
 
-pub mod actions;
-pub mod client;
-pub mod control;
-pub mod diagnostics;
-pub mod errors;
-pub mod evidence;
-pub mod host;
+mod actions;
+mod client;
+mod control;
+mod diagnostics;
+mod errors;
+mod evidence;
+mod host;
 mod input;
-pub mod locator;
-pub mod native;
-pub mod original;
-pub mod recording;
-pub mod scenario;
-pub mod screen;
-pub mod session;
-pub mod testing;
-pub mod video;
+mod locator;
+mod native;
+mod original;
+mod recording;
+mod scenario;
+mod screen;
+mod session;
+mod testing;
+mod video;
 
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
@@ -37,7 +37,7 @@ use termtrace_sdk::locator::wait_duration_from_secs;
 /// # Errors
 ///
 /// Returns `ValueError` when `timeout_secs` is negative, not finite, or too large for a `Duration`.
-pub fn parse_timeout(timeout_secs: Option<f64>, default: Duration) -> PyResult<Duration> {
+pub(crate) fn parse_timeout(timeout_secs: Option<f64>, default: Duration) -> PyResult<Duration> {
     let Some(secs) = timeout_secs else {
         return Ok(default);
     };
@@ -47,9 +47,10 @@ pub fn parse_timeout(timeout_secs: Option<f64>, default: Duration) -> PyResult<D
         ));
     }
     return Duration::try_from_secs_f64(secs).map_err(|error| {
-        return pyo3::exceptions::PyValueError::new_err(format!(
-            "timeout {secs} is out of range: {error}"
-        ));
+        return errors::value_error_with_context(
+            format_args!("timeout {secs} is out of range"),
+            &error,
+        );
     });
 }
 
@@ -59,7 +60,7 @@ pub fn parse_timeout(timeout_secs: Option<f64>, default: Duration) -> PyResult<D
 /// # Errors
 ///
 /// Returns `ValueError` when `seconds` is negative, not finite, or above the bound.
-pub fn parse_wait_duration(seconds: Option<f64>, default: Duration) -> PyResult<Duration> {
+pub(crate) fn parse_wait_duration(seconds: Option<f64>, default: Duration) -> PyResult<Duration> {
     return seconds.map_or(Ok(default), |seconds| {
         return wait_duration_from_secs(seconds).map_err(pyo3::exceptions::PyValueError::new_err);
     });

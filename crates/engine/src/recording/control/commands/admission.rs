@@ -2,12 +2,13 @@ use super::{
     action, actor_boundaries, admitted_postcondition, control_error_code, control_error_message,
     control_error_response, control_rejected, deliver_response, is_lowercase_blake3_hex,
     mutation_failure_effect, presented_state_hash, reaction_window, screen_frame_error,
-    terminal_error, validate_screen_region, AdmittedAction, CachedTextBaseline, ControlCommand,
+    validate_screen_region, AdmittedAction, CachedTextBaseline, ControlCommand,
     ControlErrorDetails, ControlRequest, ControlResponse, ControlResult, Duration, Error,
     FrameVerdict, InputSequenceExecution, Instant, MutationEffect, PendingInputSequence,
     ResponseSender, Result, ScreenWaiter, SessionActor, WaiterReaction, CONTROL_PROTOCOL_VERSION,
     MAX_SCREEN_WAITERS,
 };
+use termtrace_model::error::format_error_chain;
 use termtrace_model::protocol::control::{is_text_match, typed_text, TextMatchBaseline};
 
 impl SessionActor<'_> {
@@ -36,7 +37,7 @@ impl SessionActor<'_> {
                 let response = control_error_response(
                     request.request_id,
                     error.code(),
-                    error.to_string(),
+                    format_error_chain(&error),
                     MutationEffect::NotApplied,
                 );
 
@@ -299,7 +300,7 @@ impl SessionActor<'_> {
                         .map_err(Error::ScreenFrame)?;
 
                         let baseline_state_hash = current_state_hash.clone().ok_or_else(|| {
-                            return terminal_error(
+                            return Error::terminal(
                                 "admit action",
                                 "missing presented-state baseline",
                             );
@@ -335,7 +336,7 @@ impl SessionActor<'_> {
                             request,
                             response_sender,
                             command_hash: command_hash.ok_or_else(|| {
-                                return terminal_error(
+                                return Error::terminal(
                                     "schedule input sequence",
                                     "missing mutation command hash",
                                 );
@@ -396,7 +397,7 @@ impl SessionActor<'_> {
             && matches!(request.command, ControlCommand::Resize { .. })
         {
             let command_hash = command_hash.ok_or_else(|| {
-                return terminal_error(
+                return Error::terminal(
                     "schedule outer-terminal resize",
                     "missing mutation command hash",
                 );
