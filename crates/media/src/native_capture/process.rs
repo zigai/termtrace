@@ -185,12 +185,15 @@ pub(super) fn spawn_xvfb(
         args.push(dpi.to_string());
     }
 
+    // Disable RANDR so Xvfb 26.1+'s hardcoded 1280x1024 virtual output cannot clamp GTK4 windows below the `-screen` dimensions.
     args.extend([
         "-nolisten".to_owned(),
         "tcp".to_owned(),
         "-noreset".to_owned(),
         "-extension".to_owned(),
         "GLX".to_owned(),
+        "-extension".to_owned(),
+        "RANDR".to_owned(),
     ]);
     let mut process = ManagedChild::spawn_group(
         "Xvfb",
