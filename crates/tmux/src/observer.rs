@@ -450,7 +450,7 @@ pub fn supervise(client: &TmuxClient, retain: &mut RetainPanes<'_>) -> Result<()
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format_error_chain(&error), "could not restart tmux watchdog")
+                    tracing::warn!(error = %format_error_chain(&error), "could not restart tmux watchdog");
                 }
             }
         }
@@ -583,7 +583,7 @@ pub fn watchdog(client: &TmuxClient) -> Result<()> {
         {
             Ok(status) => tracing::debug!(%status, "tmux observer exited"),
             Err(error) => {
-                tracing::warn!(error = %format_error_chain(&error), "could not start tmux observer")
+                tracing::warn!(error = %format_error_chain(&error), "could not start tmux observer");
             }
         }
 
