@@ -47,10 +47,16 @@ fn install_entry(directory: &Path, name: &str) -> Result<()> {
 
     fs::create_dir_all(&parent).map_err(filesystem(&parent))?;
     let staged = parent.join(format!(".{name}.{}", uuid::Uuid::now_v7()));
-    fs::write(&staged, GHOSTTY_TERMINFO).map_err(filesystem(&staged))?;
-    fs::rename(&staged, &path).map_err(filesystem(&path))?;
+    let result = (|| {
+        fs::write(&staged, GHOSTTY_TERMINFO).map_err(filesystem(&staged))?;
+        return fs::rename(&staged, &path).map_err(filesystem(&path));
+    })();
 
-    return Ok(());
+    if result.is_err() {
+        let _removed = fs::remove_file(&staged);
+    }
+
+    return result;
 }
 
 fn filesystem(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
@@ -60,4 +66,27 @@ fn filesystem(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
             source,
         };
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn failed_install_cleans_up_staged_entry() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let parent = temporary.path().join("x");
+        let destination = parent.join("xterm-ghostty");
+        fs::create_dir_all(&destination).expect("seed destination as directory");
+
+        let result = install_entry(temporary.path(), "xterm-ghostty");
+        assert!(result.is_err(), "rename onto a directory must fail");
+
+        let entries: Vec<_> = fs::read_dir(&parent)
+            .expect("read parent")
+            .map(|entry| return entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "staged files leaked: {entries:?}");
+    }
 }

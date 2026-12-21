@@ -30,8 +30,11 @@ impl SessionActor<'_> {
         command: &ValidatedCommand<'_>,
     ) -> Result<ControlPayload> {
         if matches!(command.command(), ControlCommand::MatchBaseline) {
+            let state_hash = self.fresh_presented_state_hash()?;
+
             return Ok(ControlPayload::MatchBaseline {
                 screen: self.screen_baseline(),
+                state_hash: Some(state_hash),
             });
         }
 

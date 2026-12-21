@@ -1613,3 +1613,52 @@ fn native_frame_edits_start_at_the_frame_they_name() {
         );
     }
 }
+
+#[test]
+fn rust_log_env_does_not_enable_unrequested_diagnostics() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let session = temporary.path().join("session.termtrace");
+
+    let output = Command::cargo_bin("termtrace")
+        .expect("binary")
+        .env("RUST_LOG", "trace")
+        .env_remove("TERMTRACE_LOG")
+        .args(["record", "--no-input", "--out"])
+        .arg(&session)
+        .args(["--", "/bin/true"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+
+    let stderr = String::from_utf8(output).expect("utf8 stderr");
+    assert!(
+        stderr.starts_with("recording: ") && stderr.lines().count() == 1,
+        "unexpected stderr under RUST_LOG=trace: {stderr}"
+    );
+
+    for level in ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"] {
+        assert!(
+            !stderr.contains(level),
+            "RUST_LOG leaked {level} diagnostics into stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn quiet_mode_suppresses_help_and_version_output() {
+    for arguments in [
+        &["-q", "--version"][..],
+        &["-q", "--help"][..],
+        &["-q", "record", "--help"][..],
+    ] {
+        Command::cargo_bin("termtrace")
+            .expect("binary")
+            .args(arguments)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::is_empty());
+    }
+}

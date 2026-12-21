@@ -482,6 +482,13 @@
             "screen": {
               "$ref": "#/$defs/ScreenBaseline",
               "description": "Presented screen at the actor ordering point."
+            },
+            "state_hash": {
+              "description": "Presented-state hash at the actor ordering point.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

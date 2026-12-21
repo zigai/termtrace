@@ -84,7 +84,7 @@ impl ScreenBaseline {
         before_rows: &[String],
         after_rows: &[String],
     ) -> usize {
-        if self.alternate_screen && after.modes.alternate_screen {
+        if self.alternate_screen || after.modes.alternate_screen {
             return 0;
         }
 
@@ -182,22 +182,28 @@ impl TextMatchBaseline {
             return None;
         }
 
-        let owned_before_rows;
-        let before_rows = if let Some(rows) = cached_before_rows {
-            rows
+        let buffer_changed = self.screen.alternate_screen != after.modes.alternate_screen;
+        let (shift, echo) = if buffer_changed {
+            (0, vec![false; graphemes.len()])
         } else {
-            owned_before_rows = self.screen.row_texts();
+            let owned_before_rows;
+            let before_rows = if let Some(rows) = cached_before_rows {
+                rows
+            } else {
+                owned_before_rows = self.screen.row_texts();
 
-            &owned_before_rows
+                &owned_before_rows
+            };
+
+            let after_rows = after
+                .grid
+                .iter()
+                .map(|row| return row_text(&row.cells).trim_end_matches(' ').to_owned())
+                .collect::<Vec<_>>();
+            let shift = self.screen.scroll_shift(after, before_rows, &after_rows);
+            let echo = self.echo(after, &text, &graphemes, before_rows, &after_rows, shift);
+            (shift, echo)
         };
-
-        let after_rows = after
-            .grid
-            .iter()
-            .map(|row| return row_text(&row.cells).trim_end_matches(' ').to_owned())
-            .collect::<Vec<_>>();
-        let shift = self.screen.scroll_shift(after, before_rows, &after_rows);
-        let echo = self.echo(after, &text, &graphemes, before_rows, &after_rows, shift);
 
         return matches.into_iter().rev().find_map(|range| {
             let first =
@@ -212,8 +218,9 @@ impl TextMatchBaseline {
             let mut new = false;
             for (index, grapheme) in covered {
                 row.get_or_insert(grapheme.row);
-                new |= !echo.get(index).copied().unwrap_or_default()
-                    && !self.screen.shows(grapheme, &text, shift);
+                new |= buffer_changed
+                    || (!echo.get(index).copied().unwrap_or_default()
+                        && !self.screen.shows(grapheme, &text, shift));
             }
 
             return row.filter(|_| return new).map(|row| {

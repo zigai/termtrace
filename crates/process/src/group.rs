@@ -1,9 +1,14 @@
 use nix::{
     errno::Errno,
     sys::signal::{killpg, Signal},
-    unistd::Pid,
+    unistd::{setsid, Pid},
 };
-use std::{error::Error as StdError, fmt};
+use std::{
+    error::Error as StdError,
+    fmt, io,
+    os::unix::process::CommandExt as _,
+    process::{Child, Command},
+};
 
 /// Operating-system error returned when signalling a process group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,5 +87,58 @@ impl ProcessGroup {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         return killpg(self.leader, None) != Err(Errno::ESRCH);
+    }
+}
+
+/// Spawn `command` as the leader of a new process session without an external `setsid` binary.
+///
+/// # Errors
+///
+/// Returns any spawn or `setsid(2)` failure from the child setup.
+pub fn spawn_in_new_session(command: &mut Command) -> io::Result<Child> {
+    #[allow(
+        unsafe_code,
+        reason = "pre_exec only invokes async-signal-safe setsid(2) between fork and exec"
+    )]
+    // SAFETY: The closure runs in the freshly forked child before `exec` and only invokes
+    // async-signal-safe `setsid(2)` without touching shared parent state or allocating.
+    unsafe {
+        command.pre_exec(|| {
+            setsid().map_err(io::Error::from)?;
+            return Ok(());
+        });
+    }
+
+    return command.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::unistd::{getsid, Pid};
+    use std::process::Stdio;
+
+    #[test]
+    fn spawns_child_in_its_own_session_without_path() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read _"])
+            .env("PATH", "/nonexistent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_in_new_session(&mut command).expect("spawn detached child");
+        assert!(
+            child.try_wait().expect("poll child status").is_none(),
+            "child exited early instead of staying alive"
+        );
+
+        let pid = Pid::from_raw(i32::try_from(child.id()).expect("child pid fits i32"));
+        let sid = getsid(Some(pid)).expect("read child session id");
+
+        drop(child.stdin.take());
+        let _wait = child.wait().expect("wait for child exit");
+
+        assert_eq!(sid, pid);
     }
 }

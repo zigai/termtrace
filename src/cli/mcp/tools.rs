@@ -27,7 +27,10 @@ pub(super) enum Structure {
 }
 
 impl Structure {
-    pub(super) fn parse(self, stdout: &[u8]) -> Option<Value> {
+    pub(super) fn parse(self, stdout: &[u8], succeeded: bool) -> Option<Value> {
+        if !succeeded && matches!(self, Self::Records | Self::Text) {
+            return None;
+        }
         return match self {
             Self::Object | Self::Screenshot => serde_json::from_slice::<Value>(stdout)
                 .ok()

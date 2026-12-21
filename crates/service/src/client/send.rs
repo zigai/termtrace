@@ -2,10 +2,7 @@
 
 use super::{client_error, Session};
 use crate::{
-    actions::{
-        hash_only_projection, ActOutcome, ActRequest, ActionCondition, InputAtom, MutationGuard,
-        Reaction,
-    },
+    actions::{ActOutcome, ActRequest, ActionCondition, InputAtom, MutationGuard, Reaction},
     screen::{StableCaptureOptions, StableScreenCapture},
     Error, Result,
 };
@@ -263,11 +260,34 @@ impl Session {
             _ => None,
         };
 
-        let start_frame = if request.report_changes || idle_needs_start_state {
-            let start_projection =
-                if request.report_changes { projection } else { hash_only_projection() };
+        let needs_text_baseline = matches!(
+            screen_predicate,
+            Some(compiled) if is_text_match(compiled.predicate())
+        );
 
-            let frame = self.frame(start_projection).map_err(|error| {
+        let baseline = if idle_needs_start_state || needs_text_baseline {
+            let guard = MutationGuard {
+                request_id: Some(Uuid::new_v5(
+                    &Uuid::NAMESPACE_URL,
+                    format!("termtrace/send-baseline/{send_request_id}").as_bytes(),
+                )),
+                if_state: request.guard.if_state.clone(),
+            };
+
+            Some(self.screen_baseline(&guard).map_err(|error| {
+                return SendFailure {
+                    step: 0,
+                    request_id: send_request_id,
+                    error: Box::new(error),
+                    wait_atom: None,
+                };
+            })?)
+        } else {
+            None
+        };
+
+        let start_frame = if request.report_changes {
+            let frame = self.frame(projection).map_err(|error| {
                 return SendFailure {
                     step: 0,
                     request_id: send_request_id,
@@ -283,45 +303,32 @@ impl Session {
 
         // Earlier steps can already show the awaited text, so new matches are judged against
         // the screen from before the first step.
-        let text_baseline = match screen_predicate {
-            Some(compiled) if is_text_match(compiled.predicate()) => {
-                let guard = MutationGuard {
-                    request_id: Some(Uuid::new_v5(
-                        &Uuid::NAMESPACE_URL,
-                        format!("termtrace/send-baseline/{send_request_id}").as_bytes(),
-                    )),
-                    if_state: request.guard.if_state.clone(),
-                };
-                let screen = self.screen_baseline(&guard).map_err(|error| {
-                    return SendFailure {
-                        step: 0,
-                        request_id: send_request_id,
-                        error: Box::new(error),
-                        wait_atom: None,
-                    };
-                })?;
-
-                let mut typed = String::new();
-                for atom in earlier_steps
-                    .iter()
-                    .chain([&last_step])
-                    .flat_map(|step| match step {
-                        SendStep::Input(atoms) => return atoms.as_slice(),
-                        SendStep::Command(_) | SendStep::Wait(_) => return &[],
-                    })
-                {
-                    match atom {
-                        InputAtom::Text(text) | InputAtom::Paste(text) => typed.push_str(text),
-                        InputAtom::Key(chord) if chord.key == NamedKey::Enter => typed.push('\n'),
-                        _ => {}
-                    }
+        let text_baseline = if needs_text_baseline && let Some((screen, _)) = &baseline {
+            let mut typed = String::new();
+            for atom in earlier_steps
+                .iter()
+                .chain([&last_step])
+                .flat_map(|step| match step {
+                    SendStep::Input(atoms) => return atoms.as_slice(),
+                    SendStep::Command(_) | SendStep::Wait(_) => return &[],
+                })
+            {
+                match atom {
+                    InputAtom::Text(text) | InputAtom::Paste(text) => typed.push_str(text),
+                    InputAtom::Key(chord) if chord.key == NamedKey::Enter => typed.push('\n'),
+                    _ => {}
                 }
-
-                Some(TextMatchBaseline { screen, typed })
             }
-            _ => None,
+
+            Some(TextMatchBaseline {
+                screen: screen.clone(),
+                typed,
+            })
+        } else {
+            None
         };
 
+        let baseline_state_hash = baseline.and_then(|(_, state_hash)| return state_hash);
         request.postcondition = match mem::take(&mut request.postcondition) {
             ActionCondition::Idle {
                 stable_for,
@@ -331,9 +338,7 @@ impl Session {
                 stable_for,
                 timeout,
                 reaction: Reaction {
-                    changed_from: start_frame
-                        .as_ref()
-                        .map(|frame| return frame.state_hash.clone()),
+                    changed_from: baseline_state_hash,
                     timeout: reaction.timeout,
                 },
             },

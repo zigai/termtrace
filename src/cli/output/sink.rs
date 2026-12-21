@@ -28,7 +28,7 @@ pub(in crate::cli) fn write_clap_error(error: clap::Error, quiet: bool) -> ExitC
         ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
     };
 
-    if success {
+    if success && !quiet {
         if let Err(print_error) = error.print()
             && print_error.kind() != io::ErrorKind::BrokenPipe
         {

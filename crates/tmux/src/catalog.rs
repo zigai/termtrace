@@ -15,7 +15,8 @@ use nix::{
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, Row, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
     io::{self, Read as _, Seek as _, SeekFrom},
     ops::ControlFlow,
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
@@ -54,40 +55,17 @@ impl TmuxCatalog {
     /// Returns source, journal, index, or permission failures.
     pub fn read(directory: &Path, manifest: &TmuxRecordingManifest) -> Result<Self> {
         let path = directory.join(CATALOG_NAME);
-        let connection = match checked_index_file(&path, false) {
-            Ok(_) => Some(
-                Connection::open_with_flags(
-                    &path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(|error| return sql_error(&path, error))?,
-            ),
+        let present = match checked_index_file(&path, false) {
+            Ok(_) => true,
             Err(Error::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                None
+                false
             }
             Err(error) => return Err(error),
         };
 
-        if let Some(connection) = connection {
-            connection
-                .busy_timeout(Duration::from_secs(2))
-                .map_err(|error| return sql_error(&path, error))?;
-            connection
-                .execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED;")
-                .map_err(|error| return sql_error(&path, error))?;
-
-            if let Some(head) = load_head(&connection, &path)?
-                && matches_manifest(&head, manifest)
-            {
-                return Ok(Self {
-                    connection,
-                    path,
-                    journal: directory.join(journal::JOURNAL_NAME),
-                    head,
-                });
-            }
+        if present && let Some(catalog) = try_read_shared(directory, &path, manifest) {
+            return Ok(catalog);
         }
-
         return Self::read_verified(directory, manifest);
     }
 
@@ -110,7 +88,25 @@ impl TmuxCatalog {
     pub(crate) fn for_append(directory: &Path, manifest: &TmuxRecordingManifest) -> Result<Self> {
         let path = directory.join(CATALOG_NAME);
         checked_index_file(&path, true)?;
-        let connection = Connection::open(&path).map_err(|error| return sql_error(&path, error))?;
+
+        return match Self::open_and_sync(directory, &path, manifest) {
+            Ok(catalog) => Ok(catalog),
+            Err(error) if is_corrupt_index(&error, &path) => {
+                remove_corrupt_index(&path)?;
+                checked_index_file(&path, true)?;
+
+                Self::open_and_sync(directory, &path, manifest)
+            }
+            Err(error) => Err(error),
+        };
+    }
+
+    fn open_and_sync(
+        directory: &Path,
+        path: &Path,
+        manifest: &TmuxRecordingManifest,
+    ) -> Result<Self> {
+        let connection = Connection::open(path).map_err(|error| return sql_error(path, error))?;
         let mut catalog = Self::initialize(connection, directory)?;
 
         if !matches_manifest(&catalog.head, manifest) {
@@ -133,6 +129,8 @@ impl TmuxCatalog {
             CREATE TABLE IF NOT EXISTS gaps (sequence INTEGER PRIMARY KEY, pane TEXT, kind TEXT NOT NULL, first_ns INTEGER NOT NULL, value TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0, latest_sequence INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS active_gaps ON gaps(resolved, sequence);
             CREATE INDEX IF NOT EXISTS gap_identity ON gaps(pane,kind,first_ns);").map_err(|error| return sql_error(&path, error))?;
+
+        verify_schema(&connection, &path)?;
 
         let head = load_head(&connection, &path)?.unwrap_or_else(empty_head);
 
@@ -781,6 +779,70 @@ fn encode<T: Serialize>(path: &Path, value: &T) -> Result<String> {
 
 fn sql_error(path: &Path, source: rusqlite::Error) -> Error {
     return Error::index(path, source);
+}
+
+fn try_read_shared(
+    directory: &Path,
+    path: &Path,
+    manifest: &TmuxRecordingManifest,
+) -> Option<TmuxCatalog> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+
+    connection.busy_timeout(Duration::from_secs(2)).ok()?;
+    connection
+        .execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED;")
+        .ok()?;
+
+    verify_schema(&connection, path).ok()?;
+
+    let head = load_head(&connection, path).ok()??;
+
+    if !matches_manifest(&head, manifest) {
+        return None;
+    }
+    return Some(TmuxCatalog {
+        connection,
+        path: path.to_path_buf(),
+        journal: directory.join(journal::JOURNAL_NAME),
+        head,
+    });
+}
+
+fn verify_schema(connection: &Connection, path: &Path) -> Result<()> {
+    return connection
+        .execute_batch(
+            "SELECT sequence,offset,length,hash FROM events LIMIT 0;
+            SELECT id,pane,sequence,value,completed FROM tracks LIMIT 0;
+            SELECT sequence,pane,kind,first_ns,value,resolved,latest_sequence FROM gaps LIMIT 0;",
+        )
+        .map_err(|error| return sql_error(path, error));
+}
+
+fn is_corrupt_index(error: &Error, index_path: &Path) -> bool {
+    return match error {
+        Error::Index { path, .. } | Error::Json { path, .. } => path == index_path,
+        _ => false,
+    };
+}
+
+fn remove_corrupt_index(path: &Path) -> Result<()> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut candidate = OsString::from(path.as_os_str());
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+
+        match fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::filesystem(&candidate, error)),
+        }
+    }
+
+    return Ok(());
 }
 
 #[cfg(test)]

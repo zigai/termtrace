@@ -69,11 +69,21 @@ pub fn export(session_directory: impl AsRef<Path>, output: impl AsRef<Path>) -> 
         Uuid::now_v7()
     ));
 
+    let layout = SessionLayout::new(session);
+    let completed = layout.completion().exists();
+    let event_log = layout.event_log();
+
     let result = (|| -> Result<()> {
         let mut writer = secure_writer(&staging)?;
-        let cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
+
+        let cursor = if completed {
+            EventLogCursor::open(&event_log)?
+        } else {
+            EventLogCursor::open_snapshot(&event_log)?
+        };
+
         let header = cursor.header().clone();
-        write_cast(&header, cursor, &mut writer, output)?;
+        write_cast(&header, cursor, &mut writer, output, completed)?;
         finish_writer(writer, &staging)?;
 
         // A no-replace rename of the staged file; the helper accepts any directory entry.
@@ -103,11 +113,23 @@ pub fn export_to_writer(
 ) -> Result<()> {
     let session = session_directory.as_ref();
     let path = display_path.as_ref();
+    let layout = SessionLayout::new(session);
+    let completed = layout.completion().exists();
+    let event_log = layout.event_log();
     // Validating the whole log first keeps a corrupt log from emitting any cast output.
-    let log = EventLogSummary::read(SessionLayout::new(session).event_log())?;
-    let cursor = EventLogCursor::open(SessionLayout::new(session).event_log())?;
+    let log = if completed {
+        EventLogSummary::read(&event_log)?
+    } else {
+        EventLogSummary::snapshot(&event_log)?
+    };
 
-    return write_cast(&log.header, cursor, &mut writer, path);
+    let cursor = if completed {
+        EventLogCursor::open(&event_log)?
+    } else {
+        EventLogCursor::open_snapshot(&event_log)?
+    };
+
+    return write_cast(&log.header, cursor, &mut writer, path, completed);
 }
 
 fn write_cast(
@@ -115,6 +137,7 @@ fn write_cast(
     mut cursor: EventLogCursor,
     mut writer: impl Write,
     path: &Path,
+    completed: bool,
 ) -> Result<()> {
     write_line(
         &mut writer,
@@ -197,7 +220,11 @@ fn write_cast(
         }
     }
 
-    cursor.finish()?;
+    if completed {
+        cursor.finish()?;
+    } else {
+        cursor.finish_snapshot()?;
+    }
 
     for (code, bytes) in [("o", output_bytes), ("i", input_bytes)] {
         if !bytes.is_empty() {
@@ -268,4 +295,88 @@ fn write_line(writer: &mut impl Write, value: &impl Serialize, path: &Path) -> R
     })?;
 
     return Ok(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::rc::Rc;
+    use tempfile::TempDir;
+    use termtrace_evidence::event_log::{EventLogWriter, SessionClock};
+
+    #[test]
+    fn live_session_export_handles_concurrent_event_log_appends() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let session = temporary.path().join("live-session");
+        fs_err::create_dir(&session).expect("create session dir");
+        fs_err::set_permissions(&session, Permissions::from_mode(0o700)).expect("private session");
+
+        let clock = SessionClock::now().expect("session clock");
+        let header = EventLogHeader::new(
+            Uuid::nil(),
+            "0".repeat(64),
+            clock.started_unix_ns(),
+            80,
+            24,
+            640,
+            480,
+            "xterm-ghostty",
+        );
+
+        let writer = Rc::new(RefCell::new(
+            EventLogWriter::create(SessionLayout::new(&session).event_log(), &header, clock)
+                .expect("create event writer"),
+        ));
+
+        writer
+            .borrow_mut()
+            .append(Event::Output {
+                data: ByteString::from(b"first-line\r\n".as_slice()),
+            })
+            .expect("append initial output");
+
+        struct AppendingWriter {
+            bytes: Vec<u8>,
+            appended: bool,
+            log_writer: Rc<RefCell<EventLogWriter>>,
+        }
+
+        impl Write for AppendingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.appended {
+                    self.appended = true;
+                    let mut guard = self.log_writer.borrow_mut();
+                    guard
+                        .append(Event::Output {
+                            data: ByteString::from(b"concurrent-append\r\n".as_slice()),
+                        })
+                        .map_err(io::Error::other)?;
+                }
+
+                self.bytes.extend_from_slice(buf);
+                return Ok(buf.len());
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                return Ok(());
+            }
+        }
+
+        let mut sink = AppendingWriter {
+            bytes: Vec::new(),
+            appended: false,
+            log_writer: Rc::clone(&writer),
+        };
+        export_to_writer(&session, &mut sink, "<memory>").expect("live writer export succeeds");
+        let cast = String::from_utf8(sink.bytes).expect("utf8 cast");
+        assert!(cast.contains("first-line"), "{cast}");
+
+        let output_file = temporary.path().join("live.cast");
+        export(&session, &output_file).expect("live file export succeeds");
+        let file_cast = fs_err::read_to_string(&output_file).expect("read cast file");
+        assert!(file_cast.contains("concurrent-append"), "{file_cast}");
+    }
 }

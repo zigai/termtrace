@@ -1,5 +1,6 @@
 use super::{action::frame_text, *};
 use std::fmt::Write as _;
+use termtrace_engine::Error as EngineError;
 
 pub(in crate::cli) fn run_wait(
     response: &mut ResponseWriter,
@@ -26,8 +27,36 @@ pub(in crate::cli) fn run_wait(
             ));
         }
 
-        let outcome =
-            wait_for_output(&resolved.path, output.as_bytes(), timeout).into_diagnostic()?;
+        let outcome = match wait_for_output(&resolved.path, output.as_bytes(), timeout) {
+            Ok(outcome) => outcome,
+            Err(EngineError::ControlRejected { code, message })
+                if arguments.json && code == "wait_failed" =>
+            {
+                let outcome_label = match message.as_str() {
+                    "timed out before output matched" => "deadline",
+                    "child exited before output matched" => "child_completed",
+                    "session completed before output matched" => "completed",
+                    _ => {
+                        return Err(EngineError::ControlRejected { code, message })
+                            .into_diagnostic();
+                    }
+                };
+
+                let frame = attached.frame(text_projection()).into_diagnostic()?;
+                let report = compact_wait_report(
+                    &arguments,
+                    false,
+                    outcome_label,
+                    serde_json::json!({"predicate": "output", "text": output}),
+                    &frame,
+                )?;
+
+                write_json_pretty(response, &report)?;
+
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(error) => return Err(error).into_diagnostic(),
+        };
 
         if arguments.json {
             let frame = attached.frame(text_projection()).into_diagnostic()?;

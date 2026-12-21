@@ -30,9 +30,7 @@ use command::{requested_quiet_mode, root, Cli};
 use output::{finish_response, write_clap_error, ResponseMode, ResponseWriter};
 
 fn init_diagnostics(level: tracing::Level) {
-    let filter = EnvFilter::builder()
-        .with_default_directive(level.into())
-        .from_env_lossy();
+    let filter = EnvFilter::default().add_directive(level.into());
 
     let layer = fmt::layer()
         .with_target(false)

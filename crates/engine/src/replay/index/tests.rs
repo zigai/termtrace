@@ -762,3 +762,38 @@ fn derived_index_rejects_member_tampering_and_fifo_without_blocking() {
 
     assert!(open_relative_regular_at(&session_fd, &session, &relative).is_err());
 }
+
+#[test]
+fn undecodable_derived_manifest_falls_back_to_canonical_replay() {
+    use super::super::{inspect_many, StateSelector};
+
+    let (temporary, log) = recorded_fixture(vec![Event::Output {
+        data: ByteString::from(b"legacy".as_slice()),
+    }]);
+    let session = temporary.path().join("session");
+    let selectors = [StateSelector::Final];
+    let expected = inspect_many(&log, &selectors).expect("canonical batch");
+    catalog_file_index(&session, &log, None);
+
+    let path = session.join(layout::DERIVED).join(INDEX_MANIFEST);
+    let valid = fs_err::read(&path).expect("manifest");
+    fs_err::write(&path, &valid[..20]).expect("truncate manifest");
+
+    assert!(DerivedIndex::open(&log)
+        .expect("ignore truncated manifest")
+        .is_none());
+    assert_eq!(
+        inspect_many(&log, &selectors).expect("canonical fallback after truncation"),
+        expected
+    );
+
+    fs_err::write(&path, br#"{"ghostty_revision":"other"}"#).expect("missing version");
+
+    assert!(DerivedIndex::open(&log)
+        .expect("ignore manifest missing version")
+        .is_none());
+    assert_eq!(
+        inspect_many(&log, &selectors).expect("canonical fallback after missing version"),
+        expected
+    );
+}

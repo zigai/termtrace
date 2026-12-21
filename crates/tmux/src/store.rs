@@ -408,9 +408,17 @@ impl LockedRecording<'_> {
         bytes.push(b'\n');
 
         let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::now_v7()));
-        write_private_file(&temporary, &bytes)?;
-        fs_err::rename(&temporary, &path)
-            .map_err(|error| return Error::filesystem(&path, error))?;
+        let publish = (|| -> Result<()> {
+            write_private_file(&temporary, &bytes)?;
+            return fs_err::rename(&temporary, &path)
+                .map_err(|error| return Error::filesystem(&path, error));
+        })();
+
+        if publish.is_err() {
+            let _removed = fs_err::remove_file(&temporary);
+        }
+
+        publish?;
 
         sync_directory(directory)?;
 

@@ -195,8 +195,30 @@ async fn run(
 ) -> Result<Completed, ErrorData> {
     return match execute(arguments, context).await {
         Ok(completed) if completed.succeeded => Ok(completed),
-        Ok(completed) => Err(ErrorData::internal_error(completed.stderr, None)),
+        Ok(completed) => Err(ErrorData::internal_error(failure_message(&completed), None)),
         Err(Failure::Cancelled) => Err(ErrorData::internal_error("request cancelled", None)),
         Err(Failure::Unavailable(message)) => Err(ErrorData::internal_error(message, None)),
     };
+}
+
+fn failure_message(completed: &Completed) -> String {
+    if !completed.stderr.trim().is_empty() {
+        return completed.stderr.clone();
+    }
+
+    if let Ok(value) = serde_json::from_slice::<Value>(&completed.stdout) {
+        for key in ["diagnostic", "error", "message"] {
+            if let Some(message) = value.get(key).and_then(Value::as_str)
+                && !message.trim().is_empty()
+            {
+                return message.to_owned();
+            }
+        }
+    }
+
+    let stdout = String::from_utf8_lossy(&completed.stdout).trim().to_owned();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    return "command failed without diagnostic".to_owned();
 }

@@ -609,6 +609,20 @@ fn read_grid(
                 *slot = row_state;
             }
 
+            // Erasing a soft-wrapped predecessor row clears its wrap and the next row's
+            // `wrap_continuation` without marking the next row dirty in Ghostty.
+            for index in 1..grid.len() {
+                let (before, after) = grid.split_at_mut(index);
+
+                if let (Some(previous), Some(row)) = (before.last(), after.first_mut())
+                    && previous.dirty
+                    && !row.dirty
+                    && !previous.soft_wrapped
+                {
+                    row.wrap_continuation = false;
+                }
+            }
+
             grid
         }
         _ => iterators.all_rows(cols)?,
@@ -1518,5 +1532,27 @@ mod tests {
             .snapshot_if_changed()
             .expect("bracketed paste disabled");
         assert!(!changed2.expect("changed state 2").modes.bracketed_paste);
+    }
+
+    #[test]
+    fn incremental_snapshot_clears_wrap_continuation_when_predecessor_is_erased() {
+        let run = |snapshot_each: bool| {
+            let mut terminal = GhosttyVt::new(4, 5, 100_000).expect("create terminal");
+
+            for op in [b"abcd".as_slice(), b" ".as_slice(), b"\x1b[H", b"\x1b[K"] {
+                terminal.write(op);
+
+                if snapshot_each {
+                    let _snapshot = terminal.snapshot().expect("snapshot");
+                }
+            }
+
+            let state = terminal.snapshot().expect("final snapshot");
+            let first = state.grid.first().expect("first row");
+            let second = state.grid.get(1).expect("second row");
+            return (first.soft_wrapped, second.wrap_continuation);
+        };
+        assert_eq!(run(true), run(false));
+        assert_eq!(run(false), (false, false));
     }
 }

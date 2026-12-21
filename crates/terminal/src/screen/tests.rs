@@ -1146,3 +1146,24 @@ fn text_baseline_reads_the_alternate_screen_as_redrawn_in_place() {
         Some("ready".to_owned())
     );
 }
+
+#[test]
+fn text_baseline_matches_output_across_alternate_screen_transitions() {
+    let mut enter = TypedScreen::new(3, "a\r\nb\r\nready $", true, "go");
+    assert_eq!(
+        enter.new_match("\x1b[?1049h\x1b[Hready", contains("ready")),
+        Some("ready".to_owned())
+    );
+
+    let mut same_row_enter = TypedScreen::new(3, "ready $\r\na\r\nb", true, "go");
+    assert_eq!(
+        same_row_enter.new_match("\x1b[?1049h\x1b[Hready", contains("ready")),
+        Some("ready".to_owned())
+    );
+
+    let mut leave = TypedScreen::new(3, "ready $\x1b[?1049hready", true, "q");
+    assert_eq!(
+        leave.new_match("\x1b[?1049l", contains("ready")),
+        Some("ready".to_owned())
+    );
+}

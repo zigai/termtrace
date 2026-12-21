@@ -305,3 +305,66 @@ fn an_event_page_rejects_a_tampered_record_inside_it() {
         2
     );
 }
+
+#[test]
+fn corrupt_or_skewed_shared_catalog_rebuilds_from_journal() {
+    let event = TmuxEvent::PaneTrackLinked {
+        track: TmuxPaneTrack {
+            pane_id: "%1".to_owned(),
+            session_id: Uuid::now_v7(),
+            session: ByteString::from(b"/private/x".as_slice()),
+            linked_unix_ns: 1,
+        },
+    };
+
+    #[derive(Clone, Copy)]
+    enum Corruption {
+        Garbage,
+        Truncated,
+        SkewedSchema,
+    }
+
+    for (name, kind) in [
+        ("garbage", Corruption::Garbage),
+        ("truncated", Corruption::Truncated),
+        ("skewed_schema", Corruption::SkewedSchema),
+    ] {
+        let temporary = TempDir::new().expect("temporary directory");
+        let store = store(&temporary);
+        store
+            .initialize(manifest(), vec![event.clone()], 2)
+            .expect("history");
+        let snapshot = store.read().expect("snapshot");
+        let catalog_path = store.directory().join(CATALOG_NAME);
+
+        match kind {
+            Corruption::Garbage => {
+                fs::write(&catalog_path, b"not sqlite at all").expect("write garbage");
+            }
+            Corruption::Truncated => {
+                let bytes = fs::read(&catalog_path).expect("read valid catalog");
+                fs::write(&catalog_path, &bytes[..bytes.len() / 3]).expect("truncate catalog");
+            }
+            Corruption::SkewedSchema => {
+                let conn = Connection::open(&catalog_path).expect("open catalog");
+                conn.execute_batch("DROP TABLE tracks; CREATE TABLE tracks (id TEXT PRIMARY KEY);")
+                    .expect("skew schema");
+            }
+        }
+
+        let catalog = TmuxCatalog::read(store.directory(), &snapshot)
+            .unwrap_or_else(|err| panic!("{name}: read should rebuild from journal: {err}"));
+        assert_eq!(catalog.summary().tracks, 1, "{name}");
+        drop(catalog);
+
+        let mut locked = store.lock().expect("writer");
+        let state = locked.manifest().state.clone();
+        locked
+            .commit(state, vec![TmuxEvent::RecordingStopping], 3)
+            .unwrap_or_else(|err| panic!("{name}: writer should rebuild corrupt index: {err}"));
+
+        let after = store.read().expect("snapshot after commit");
+        let rebuilt = TmuxCatalog::read(store.directory(), &after).expect("read rebuilt shared");
+        assert_eq!(rebuilt.summary().tracks, 1, "{name}");
+    }
+}

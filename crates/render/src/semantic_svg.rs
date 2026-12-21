@@ -737,9 +737,15 @@ fn write_cursor(
             }
         }
         CursorStyle::HollowBlock => {
+            let span = if is_wide_tail || cell.wide_kind == WideKind::Wide {
+                u32::from(SEMANTIC_CELL_WIDTH).saturating_mul(2)
+            } else {
+                u32::from(SEMANTIC_CELL_WIDTH)
+            };
+
             let x = f64::from(resolved.x) + 0.5;
             let y = f64::from(resolved.y) + 0.5;
-            let width = SEMANTIC_CELL_WIDTH.saturating_sub(1);
+            let width = span.saturating_sub(1);
             let height = SEMANTIC_CELL_HEIGHT.saturating_sub(1);
             writeln!(
                 svg,

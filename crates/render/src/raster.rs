@@ -182,14 +182,12 @@ fn build_glyph_mask(
 }
 
 fn glyph_mask(
-    faces: &ParsedFaces,
+    face: &ttf_parser::Face<'_>,
     role: SemanticFontRole,
-    character: char,
+    glyph_id: ttf_parser::GlyphId,
     font_size: u16,
     anti_alias: bool,
 ) -> Option<Rc<GlyphMask>> {
-    let face = faces.face(role)?;
-    let glyph_id = face.glyph_index(character)?;
     let key = (role as u8, glyph_id.0, font_size, anti_alias);
 
     return GLYPH_MASKS.with(|cache| {
@@ -581,19 +579,33 @@ impl<'state> GridRenderer<'state> {
         y_bounds: Option<(i32, i32)>,
     ) -> Result<()> {
         let role = select_font_role(self.font_set, &cell.style, &cell.grapheme);
+        let Some(face) = self.faces.face(role) else {
+            return Ok(());
+        };
+
         let (base_size, base_line) = font_geometry(role);
         let size = scaled_pixels(base_size, self.scale)?;
         let baseline_y = row_y + (f32::from(base_line) * self.scale).round();
-        let (Some(origin_x), Some(origin_y)) = (whole_i32(cell_x), whole_i32(baseline_y)) else {
+        let Some(origin_y) = whole_i32(baseline_y) else {
             return Ok(());
         };
+
+        let font_scale = f32::from(size) / f32::from(face.units_per_em());
+
+        let mut pen_x = cell_x;
 
         for character in cell.grapheme.chars() {
             if is_variation_selector(character) {
                 continue;
             }
 
-            if let Some(mask) = glyph_mask(self.faces, role, character, size, anti_alias) {
+            let glyph_id = face
+                .glyph_index(character)
+                .unwrap_or(ttf_parser::GlyphId(0));
+
+            if let Some(mask) = glyph_mask(face, role, glyph_id, size, anti_alias)
+                && let Some(origin_x) = whole_i32(pen_x)
+            {
                 blend_mask(
                     pixmap,
                     &mask,
@@ -603,6 +615,10 @@ impl<'state> GridRenderer<'state> {
                     opacity,
                     y_bounds,
                 );
+            }
+
+            if let Some(advance) = face.glyph_hor_advance(glyph_id) {
+                pen_x += f32::from(advance) * font_scale;
             }
         }
 
@@ -826,7 +842,12 @@ impl<'state> GridRenderer<'state> {
             CursorStyle::HollowBlock => {
                 let stroke_width = (1.0 * scale).round().max(1.0);
                 let inset = stroke_width / 2.0;
-                let cell_w = f32::from(SEMANTIC_CELL_WIDTH) * scale;
+                let cell_w = if is_wide_tail || cell.wide_kind == WideKind::Wide {
+                    f32::from(SEMANTIC_CELL_WIDTH) * 2.0 * scale
+                } else {
+                    f32::from(SEMANTIC_CELL_WIDTH) * scale
+                };
+
                 let cell_h = band.map_or_else(
                     || return f32::from(SEMANTIC_CELL_HEIGHT) * scale,
                     |(top, bottom)| {
@@ -1994,5 +2015,101 @@ mod tests {
             (p_without.red(), p_without.green(), p_without.blue()),
             (bg.r, bg.g, bg.b)
         );
+    }
+
+    #[test]
+    fn direct_combining_mark_renders_over_its_base_cell() {
+        let render = |input: &str| {
+            let mut terminal = GhosttyVt::new(8, 1, 0).expect("create terminal");
+            terminal.write(input.as_bytes());
+            let mut state = terminal.snapshot().expect("snapshot");
+            state.cursor.visible = false;
+            return render_video_rgba(&state, 8, 1, SemanticRasterProfile::Direct)
+                .expect("direct frame");
+        };
+        let combined = render("e\u{301}x");
+        let plain = render("ex");
+        assert_ne!(combined, plain);
+
+        let row_bytes = 8 * usize::from(SEMANTIC_CELL_WIDTH) * 4;
+        let cell_bytes = usize::from(SEMANTIC_CELL_WIDTH) * 4;
+        let cell0_differs = (0..usize::from(SEMANTIC_CELL_HEIGHT)).any(|y| {
+            let start = y * row_bytes;
+            return combined[start..start + cell_bytes] != plain[start..start + cell_bytes];
+        });
+        assert!(
+            cell0_differs,
+            "combining mark must render inside cell 0 rather than clipping"
+        );
+    }
+
+    #[test]
+    fn direct_and_supersampled_agree_on_unsupported_grapheme_ink() {
+        let mut terminal = GhosttyVt::new(8, 1, 0).expect("create terminal");
+        terminal.write("\u{1f600}".as_bytes());
+        let mut state = terminal.snapshot().expect("snapshot");
+        state.cursor.visible = false;
+        let direct =
+            render_video_rgba(&state, 8, 1, SemanticRasterProfile::Direct).expect("direct frame");
+
+        let super_ = render_video_rgba(&state, 8, 1, SemanticRasterProfile::Supersampled2x)
+            .expect("supersampled frame");
+
+        let bg = [
+            state.colors.background.r,
+            state.colors.background.g,
+            state.colors.background.b,
+            u8::MAX,
+        ];
+
+        let has_ink = |rgba: &[u8]| {
+            return rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&pixel| return pixel != bg);
+        };
+
+        assert!(has_ink(&super_));
+        assert_eq!(has_ink(&direct), has_ink(&super_));
+    }
+
+    #[test]
+    fn hollow_cursor_spans_both_cells_of_wide_grapheme() {
+        let mut terminal = GhosttyVt::new(6, 1, 0).expect("create terminal");
+        terminal.write("\u{4e2d}x".as_bytes());
+        let mut state = terminal.snapshot().expect("snapshot");
+        state.cursor.visible = true;
+        state.cursor.in_viewport = true;
+        state.cursor.column = Some(0);
+        state.cursor.row = Some(0);
+        state.cursor.wide_tail = Some(false);
+        state.cursor.style = CursorStyle::HollowBlock;
+        let svg = String::from_utf8(crate::render_svg(&state).expect("svg")).expect("utf8");
+        assert!(
+            svg.contains("width=\"23\""),
+            "hollow box must span wide cell: {svg}"
+        );
+
+        let cursor = state.colors.cursor.unwrap_or(state.colors.foreground);
+        let width = usize::from(state.cols) * usize::from(SEMANTIC_CELL_WIDTH);
+
+        for profile in [
+            SemanticRasterProfile::Direct,
+            SemanticRasterProfile::Supersampled2x,
+        ] {
+            let rgba =
+                render_video_rgba(&state, state.cols, state.rows, profile).expect("cursor frame");
+
+            let right_edge_x = usize::from(SEMANTIC_CELL_WIDTH) * 2 - 1;
+            let right_edge_painted = (0..usize::from(SEMANTIC_CELL_HEIGHT)).any(|y| {
+                let px = &rgba[(y * width + right_edge_x) * 4..][..4];
+                return (px[0], px[1], px[2]) == (cursor.r, cursor.g, cursor.b);
+            });
+            assert!(
+                right_edge_painted,
+                "hollow cursor right edge at x={right_edge_x} missing in {profile:?}"
+            );
+        }
     }
 }

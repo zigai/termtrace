@@ -665,6 +665,9 @@ pub enum ControlPayload {
     MatchBaseline {
         /// Presented screen at the actor ordering point.
         screen: ScreenBaseline,
+        /// Presented-state hash at the actor ordering point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_hash: Option<String>,
     },
     /// Pre-send match count that protocol 22 and earlier journaled for a send baseline; only
     /// version 3 mutation journals hold it.

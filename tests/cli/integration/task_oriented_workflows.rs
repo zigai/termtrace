@@ -1643,3 +1643,61 @@ fn multi_step_until_screen_settles_on_a_match_produced_after_the_send() {
         .assert()
         .success();
 }
+
+#[test]
+fn output_wait_timeout_emits_structured_json_report() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "wait-out",
+            "--until-screen",
+            "STARTED",
+            "--timeout",
+            "5s",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM; printf 'STARTED\\n'; while :; do sleep 0.1; done",
+        ])
+        .assert()
+        .success();
+
+    let mut wait = Command::cargo_bin("termtrace").expect("binary should build");
+    let output = wait
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "wait",
+            "wait-out",
+            "--output",
+            "ZZZQQQ",
+            "--timeout",
+            "200ms",
+            "--json",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+
+    let report: serde_json::Value = serde_json::from_slice(&output).expect("wait failure JSON");
+
+    assert_eq!(report["matched"], false);
+    assert_eq!(report["outcome"], "deadline");
+    assert_eq!(
+        report["predicate"],
+        serde_json::json!({"predicate": "output", "text": "ZZZQQQ"})
+    );
+    assert!(report["state"].as_str().is_some());
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "wait-out", "--wait"])
+        .assert()
+        .success();
+}

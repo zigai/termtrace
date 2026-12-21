@@ -1308,3 +1308,75 @@ async fn mcp_direct_screenshot_frame_and_compare_return_valid_images() {
     assert!(!failed(&stopped), "{stopped:?}");
     client.cancel().await.expect("close client");
 }
+
+#[tokio::test]
+#[allow(
+    clippy::expect_used,
+    reason = "test setup failures should stop the test with context"
+)]
+async fn analyze_failures_for_missing_session_preserve_tool_error() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let client = connect(&temporary.path().join("state")).await;
+
+    for kind in ["output", "timeline"] {
+        let result = call(
+            &client,
+            "analyze",
+            json!({"kind": kind, "session": "nonexistent"}),
+        )
+        .await;
+        assert!(failed(&result), "{kind}: {result:?}");
+        assert_eq!(structured(&result)["ok"], false, "{kind}: {result:?}");
+
+        let error = structured(&result)["error"]
+            .as_str()
+            .expect("error message string");
+        assert!(!error.trim().is_empty(), "{kind}: empty error");
+        assert!(error.contains("nonexistent"), "{kind}: {error}");
+    }
+
+    client.cancel().await.expect("close client");
+}
+
+#[tokio::test]
+#[allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test setup failures should stop the test with context"
+)]
+async fn incomplete_session_resource_read_surfaces_diagnostic_error() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let client = connect(&state).await;
+    start_waiting_shell(&client, "crashed").await;
+
+    let stopped = call(&client, "stop", json!({"session": "crashed", "wait": true})).await;
+    assert!(!failed(&stopped), "{stopped:?}");
+
+    let session_dir = fs::read_dir(state.join("sessions"))
+        .expect("sessions directory")
+        .next()
+        .expect("session entry")
+        .expect("session directory entry")
+        .path();
+    fs::remove_file(session_dir.join("completion.json")).expect("remove completion receipt");
+
+    let error = client
+        .read_resource(ReadResourceRequestParams::new(
+            "termtrace://sessions/crashed/screen",
+        ))
+        .await
+        .expect_err("incomplete session resource read should fail");
+
+    let ServiceError::McpError(data) = error else {
+        panic!("expected MCP error, got {error:?}");
+    };
+    assert!(!data.message.trim().is_empty(), "empty MCP error message");
+    assert!(
+        data.message.contains("stale") || data.message.contains("completion evidence"),
+        "{}",
+        data.message
+    );
+
+    client.cancel().await.expect("close client");
+}

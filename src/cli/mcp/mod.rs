@@ -370,7 +370,10 @@ async fn call(
     drop(invocation.environment);
 
     let text = String::from_utf8_lossy(&completed.stdout).into_owned();
-    let Some(structured) = invocation.structure.parse(&completed.stdout) else {
+    let Some(structured) = invocation
+        .structure
+        .parse(&completed.stdout, completed.succeeded)
+    else {
         let message = if completed.stderr.is_empty() { text } else { completed.stderr };
 
         return Ok(error_result(&message));

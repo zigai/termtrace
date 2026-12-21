@@ -448,9 +448,9 @@ impl DerivedIndex {
         let mut retried_missing = false;
         loop {
             if let Some((bytes, _)) = &read {
-                let format: Format = serde_json::from_slice(bytes)
-                    .map_err(|source| return json_error(manifest_path.clone(), source))?;
-
+                let Ok(format) = serde_json::from_slice::<Format>(bytes) else {
+                    return Ok(None);
+                };
                 if format.version != STATE_FORMAT_VERSION
                     || format.ghostty_revision != GHOSTTY_REVISION
                 {

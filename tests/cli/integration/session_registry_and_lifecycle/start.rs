@@ -381,3 +381,16 @@ fn detached_start_failure_is_reported_instead_of_a_started_line() {
         .stderr(predicate::str::contains("session `broken` failed to start"))
         .stderr(predicate::str::contains(".stderr"));
 }
+
+#[test]
+fn detached_start_succeeds_when_setsid_is_not_on_path() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .env("PATH", "/nonexistent")
+        .args(["record", "-d", "no-setsid", "--json", "--", "/bin/true"])
+        .assert()
+        .success();
+}

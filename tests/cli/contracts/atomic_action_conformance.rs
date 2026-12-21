@@ -276,6 +276,70 @@ fn send_applies_mixed_steps_once_and_replays_them_on_retry() {
 }
 
 #[test]
+fn multi_step_idle_send_replays_when_retried_with_same_request_id() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let terminal = ClientTerminal::new(
+        env!("CARGO_BIN_EXE_termtrace"),
+        temporary.path().join("send-idle-retry-evidence"),
+    );
+
+    let mut session = terminal
+        .start(LaunchSpec::new([
+            OsString::from("/bin/sh"),
+            OsString::from("-c"),
+            OsString::from(
+                "trap 'exit 0' TERM; printf READY; while IFS= read -r line; do printf '\\r\\nGOT:%s' \"$line\"; done",
+            ),
+        ]))
+        .expect("launch idle retry fixture");
+
+    wait_for_output(session.path(), b"READY", Duration::from_secs(5))
+        .expect("idle retry fixture ready");
+
+    let send_id = Uuid::now_v7();
+    let request = SendRequest {
+        steps: vec![
+            SendStep::Command(ControlCommand::Mark {
+                label: "before".to_owned(),
+            }),
+            SendStep::Input(vec![
+                InputAtom::Text("retry-me".to_owned()),
+                InputAtom::Key(ENTER),
+            ]),
+        ],
+        guard: MutationGuard {
+            request_id: Some(send_id),
+            if_state: None,
+        },
+        postcondition: ActionCondition::Idle {
+            stable_for: Duration::from_millis(50),
+            timeout: Duration::from_secs(5),
+            reaction: Reaction::new(),
+        },
+        ..SendRequest::default()
+    };
+    let SendLastStep::Action(first) = session.send(request.clone()).expect("first send").last
+    else {
+        panic!("a send ending in input reports its action outcome");
+    };
+
+    wait_for_output(session.path(), b"GOT:retry-me", Duration::from_secs(5))
+        .expect("output applied");
+
+    let SendLastStep::Action(retry) = session.send(request).expect("retried idle send").last else {
+        panic!("a retried send ending in input reports its action outcome");
+    };
+
+    assert_eq!(retry.request_id, first.request_id);
+    assert_eq!(retry.input, first.input);
+    assert_eq!(marker_labels(&session).expect("read markers"), ["before"]);
+
+    session
+        .stop(StopRequest::default(), Some(Duration::from_secs(5)))
+        .expect("stop idle retry fixture");
+}
+
+#[test]
 fn send_reports_the_failed_step_after_applying_earlier_ones() {
     let temporary = TempDir::new().expect("temporary directory");
     let terminal = ClientTerminal::new(

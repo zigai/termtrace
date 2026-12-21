@@ -20,6 +20,7 @@ use termtrace_model::{
     execution::session::SessionCompletion,
     registry::{AliasReservation, DetachedSessionPaths, RegistryEntry},
 };
+use termtrace_process::spawn_in_new_session;
 
 /// Extra alias-lease time beyond the startup deadline, so a recorder that becomes ready at the
 /// deadline can still promote its reservation.
@@ -185,20 +186,19 @@ pub fn spawn_detached(
 ) -> Result<Child> {
     let stdout = open_log(&paths.stdout_log)?;
     let stderr = open_log(&paths.stderr_log)?;
-    let mut recorder = Command::new("setsid")
-        .arg(binary)
+    let mut command = Command::new(binary);
+    command
         .args(arguments)
         .env_remove("TERMTRACE_RESPONSE")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .map_err(|source| {
-            return Error::Filesystem {
-                path: binary.to_path_buf(),
-                source,
-            };
-        })?;
+        .stderr(Stdio::from(stderr));
+    let mut recorder = spawn_in_new_session(&mut command).map_err(|source| {
+        return Error::Filesystem {
+            path: binary.to_path_buf(),
+            source,
+        };
+    })?;
 
     if let Some(bytes) = stdin {
         let Some(mut pipe) = recorder.stdin.take() else {

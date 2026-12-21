@@ -664,17 +664,20 @@ impl Session {
         return Ok(outcome);
     }
 
-    /// Capture the presented screen under `guard`, journaled so a retry with the same request
-    /// identity returns the same screen.
-    pub(crate) fn screen_baseline(&self, guard: &MutationGuard) -> Result<ScreenBaseline> {
-        let ControlPayload::MatchBaseline { screen } =
+    /// Capture the presented screen and state hash under `guard`, journaled so a retry with the
+    /// same request identity returns the same baseline.
+    pub(crate) fn screen_baseline(
+        &self,
+        guard: &MutationGuard,
+    ) -> Result<(ScreenBaseline, Option<String>)> {
+        let ControlPayload::MatchBaseline { screen, state_hash } =
             self.control(&guard.request(ControlCommand::MatchBaseline))?
         else {
             return Err(client_error(
                 "actor returned the wrong screen baseline payload",
             ));
         };
-        return Ok(screen);
+        return Ok((screen, state_hash));
     }
 
     /// Wait for a presented-screen predicate, or evaluate it once on a completed session.
