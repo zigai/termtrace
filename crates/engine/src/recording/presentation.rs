@@ -3,6 +3,10 @@
 use super::{
     input::{apply_query_response, mode_hash},
     model::TerminalGeometry,
+    queries::{
+        contains_query, expects_reply, mirror_sequence_without_queries, mirror_text_without_queries,
+    },
+    reply_fence::{QueryReply, ReplyFence},
 };
 use crate::{Error, Result};
 use std::{cell::RefCell, io::Write, mem::take, sync::Arc};
@@ -21,6 +25,17 @@ use uuid::Uuid;
 // Longer control sequences are never queries, so they reach the mirror without waiting.
 const MAX_QUERY_SEQUENCE_BYTES: usize = 64 * 1024;
 
+/// What the output mirror receives of the child's output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MirrorFilter {
+    /// Every byte as the child wrote it.
+    Raw,
+    /// Everything except the queries the VT answers.
+    Answered,
+    /// No query at all, for a terminal whose replies cannot reach the child.
+    Queries,
+}
+
 pub(super) struct LiveTerminal {
     pub(super) semantic: GhosttyVt,
     pub(super) presented: SemanticState,
@@ -32,7 +47,9 @@ pub(super) struct LiveTerminal {
     pub(super) presented_position: u64,
     pub(super) geometry: TerminalGeometry,
     pub(super) source_event_seq: Option<u64>,
-    pub(super) suppress_mirrored_queries: bool,
+    pub(super) answers_queries: bool,
+    pub(super) mirror_filter: MirrorFilter,
+    pub(super) reply_fence: ReplyFence,
     pub(super) mirror_output: Vec<u8>,
     /// Bytes of a control sequence that has not ended, up to `MAX_QUERY_SEQUENCE_BYTES`.
     pub(super) open_sequence: Vec<u8>,
@@ -117,8 +134,59 @@ impl LiveTerminal {
 
     /// Mirror the bytes of a sequence the child left open when its output closed.
     pub(super) fn close_output(&mut self) {
-        if self.suppress_mirrored_queries && !self.open_sequence_mirrored {
-            self.mirror_output.append(&mut self.open_sequence);
+        self.finish_sequence(false);
+    }
+
+    /// The bytes to mirror for output that no longer goes through `process_semantic_output`.
+    pub(super) fn mirror_unprocessed(&mut self, data: Vec<u8>) -> Vec<u8> {
+        if self.mirror_filter != MirrorFilter::Queries {
+            return data;
+        }
+
+        let mut rest = data.as_slice();
+        while !rest.is_empty() {
+            let step = self.semantic.write_step(rest);
+            let (consumed, remaining) = rest.split_at(step.consumed.min(rest.len()));
+            let (plain, sequence) = consumed.split_at(step.plain.min(consumed.len()));
+            rest = remaining;
+
+            // Nothing audits replies or holds any more; drain them so they do not pile up.
+            drop(self.semantic.take_responses());
+            drop(self.semantic.take_render_holds());
+            self.mirror_plain(plain);
+            self.buffer_open_sequence(sequence);
+
+            if !step.open {
+                self.finish_sequence(false);
+            }
+        }
+
+        return take(&mut self.mirror_output);
+    }
+
+    fn mirror_plain(&mut self, plain: &[u8]) {
+        match self.mirror_filter {
+            MirrorFilter::Raw => {}
+            MirrorFilter::Answered => self.mirror_output.extend_from_slice(plain),
+            MirrorFilter::Queries => mirror_text_without_queries(plain, &mut self.mirror_output),
+        }
+    }
+
+    fn finish_sequence(&mut self, answered: bool) {
+        if !self.open_sequence_mirrored {
+            match self.mirror_filter {
+                MirrorFilter::Raw => {}
+                // A query answered by the pinned VT must not reach the outer terminal,
+                // whose reply would otherwise be forwarded as input.
+                MirrorFilter::Answered => {
+                    if !answered {
+                        self.mirror_output.extend_from_slice(&self.open_sequence);
+                    }
+                }
+                MirrorFilter::Queries => {
+                    mirror_sequence_without_queries(&self.open_sequence, &mut self.mirror_output);
+                }
+            }
         }
 
         self.open_sequence.clear();
@@ -131,14 +199,14 @@ impl LiveTerminal {
         {
             self.open_sequence_mirrored = true;
 
-            if self.suppress_mirrored_queries {
+            if self.mirror_filter != MirrorFilter::Raw {
                 self.mirror_output.extend_from_slice(&self.open_sequence);
             }
         }
 
         if !self.open_sequence_mirrored {
             self.open_sequence.extend_from_slice(bytes);
-        } else if self.suppress_mirrored_queries {
+        } else if self.mirror_filter != MirrorFilter::Raw {
             self.mirror_output.extend_from_slice(bytes);
         }
     }
@@ -211,13 +279,14 @@ pub(super) fn process_semantic_output(
             }
         }
 
-        live.pending_query_responses
-            .extend(live.semantic.take_responses());
+        // The VT's replies are dropped when another terminal is the one answering.
+        let replies = live.semantic.take_responses();
 
-        if live.suppress_mirrored_queries {
-            live.mirror_output.extend_from_slice(plain);
+        if live.answers_queries {
+            live.pending_query_responses.extend(replies);
         }
 
+        live.mirror_plain(plain);
         live.buffer_open_sequence(sequence);
 
         if step.open {
@@ -226,33 +295,59 @@ pub(super) fn process_semantic_output(
 
         let responses = take(&mut live.pending_query_responses);
 
-        // A query answered by the pinned VT must not reach the outer terminal,
-        // whose reply would otherwise be forwarded as input.
-        if live.suppress_mirrored_queries && !live.open_sequence_mirrored && responses.is_empty() {
-            live.mirror_output.extend_from_slice(&live.open_sequence);
+        // The outer terminal receives every sequence but the queries the VT answers, so it alone
+        // replies to anything else, such as a Glyph Protocol registration or a clipboard write.
+        let forwarded = live.mirror_filter == MirrorFilter::Answered
+            && (live.open_sequence_mirrored
+                || !live.open_sequence.is_empty()
+                    && (responses.is_empty() || !contains_query(&live.open_sequence)));
+
+        if forwarded
+            && (live.open_sequence_mirrored
+                || !responses.is_empty()
+                || expects_reply(&live.open_sequence))
+        {
+            live.reply_fence.expect_reply();
         }
 
-        if !responses.is_empty() {
+        let answered = !forwarded && !responses.is_empty();
+        if answered {
             let query = ByteString::from(live.open_sequence.as_slice());
             let source_byte_offset = u64::try_from(offset.saturating_sub(1)).unwrap_or(u64::MAX);
 
             for response in responses {
-                let operation_id = Uuid::now_v7();
-
-                event_log.append_deferred(Event::QueryResponse {
+                let reply = QueryReply {
                     source_event_seq: live.source_event_seq,
                     source_byte_offset: Some(source_byte_offset),
                     query: query.clone(),
-                    response: ByteString::from(response.as_slice()),
-                    responder: "pinned-libghostty-vt".to_owned(),
-                })?;
-                apply_query_response(writer, event_log, operation_id, &response)?;
+                    response,
+                };
+
+                if let Some(reply) = live.reply_fence.hold(reply, &mut live.mirror_output) {
+                    deliver_query_reply(writer, event_log, reply)?;
+                }
             }
         }
 
-        live.open_sequence.clear();
-        live.open_sequence_mirrored = false;
+        live.finish_sequence(answered);
     }
+
+    return Ok(());
+}
+
+pub(super) fn deliver_query_reply(
+    writer: &mut dyn Write,
+    event_log: &mut EventLogWriter,
+    reply: QueryReply,
+) -> Result<()> {
+    event_log.append_deferred(Event::QueryResponse {
+        source_event_seq: reply.source_event_seq,
+        source_byte_offset: reply.source_byte_offset,
+        query: reply.query,
+        response: ByteString::from(reply.response.as_slice()),
+        responder: "pinned-libghostty-vt".to_owned(),
+    })?;
+    apply_query_response(writer, event_log, Uuid::now_v7(), &reply.response)?;
 
     return Ok(());
 }
@@ -383,7 +478,9 @@ mod tests {
                 presented_position: 0,
                 pending_query_responses: Vec::new(),
                 source_event_seq: None,
-                suppress_mirrored_queries: true,
+                answers_queries: true,
+                mirror_filter: MirrorFilter::Answered,
+                reply_fence: ReplyFence::default(),
                 mirror_output: Vec::new(),
                 open_sequence: Vec::new(),
                 open_sequence_mirrored: false,
@@ -682,7 +779,9 @@ mod tests {
             presented_position: 0,
             pending_query_responses: Vec::new(),
             source_event_seq: None,
-            suppress_mirrored_queries: false,
+            answers_queries: true,
+            mirror_filter: MirrorFilter::Raw,
+            reply_fence: ReplyFence::default(),
             mirror_output: Vec::new(),
             open_sequence: Vec::new(),
             open_sequence_mirrored: false,

@@ -33,7 +33,7 @@ enum Stage {
         until: Instant,
         ceiling: Instant,
     },
-    /// The child exited and output closed; an admitted input sequence may still be settling.
+    /// The child exited and output closed; admitted input may still be settling.
     Settling { status: ExitStatus },
     /// Control shutdown has begun.
     Closing { status: ExitStatus },
@@ -77,7 +77,8 @@ pub(super) struct Tick {
     pub(super) now: Instant,
     pub(super) received_output: bool,
     pub(super) output_bytes: u64,
-    pub(super) input_sequence_pending: bool,
+    /// An input sequence or a reply from the outer terminal is still outstanding.
+    pub(super) input_pending: bool,
 }
 
 /// Work the runtime loop performs, in order, for one tick.
@@ -238,7 +239,7 @@ impl Termination {
             }
         }
 
-        if !tick.input_sequence_pending {
+        if !tick.input_pending {
             self.transition(|stage| {
                 let Stage::Settling { status } = stage else {
                     return stage;

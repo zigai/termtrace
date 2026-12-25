@@ -42,7 +42,7 @@ pub(super) fn query_terminal() -> Result<TerminalGeometryReport> {
     drop(output);
 
     let stdin = io::stdin();
-    let deadline = Instant::now() + GEOMETRY_QUERY_TIMEOUT;
+    let deadline = Instant::now() + OUTER_REPLY_TIMEOUT;
 
     let mut bytes: Vec<u8> = Vec::with_capacity(128);
     let mut buffer = [0_u8; 128];

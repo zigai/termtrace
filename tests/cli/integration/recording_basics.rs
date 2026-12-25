@@ -35,6 +35,122 @@ fn record_mirrors_output_persists_events_and_propagates_exit_code() {
 }
 
 #[test]
+fn record_in_a_supervised_terminal_leaves_queries_to_that_terminal() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    let temporary = TempDir::new().expect("temporary directory");
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 720,
+            pixel_height: 432,
+        })
+        .expect("outer terminal PTY");
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_termtrace"));
+    command.args(["record", "--outer-resize-socket", "unused", "--out"]);
+    command.arg(temporary.path().join("session"));
+    command.args([
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        "import os,tty; tty.setraw(0); os.write(1,b'\\x1b[c'); r=b''\nwhile not r.endswith(b'c'): r+=os.read(0,64)\nos.write(1,b'GOT:'+r.hex().encode()+b':END')",
+    ]);
+    let mut child = pty.slave.spawn_command(command).expect("spawn recorder");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().expect("clone PTY reader");
+    let mut writer = pty.master.take_writer().expect("take PTY writer");
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 256];
+
+    let mut answered = false;
+
+    while let Ok(length @ 1..) = reader.read(&mut buffer) {
+        output.extend_from_slice(&buffer[..length]);
+
+        if !answered && output.windows(3).any(|bytes| return bytes == b"\x1b[c") {
+            writer
+                .write_all(b"\x1b[?62;22;52c")
+                .expect("answer the device attributes query");
+
+            answered = true;
+        }
+    }
+
+    assert!(child.wait().expect("wait for recorder").success());
+
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        output.contains("GOT:1b5b3f36323b32323b353263:END"),
+        "the command must receive only the outer terminal's reply: {output:?}"
+    );
+}
+
+#[test]
+fn record_keeps_probe_replies_in_query_order() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    let temporary = TempDir::new().expect("temporary directory");
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 720,
+            pixel_height: 432,
+        })
+        .expect("outer terminal PTY");
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_termtrace"));
+    command.args(["record", "--out"]);
+    command.arg(temporary.path().join("session"));
+    command.args([
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        "import os,tty; tty.setraw(0); os.write(1,b'\\x1b_25a1;r;cp=e000;upm=1000;AAAA\\x1b\\\\\\x1b_Gi=1,a=T,f=24,s=1,v=1;AAAA\\x1b\\\\\\x1b[c'); r=b''\nwhile not r.endswith(b'c'): r+=os.read(0,64)\nos.write(1,b'GOT:'+r.hex().encode()+b':END')",
+    ]);
+    let mut child = pty.slave.spawn_command(command).expect("spawn recorder");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().expect("clone PTY reader");
+    let mut writer = pty.master.take_writer().expect("take PTY writer");
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 256];
+
+    let mut answered = false;
+
+    while let Ok(length @ 1..) = reader.read(&mut buffer) {
+        output.extend_from_slice(&buffer[..length]);
+
+        // The glyph and graphics replies, a keystroke, then the recorder's own query's reply.
+        if !answered && output.windows(3).any(|bytes| return bytes == b"\x1b[c") {
+            writer
+                .write_all(b"\x1b_25a1;r;cp=e000;status=0\x1b\\\x1b_Gi=1;OK\x1b\\k\x1b[?62;52c")
+                .expect("answer the queries");
+
+            answered = true;
+        }
+    }
+
+    assert!(child.wait().expect("wait for recorder").success());
+
+    let output = String::from_utf8_lossy(&output);
+    // The outer terminal's two replies, the keystroke, then the VT's device attributes.
+    let expected = concat!(
+        "GOT:",
+        "1b5f323561313b723b63703d653030303b7374617475733d301b5c1b5f47693d313b4f4b1b5c6b",
+        "1b5b3f36323b323263:END",
+    );
+
+    assert!(
+        output.contains(expected),
+        "replies must follow query order: {output:?}"
+    );
+}
+
+#[test]
 fn durability_thresholds_are_only_accepted_in_bounded_mode() {
     let temporary = TempDir::new().expect("temporary directory");
 

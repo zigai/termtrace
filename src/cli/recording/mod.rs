@@ -24,7 +24,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::OpenOptions,
-    io::{self, Read as _, Write as _},
+    io::{self, IsTerminal as _, Read as _, Write as _},
     os::{
         fd::AsFd as _,
         unix::{
@@ -44,7 +44,7 @@ use termtrace_engine::{
         inherited_geometry, parse_environment_spec, read_environment_spec,
         record_with_resize_authority, resolve_ghostty_profile, resolve_visual_profile,
         restore_ghostty_profile, EffectiveEnvironment, RecordOptions, RecordOutcome,
-        ResizeAuthority, ResolvedGhosttyProfile,
+        ResizeAuthority, ResolvedGhosttyProfile, OUTER_REPLY_TIMEOUT,
     },
 };
 use termtrace_evidence::{
@@ -77,7 +77,6 @@ use termtrace_service::registry::{DetachedStart, RegistryService};
 
 const DEFAULT_DURABILITY_MAX_INTERVAL_MS: u64 = 50;
 const DEFAULT_DURABILITY_MAX_UNCOMMITTED_BYTES: u64 = 65_536;
-const GEOMETRY_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 mod geometry;
 mod original;

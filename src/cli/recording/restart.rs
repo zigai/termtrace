@@ -203,6 +203,7 @@ pub(super) fn restarted_record_options(
         environment,
         colors: event_log.header.colors,
         forward_stdin: false,
+        output_is_terminal: io::stdout().is_terminal(),
         continue_after_output_mirror_closes: false,
         durability_policy: manifest.durability_policy,
         provenance_policy: manifest.execution_provenance.policy,

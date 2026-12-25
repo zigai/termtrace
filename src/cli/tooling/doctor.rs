@@ -742,6 +742,7 @@ fn record_smoke() -> Result<()> {
         environment: EnvironmentSpec::default(),
         colors: TerminalColors::default(),
         forward_stdin: false,
+        output_is_terminal: false,
         continue_after_output_mirror_closes: false,
         durability_policy: DurabilityPolicy::default(),
         provenance_policy: ProvenancePolicy::default(),

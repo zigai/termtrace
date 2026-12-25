@@ -112,6 +112,8 @@ pub struct RecordOptions {
     pub colors: TerminalColors,
     /// Forward standard input to the child PTY.
     pub forward_stdin: bool,
+    /// The mirrored output goes to a terminal, which replies to the queries it receives.
+    pub output_is_terminal: bool,
     /// Continue canonical recording when the presentation output sink disappears.
     pub continue_after_output_mirror_closes: bool,
     /// Output persistence policy committed into canonical provenance.

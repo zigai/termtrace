@@ -7,8 +7,9 @@ use super::{
     input::{apply, apply_resize},
     model::{RuntimeMessage, TerminalGeometry},
     outer_resize::{OuterResize, ResizeAuthority},
-    presentation::process_semantic_output,
+    presentation::{deliver_query_reply, process_semantic_output, MirrorFilter},
     process::RuntimeWorkers,
+    reply_fence::Release,
     support::finish_with_cleanup,
     termination::{Effect, Fact, Tick},
 };
@@ -164,6 +165,8 @@ pub(super) fn run(
             let output_burst = actor.progress.output_pending();
             actor.advance_input_sequence(child_exited, output_closed, output_burst)?;
             actor.expire_outer_resize(false)?;
+            let expired = actor.live.reply_fence.expire(Instant::now());
+            actor.release(expired)?;
             actor.event_log.flush_due()?;
             actor.evaluate_screen_waiters(child_exited, output_closed)?;
             actor.enforce_resource_limits(started_at, last_activity_at)?;
@@ -171,7 +174,8 @@ pub(super) fn run(
                 now: Instant::now(),
                 received_output,
                 output_bytes: actor.progress.output_bytes,
-                input_sequence_pending: actor.pending_input_sequence.is_some(),
+                input_pending: actor.pending_input_sequence.is_some()
+                    || actor.live.reply_fence.waiting(),
             });
 
             let mut control_shutdown_finished = false;
@@ -287,6 +291,7 @@ impl SessionActor<'_> {
             self.termination.next_deadline(),
             self.event_log.flush_deadline(),
             self.outer_resize_deadline(),
+            self.live.reply_fence.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -409,12 +414,46 @@ impl SessionActor<'_> {
             }
 
             self.progress.mirror_open = false;
+            self.live.answers_queries = true;
+            self.live.mirror_filter = MirrorFilter::Raw;
             self.event_log.append(Event::HostError {
                 code: "output_mirror_closed".to_owned(),
                 message: format!(
                     "presentation output closed while canonical PTY recording continued: {source}"
                 ),
             })?;
+            let held = self.live.reply_fence.abandon();
+            self.release(held)?;
+        }
+
+        return Ok(());
+    }
+
+    fn release(&mut self, releases: Vec<Release>) -> Result<()> {
+        for release in releases {
+            match release {
+                Release::Input(data) => {
+                    let operation_id = Uuid::now_v7();
+                    self.mutation_history.reserve_operation(operation_id)?;
+                    apply(
+                        self.spawned.writer.as_mut(),
+                        &mut self.event_log,
+                        operation_id,
+                        InputSource::Human,
+                        InputKind::Raw,
+                        InputDescriptor::Raw,
+                        None,
+                        Some("raw".to_owned()),
+                        None,
+                        &data,
+                    )?;
+                }
+                // A child that closed its terminal can no longer read a reply.
+                Release::Reply(_) if self.termination.output_closed() => {}
+                Release::Reply(reply) => {
+                    deliver_query_reply(self.spawned.writer.as_mut(), &mut self.event_log, reply)?;
+                }
+            }
         }
 
         return Ok(());
@@ -449,7 +488,7 @@ impl SessionActor<'_> {
                     &mut self.event_log,
                     &data,
                 )?;
-                let mirrored = if self.live.suppress_mirrored_queries {
+                let mirrored = if self.live.mirror_filter != MirrorFilter::Raw {
                     take(&mut self.live.mirror_output)
                 } else {
                     data
@@ -459,7 +498,7 @@ impl SessionActor<'_> {
             RuntimeMessage::OutputClosed => {
                 self.live.ensure_presented()?;
                 self.live.close_output();
-                if self.live.suppress_mirrored_queries {
+                if self.live.mirror_filter != MirrorFilter::Raw {
                     let mirrored = take(&mut self.live.mirror_output);
                     self.mirror_bytes(&mirrored)?;
                 }
@@ -474,20 +513,8 @@ impl SessionActor<'_> {
                 return Err(Error::terminal("read PTY output", reason));
             }
             RuntimeMessage::Input(data) => {
-                let operation_id = Uuid::now_v7();
-                self.mutation_history.reserve_operation(operation_id)?;
-                apply(
-                    self.spawned.writer.as_mut(),
-                    &mut self.event_log,
-                    operation_id,
-                    InputSource::Human,
-                    InputKind::Raw,
-                    InputDescriptor::Raw,
-                    None,
-                    Some("raw".to_owned()),
-                    None,
-                    &data,
-                )?;
+                let releases = self.live.reply_fence.filter_input(data);
+                self.release(releases)?;
             }
             RuntimeMessage::InputFailed(reason) => {
                 return Err(Error::terminal("read standard input", reason));
@@ -526,6 +553,9 @@ impl SessionActor<'_> {
                 )?;
             }
             RuntimeMessage::TerminalInputClosed => {
+                self.live.answers_queries = true;
+                let held = self.live.reply_fence.abandon();
+                self.release(held)?;
                 self.forward_host_signal(
                     ProcessSignal::Hangup,
                     "terminal_input_closed",

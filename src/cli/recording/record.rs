@@ -55,9 +55,15 @@ pub(in crate::cli) fn run_record(
         recording: arguments,
     } = arguments;
     let out = out.ok_or_else(|| miette::miette!("--out is required for foreground recording"))?;
-    let resize_authority = outer_resize_socket.map_or(ResizeAuthority::ChildPty, |socket| {
-        return ResizeAuthority::OuterTerminal { socket };
-    });
+    let resize_authority = match outer_resize_socket {
+        Some(socket) => ResizeAuthority::OuterTerminal { socket },
+        // Only an original capture passes a resolved profile, and the Wayland portal one
+        // passes no resize socket.
+        None if resolved_ghostty_profile_provenance.is_some() => {
+            ResizeAuthority::SupervisedTerminal
+        }
+        None => ResizeAuthority::ChildPty,
+    };
 
     let import_provenance = match (
         import_source_kind,
@@ -113,13 +119,14 @@ pub(in crate::cli) fn run_record(
             .into_diagnostic()?
             .unwrap_or_default();
 
-        let options = restarted_record_options(
+        let mut options = restarted_record_options(
             out,
             session_alias,
             &predecessor,
             &overrides,
             supplied_environment,
         )?;
+        options.forward_stdin = !no_input;
 
         return report_record_outcome(run_with_response(response, &options, &resize_authority)?);
     }
@@ -252,6 +259,7 @@ pub(in crate::cli) fn run_record(
             environment,
             colors,
             forward_stdin: !no_input,
+            output_is_terminal: io::stdout().is_terminal(),
             continue_after_output_mirror_closes: true,
             durability_policy,
             provenance_policy,

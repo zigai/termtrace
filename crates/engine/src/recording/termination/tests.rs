@@ -11,7 +11,7 @@ fn tick(now: Instant) -> Tick {
         now,
         received_output: false,
         output_bytes: 0,
-        input_sequence_pending: false,
+        input_pending: false,
     };
 }
 
@@ -142,7 +142,7 @@ fn closing_waits_for_the_input_sequence_to_drain() {
     let mut termination = draining_since(start);
     termination.observe(Fact::OutputClosed);
     let pending = Tick {
-        input_sequence_pending: true,
+        input_pending: true,
         ..tick(start + MS)
     };
     assert!(termination.step(pending).is_empty());
@@ -302,7 +302,7 @@ fn child_exit_cancels_the_signal_escalation_but_later_signals_rearm_it() {
 
     termination.observe(Fact::SignalForwarded { at: start + 2 * MS });
     let pending = Tick {
-        input_sequence_pending: true,
+        input_pending: true,
         ..tick(start + 2002 * MS)
     };
     assert_eq!(

@@ -1417,6 +1417,7 @@ mod tests {
             environment: Default::default(),
             colors: Default::default(),
             forward_stdin: false,
+            output_is_terminal: false,
             continue_after_output_mirror_closes: false,
             durability_policy: Default::default(),
             provenance_policy: Default::default(),

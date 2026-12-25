@@ -1,7 +1,10 @@
 //! Record one tmux pane process with the engine recorder (`termtrace tmux run`).
 
 use miette::{IntoDiagnostic as _, Result};
-use std::process::ExitCode;
+use std::{
+    io::{self, IsTerminal as _},
+    process::ExitCode,
+};
 use termtrace_engine::{
     analysis::profile::{builtin_terminal_colors, terminal_colors},
     recording::{inherited_geometry, record, resolve_ghostty_profile, RecordOptions},
@@ -99,6 +102,7 @@ fn record_pane(mut recording: PaneRecording) -> Result<ExitCode> {
         },
         colors,
         forward_stdin: true,
+        output_is_terminal: io::stdout().is_terminal(),
         continue_after_output_mirror_closes: true,
         durability_policy: DurabilityPolicy::default(),
         provenance_policy: ProvenancePolicy::default(),

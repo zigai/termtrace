@@ -5,12 +5,13 @@ use super::{
     control::control_socket_name,
     environment::EffectiveEnvironment,
     model::{RecordOptions, RecordOutcome, TerminalGeometry},
-    presentation::{geometry_cell_size, LiveTerminal},
+    presentation::{geometry_cell_size, LiveTerminal, MirrorFilter},
     process::{
         create_session_directory, invalid_geometry, register_host_signals,
         resolve_working_directory, spawn_command,
     },
     raw_terminal::RawTerminalGuard,
+    reply_fence::ReplyFence,
     support::finish_with_cleanup,
 };
 use crate::{Error, Result};
@@ -21,7 +22,7 @@ use std::cell::RefCell;
 use std::{
     env::consts::{ARCH, OS},
     ffi::OsStr,
-    io::{self, Write},
+    io::{self, IsTerminal as _, Write},
     os::unix::ffi::OsStrExt as _,
     path::Path,
 };
@@ -277,7 +278,20 @@ fn record_to(
         options.resource_limits.clone(),
     );
     actor.failure_policy = options.failure_policy;
-    actor.live.suppress_mirrored_queries = options.forward_stdin;
+    actor.live.answers_queries =
+        !options.forward_stdin || *resize_authority == ResizeAuthority::ChildPty;
+    actor.live.mirror_filter = if !options.forward_stdin && options.output_is_terminal {
+        MirrorFilter::Queries
+    } else if options.forward_stdin && actor.live.answers_queries {
+        MirrorFilter::Answered
+    } else {
+        MirrorFilter::Raw
+    };
+    actor.live.reply_fence = ReplyFence::new(
+        actor.live.mirror_filter == MirrorFilter::Answered
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal(),
+    );
     let runtime = match run(
         &mut actor,
         options.forward_stdin,
@@ -692,7 +706,9 @@ fn initialize_live_terminal(
         cached_modes: None,
         pending_query_responses: Vec::new(),
         source_event_seq: None,
-        suppress_mirrored_queries: false,
+        answers_queries: true,
+        mirror_filter: MirrorFilter::Raw,
+        reply_fence: ReplyFence::default(),
         mirror_output: Vec::new(),
         open_sequence: Vec::new(),
         open_sequence_mirrored: false,

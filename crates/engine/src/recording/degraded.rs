@@ -4,7 +4,9 @@ use super::{
     actor::SessionActor,
     inbox::RuntimeInbox,
     model::RuntimeMessage,
+    presentation::MirrorFilter,
     process::host_signal,
+    reply_fence::Release,
     termination::{DESCENDANT_DRAIN_TIMEOUT, HOST_SIGNAL_GRACE_PERIOD},
 };
 use crate::Error;
@@ -68,9 +70,10 @@ pub(super) fn preserve_terminal(
 
     let mut unrecorded_input_bytes = 0_u64;
     let unrecorded = take(&mut actor.progress.unrecorded_output);
+    let mirrored = actor.live.mirror_unprocessed(unrecorded);
     let _mirror = actor
         .output
-        .write_all(&unrecorded)
+        .write_all(&mirrored)
         .and_then(|()| return actor.output.flush());
 
     let mut health = RecordingHealth {
@@ -88,6 +91,19 @@ pub(super) fn preserve_terminal(
 
     if let Ok(bytes) = serde_json::to_vec(&health) {
         let _health = write_secure(&path, &bytes);
+    }
+
+    // Replies held for the outer terminal are still owed to the application.
+    for release in actor.live.reply_fence.abandon() {
+        let data = match release {
+            Release::Input(data) => data,
+            Release::Reply(reply) => reply.response,
+        };
+        let _reply = actor
+            .spawned
+            .writer
+            .write_all(&data)
+            .and_then(|()| return actor.spawned.writer.flush());
     }
 
     let mut output_closed = actor.termination.output_closed();
@@ -118,20 +134,26 @@ pub(super) fn preserve_terminal(
                         .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
                 }
 
+                let mirrored = actor.live.mirror_unprocessed(data);
                 let _mirror = actor
                     .output
-                    .write_all(&data)
+                    .write_all(&mirrored)
                     .and_then(|()| return actor.output.flush());
             }
             Ok(RuntimeMessage::Input(data)) => {
-                unrecorded_input_bytes = unrecorded_input_bytes
-                    .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                for release in actor.live.reply_fence.filter_input(data) {
+                    let Release::Input(data) = release else {
+                        continue;
+                    };
+                    unrecorded_input_bytes = unrecorded_input_bytes
+                        .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
 
-                let _input = actor
-                    .spawned
-                    .writer
-                    .write_all(&data)
-                    .and_then(|()| return actor.spawned.writer.flush());
+                    let _input = actor
+                        .spawned
+                        .writer
+                        .write_all(&data)
+                        .and_then(|()| return actor.spawned.writer.flush());
+                }
             }
             Ok(RuntimeMessage::Resize(geometry)) => {
                 let _resize = actor.spawned.master.resize(geometry.into());
@@ -158,6 +180,15 @@ pub(super) fn preserve_terminal(
                 });
             }
             Ok(RuntimeMessage::OutputClosed | RuntimeMessage::ReadFailed(_)) => {
+                if actor.live.mirror_filter == MirrorFilter::Queries {
+                    actor.live.close_output();
+                    let mirrored = take(&mut actor.live.mirror_output);
+                    let _mirror = actor
+                        .output
+                        .write_all(&mirrored)
+                        .and_then(|()| return actor.output.flush());
+                }
+
                 output_closed = true;
             }
             Err(RecvTimeoutError::Disconnected) => {

@@ -54,12 +54,19 @@ use uuid::Uuid;
 /// resize response timeout, so every caller receives the actor's own outcome.
 pub(super) const OUTER_RESIZE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Who owns the terminal grid of a recording.
+/// Who owns the terminal grid of a recording, and with it the answers to terminal queries.
+///
+/// A supervised terminal is dedicated to the recording and shares its grid, so it answers the
+/// command's queries while the recorder forwards standard input. Otherwise the recorder's VT
+/// answers them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ResizeAuthority {
     /// Control resizes change the child PTY directly.
     #[default]
     ChildPty,
+    /// The recorder runs inside a supervised terminal that cannot be resized on request.
+    /// Control resizes change the child PTY directly.
+    SupervisedTerminal,
     /// The recorder runs inside a supervised terminal. Control resizes are forwarded to the
     /// supervisor's socket and take effect only when the outer terminal reports the new grid.
     OuterTerminal {

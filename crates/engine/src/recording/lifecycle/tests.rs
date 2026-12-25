@@ -93,6 +93,7 @@ fn isolated_options(output_directory: PathBuf, command: Vec<OsString>) -> Record
         environment: EnvironmentSpec::default(),
         colors: TerminalColors::default(),
         forward_stdin: false,
+        output_is_terminal: false,
         continue_after_output_mirror_closes: false,
         durability_policy: DurabilityPolicy::default(),
         provenance_policy: ProvenancePolicy::default(),
@@ -931,6 +932,35 @@ fn attached_mirror_suppresses_answered_split_queries_and_preserves_display_seque
         .copied()
         .collect();
     assert!(original.windows(4).any(|bytes| return bytes == b"\x1b[6n"));
+}
+
+#[test]
+fn terminal_mirror_without_input_receives_no_query() {
+    let temporary = TempDir::new().expect("temporary directory");
+    // Answered by the VT, unanswered by it, and replies-free output that resembles both.
+    let program = r"
+import os, time, tty
+tty.setraw(0)
+for part in (
+    b'a\x1b[', b'6nb\x05', b'\x1b[16t\x1b[?4m\x1b[>4;2m',
+    b'\x1b]11;?\x1b', b'\\\x1b]0;?\x07',
+    b'\x1bP+q544e\x1b\\',
+    b'\x1b_Gi=31,a=q,s=1,v=1,f=24;AAAA\x1b\\',
+    b'\x1b_Gi=7,a=T,s=1,v=1,f=24;AAAA\x1b\\c',
+    b'\x1b]10;?',
+):
+    os.write(1, part)
+    time.sleep(.02)
+";
+    let command = ["/usr/bin/python3", "-c", program].map(OsString::from);
+    let mut options = isolated_options(temporary.path().join("unread-replies"), command.to_vec());
+    options.output_is_terminal = true;
+    let mut mirrored = Vec::new();
+    record_to(&options, &mut mirrored, &ResizeAuthority::ChildPty).expect("recording");
+    assert_eq!(
+        String::from_utf8_lossy(&mirrored),
+        "ab\x1b[>4;2m\x1b]0;?\x07\x1b_Gi=7,a=T,s=1,v=1,f=24;AAAA\x1b\\c"
+    );
 }
 
 #[test]
