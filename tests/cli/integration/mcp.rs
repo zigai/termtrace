@@ -1111,12 +1111,13 @@ async fn start_sets_the_terminal_type_and_keeps_controlled_variables_out() {
             "command": [
                 "/bin/sh",
                 "-c",
-                "printf 'term=%s color=%s' \"$TERM\" \"${NO_COLOR-unset}\"; while :; do sleep 0.1; done",
+                "printf 'term=%s color=%s a=%s' \"$TERM\" \"${NO_COLOR-unset}\" \"$A\"; while :; do sleep 0.1; done",
             ],
             "name": "described",
             "term": "xterm-256color",
             "color_policy": "never",
-            "until": {"kind": "screen", "text": "term=xterm-256color color=1"},
+            "env": {"A": "from-env"},
+            "until": {"kind": "screen", "text": "term=xterm-256color color=1 a=from-env"},
             "timeout_ms": 5000,
         }),
     )

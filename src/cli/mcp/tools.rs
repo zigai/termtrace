@@ -8,7 +8,7 @@ use termtrace_model::{
         compare::{CompareCrop, CompareLayout},
         frame::FrameSettings,
     },
-    execution::environment::EnvironmentSpec,
+    execution::environment::{ColorPolicy as EnvironmentColorPolicy, EnvironmentSpec},
     value::ByteString,
 };
 
@@ -119,12 +119,12 @@ pub(super) enum ColorPolicy {
     Never,
 }
 
-impl ColorPolicy {
-    fn as_flag(self) -> &'static str {
-        return match self {
-            Self::Auto => "auto",
-            Self::Always => "always",
-            Self::Never => "never",
+impl From<ColorPolicy> for EnvironmentColorPolicy {
+    fn from(policy: ColorPolicy) -> Self {
+        return match policy {
+            ColorPolicy::Auto => Self::Auto,
+            ColorPolicy::Always => Self::Always,
+            ColorPolicy::Never => Self::Never,
         };
     }
 }
@@ -189,11 +189,6 @@ impl StartInput {
         push_optional(&mut arguments, "--cols", self.cols);
         push_optional(&mut arguments, "--rows", self.rows);
         push_optional(&mut arguments, "--term", self.term);
-        push_optional(
-            &mut arguments,
-            "--color-policy",
-            self.color_policy.map(ColorPolicy::as_flag),
-        );
 
         if let Some(until) = &self.until {
             until.push_until(&mut arguments);
@@ -203,7 +198,7 @@ impl StartInput {
 
         reject_controlled_environment(&self.env)?;
 
-        let environment = environment_spec(self.env)?;
+        let environment = environment_spec(self.env, self.color_policy)?;
         if let Some(file) = &environment {
             push_value(
                 &mut arguments,
@@ -956,8 +951,11 @@ fn push_millis(arguments: &mut Vec<String>, flag: &str, value: Option<u64>) {
 }
 
 // Values stay out of recorder arguments, so they travel in an owner-only specification file.
-fn environment_spec(variables: BTreeMap<String, String>) -> Result<Option<NamedTempFile>, String> {
-    if variables.is_empty() {
+fn environment_spec(
+    variables: BTreeMap<String, String>,
+    color_policy: Option<ColorPolicy>,
+) -> Result<Option<NamedTempFile>, String> {
+    if variables.is_empty() && color_policy.is_none() {
         return Ok(None);
     }
 
@@ -966,6 +964,7 @@ fn environment_spec(variables: BTreeMap<String, String>) -> Result<Option<NamedT
             .into_iter()
             .map(|(name, value)| return (name, ByteString::from(value.into_bytes())))
             .collect(),
+        color: color_policy.map(Into::into).unwrap_or_default(),
         ..EnvironmentSpec::default()
     };
 
