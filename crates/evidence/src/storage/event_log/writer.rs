@@ -630,7 +630,7 @@ impl EventLogWriter {
     /// Adopt synchronizations the storage thread completed since the last call.
     ///
     /// The durable boundary, follow cursors, and durability record change only here and when
-    /// an append waits for durability, so values read between calls are mutually consistent.
+    /// an append or [`Self::commit`] waits for durability, so values read between calls are mutually consistent.
     pub fn observe_durable(&mut self) {
         if self.sync.durable_seq.load(Ordering::Acquire) > self.durable_cursor.next_event_seq {
             self.durable_cursor = self.sync.lock().durable;
@@ -641,6 +641,17 @@ impl EventLogWriter {
         }) {
             self.sync_in_flight = None;
         }
+    }
+
+    /// Synchronize every observed event and wait until the durable boundary covers it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a write or synchronization failed, poisoning the writer.
+    pub fn commit(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        self.request_sync(self.observed_cursor)?;
+        return self.wait_for(self.next_seq);
     }
 
     /// When pending bounded-durability events reach their time threshold, or when a requested

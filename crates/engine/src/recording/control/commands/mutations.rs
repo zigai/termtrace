@@ -39,6 +39,13 @@ impl SessionActor<'_> {
         }
 
         let command = command.command();
+        if matches!(command, ControlCommand::Commit) {
+            self.event_log.commit()?;
+
+            return Ok(ControlPayload::Acknowledged {
+                boundaries: actor_boundaries(&self.event_log),
+            });
+        }
 
         if let Some(outcome) = self.execute_observation_command(request_id, command) {
             return outcome;
@@ -715,6 +722,7 @@ impl SessionActor<'_> {
                 });
             }
             ControlCommand::MatchBaseline
+            | ControlCommand::Commit
             | ControlCommand::Ping
             | ControlCommand::Status
             | ControlCommand::EventCursor { .. }

@@ -1,11 +1,7 @@
 //! Framed native capture PNGs, from files or recorded sessions.
 
 use super::ArtifactService;
-use crate::{
-    client::{Session, SessionStatus},
-    defaults::NATIVE_REPLAY_TIMEOUT,
-    Error, Result,
-};
+use crate::{client::Session, defaults::NATIVE_REPLAY_TIMEOUT, Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -425,19 +421,13 @@ pub(super) fn capture_session_with_options(
     let point = state_point(at);
     let session_manifest = read_manifest(session)?;
     let attached = Session::attach(session, binary.to_path_buf())?;
-    let status = attached.status()?;
-    let live_boundary = match &status {
-        SessionStatus::Completed { .. } => None,
-        SessionStatus::Live { boundaries, .. } => {
-            if at != "end" {
-                return Err(invalid(
-                    "live session framing supports only `--at end` (latest presented state); wait for completion to select a marker",
-                ));
-            }
+    let live_boundary = attached.commit()?;
 
-            Some(boundaries.durable.clone())
-        }
-    };
+    if live_boundary.is_some() && at != "end" {
+        return Err(invalid(
+            "live session framing supports only `--at end` (latest presented state); wait for completion to select a marker",
+        ));
+    }
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let state = match &live_boundary {

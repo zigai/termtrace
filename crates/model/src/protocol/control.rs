@@ -349,6 +349,8 @@ pub enum ControlCommand {
     Ping,
     /// Return current process and event counters.
     Status,
+    /// Synchronize every observed event, then acknowledge the now durable boundary.
+    Commit,
     /// Return actor-owned durable event-file positions for incremental following.
     EventCursor {
         /// Requested next event; absent from retention when explicit historical reading is needed.
@@ -501,6 +503,7 @@ impl ControlCommand {
         return match self {
             Self::Ping
             | Self::Status
+            | Self::Commit
             | Self::EventCursor { .. }
             | Self::Snapshot
             | Self::ScreenFrame { .. }
@@ -570,6 +573,7 @@ impl ControlCommand {
             }
             Self::Ping
             | Self::Status
+            | Self::Commit
             | Self::MatchBaseline
             | Self::EventCursor { .. }
             | Self::Snapshot

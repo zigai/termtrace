@@ -66,7 +66,6 @@ use termtrace_render::{
     frame_png, render_png_with_options, render_svg_with_options, FrameGrid, FrameGridGeometry,
     FrameRequest, SemanticRenderOptions, SEMANTIC_CELL_HEIGHT, SEMANTIC_CELL_WIDTH,
 };
-use termtrace_sdk::session::SessionStatus;
 use termtrace_service::{
     artifacts::{
         source_name, write_image_output, ArtifactService, EditSource, VideoMode, VideoOutcome,
@@ -706,11 +705,10 @@ pub(super) fn run_screenshot(
             }
 
             let attached = attach_session(&session)?;
-            let SessionStatus::Live { boundaries, .. } = attached.status().into_diagnostic()?
-            else {
+            let Some(boundary) = attached.commit().into_diagnostic()? else {
                 return Err(miette::miette!("session is no longer live"));
             };
-            semantic_state_for_prefix(&session, &boundaries.durable, &AtomicBool::new(false))
+            semantic_state_for_prefix(&session, &boundary, &AtomicBool::new(false))
                 .into_diagnostic()?
         } else {
             semantic_state_for_session(&session, &point, arguments.include_hidden)

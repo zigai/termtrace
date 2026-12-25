@@ -1701,3 +1701,49 @@ fn output_wait_timeout_emits_structured_json_report() {
         .assert()
         .success();
 }
+
+#[test]
+fn live_screenshot_includes_the_output_a_wait_just_matched() {
+    let temporary = TempDir::new().expect("temporary directory");
+    let state = temporary.path().join("state");
+    let image = temporary.path().join("screen.svg");
+    let mut start = Command::cargo_bin("termtrace").expect("binary should build");
+    start
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args([
+            "record",
+            "-d",
+            "lagging",
+            "--durability",
+            "bounded",
+            "--durability-max-interval-ms",
+            "600000",
+            "--until-screen",
+            "Q",
+            "--timeout",
+            "5s",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap 'exit 0' TERM; printf Q; while :; do sleep 0.1; done",
+        ])
+        .assert()
+        .success();
+
+    let mut screenshot = Command::cargo_bin("termtrace").expect("binary should build");
+    screenshot
+        .env("TERMTRACE_STATE_DIR", &state)
+        .args(["screenshot", "lagging", "--renderer", "semantic", "--out"])
+        .arg(&image)
+        .assert()
+        .success();
+
+    let svg = fs::read_to_string(&image).expect("screenshot image");
+    assert!(svg.contains(">Q</tspan>"), "matched output is missing");
+
+    let mut stop = Command::cargo_bin("termtrace").expect("binary should build");
+    stop.env("TERMTRACE_STATE_DIR", &state)
+        .args(["stop", "lagging", "--wait"])
+        .assert()
+        .success();
+}

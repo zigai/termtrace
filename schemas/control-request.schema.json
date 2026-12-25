@@ -218,6 +218,20 @@
         },
         {
           "additionalProperties": false,
+          "description": "Synchronize every observed event, then acknowledge the now durable boundary.",
+          "properties": {
+            "command": {
+              "const": "commit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Return actor-owned durable event-file positions for incremental following.",
           "properties": {
             "command": {

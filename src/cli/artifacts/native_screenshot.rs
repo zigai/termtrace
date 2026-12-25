@@ -30,7 +30,7 @@ use termtrace_model::{
     terminal::observation::StatePoint,
 };
 use termtrace_render::{frame_png, mask_native_cursor_png, FrameGrid, FrameRequest};
-use termtrace_sdk::{defaults::NATIVE_REPLAY_TIMEOUT, session::SessionStatus, Session};
+use termtrace_sdk::{defaults::NATIVE_REPLAY_TIMEOUT, Session};
 use termtrace_service::artifacts::{frame_grid_for_native_capture, write_image_output};
 use uuid::Uuid;
 
@@ -94,18 +94,12 @@ pub(super) fn run(
 
     let attached = attach_session(session)?;
     let timeout = NATIVE_REPLAY_TIMEOUT;
-    let live_boundary = match attached.status().into_diagnostic()? {
-        SessionStatus::Completed { .. } => None,
-        SessionStatus::Live { boundaries, .. } => {
-            if points != [StatePoint::LatestPresented] {
-                return Err(miette::miette!(
-                    "live native capture currently requires the latest presented state"
-                ));
-            }
-
-            Some(boundaries.durable)
-        }
-    };
+    let live_boundary = attached.commit().into_diagnostic()?;
+    if live_boundary.is_some() && points != [StatePoint::LatestPresented] {
+        return Err(miette::miette!(
+            "live native capture currently requires the latest presented state"
+        ));
+    }
 
     if options.direct_file {
         return run_direct(

@@ -39,7 +39,7 @@ use termtrace_evidence::{
     session::{read_manifest, validate_completed_session},
 };
 use termtrace_model::{
-    execution::{layout::SessionLayout, session::SessionCompletion},
+    execution::{event_log::CanonicalBoundary, layout::SessionLayout, session::SessionCompletion},
     protocol::control::{
         ClockSample, CommandError, ControlCommand, ControlPayload, ControlRequest, ScreenBaseline,
         ScreenPredicate, ScreenWaitQuality, StableCaptureQuality, TextMatchBaseline,
@@ -548,6 +548,22 @@ impl Session {
                 _ => Err(client_error("actor returned the wrong status payload")),
             },
             Reached::Completed(completion) => Ok(SessionStatus::Completed { completion }),
+        };
+    }
+
+    /// Make everything the live actor has observed durable and return that boundary, which
+    /// covers every screen reported before this call; `None` once the session has completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport failure, the actor's rejection, or a completion-evidence failure.
+    pub fn commit(&self) -> Result<Option<CanonicalBoundary>> {
+        return match self.reach_or_completed(ControlCommand::Commit, Duration::ZERO)? {
+            Reached::Live(payload) => match *payload {
+                ControlPayload::Acknowledged { boundaries } => Ok(Some(boundaries.durable)),
+                _ => Err(client_error("actor returned the wrong commit payload")),
+            },
+            Reached::Completed(_) => Ok(None),
         };
     }
 

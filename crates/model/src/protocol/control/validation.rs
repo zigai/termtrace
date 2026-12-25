@@ -420,6 +420,7 @@ impl ControlCommand {
             }
             Self::Ping
             | Self::Status
+            | Self::Commit
             | Self::EventCursor { .. }
             | Self::Snapshot
             | Self::ScreenFrame { .. }
