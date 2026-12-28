@@ -1,5 +1,6 @@
 use crate::cli::output::path_value;
 use crate::cli::output::ResponseWriter;
+use encore_cli::cli::EXIT_ERROR;
 use termtrace_model::execution::layout::SessionLayout;
 
 pub(super) mod args;
@@ -29,7 +30,7 @@ use std::{
     env,
     io::{self, Read as _},
     path::Path,
-    process::{Command as ProcessCommand, ExitCode, Stdio},
+    process::{Command as ProcessCommand, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -77,7 +78,7 @@ use termtrace_service::{
 pub(super) fn run_export_asciicast(
     response: &mut ResponseWriter,
     arguments: ExportArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
     let output = arguments.out;
 
@@ -99,7 +100,7 @@ pub(super) fn run_export_asciicast(
     );
 }
 
-pub(super) fn run_import(response: &mut ResponseWriter, arguments: ImportArgs) -> Result<ExitCode> {
+pub(super) fn run_import(response: &mut ResponseWriter, arguments: ImportArgs) -> Result<i32> {
     let bytes = if arguments.input == Path::new("-") {
         let mut bytes: Vec<u8> = Vec::new();
         io::stdin().read_to_end(&mut bytes).into_diagnostic()?;
@@ -223,7 +224,7 @@ pub(super) fn run_import(response: &mut ResponseWriter, arguments: ImportArgs) -
 pub(super) fn run_video_facade(
     response: &mut ResponseWriter,
     arguments: VideoFacadeArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if let Some(fps) = arguments.fps {
         let extension = arguments
             .out
@@ -242,7 +243,7 @@ pub(super) fn run_video_facade(
 
     let resolved = resolve_session(arguments.session.clone())?;
     if resolved.phase != SessionPhase::Completed {
-        return write_session_lifecycle(response, &resolved, "video", ExitCode::FAILURE);
+        return write_session_lifecycle(response, &resolved, "video", EXIT_ERROR);
     }
 
     let mode = match (arguments.out, arguments.preview_out) {
@@ -285,10 +286,7 @@ pub(super) fn run_video_facade(
 }
 
 /// Run a video request and write its outcome.
-pub(super) fn render_video(
-    response: &mut ResponseWriter,
-    request: &VideoRequest,
-) -> Result<ExitCode> {
+pub(super) fn render_video(response: &mut ResponseWriter, request: &VideoRequest) -> Result<i32> {
     let helper = env::current_exe().into_diagnostic()?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let idle = Arc::new(AtomicBool::new(true));
@@ -337,7 +335,7 @@ fn write_render(
     response: &mut ResponseWriter,
     request: &VideoRequest,
     render: &VideoRender,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let VideoRender {
         plan,
         output,
@@ -384,10 +382,7 @@ fn write_render(
     };
 }
 
-pub(super) fn run_capture(
-    response: &mut ResponseWriter,
-    arguments: CaptureArgs,
-) -> Result<ExitCode> {
+pub(super) fn run_capture(response: &mut ResponseWriter, arguments: CaptureArgs) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
     let (start_monotonic_ns, end_monotonic_ns) = resolve_cli_range(&session, &arguments.range)?;
     let state_selection = if arguments.presented_only {
@@ -461,7 +456,7 @@ pub(super) fn run_capture(
     );
 }
 
-pub(super) fn run_save(response: &mut ResponseWriter, arguments: SaveArgs) -> Result<ExitCode> {
+pub(super) fn run_save(response: &mut ResponseWriter, arguments: SaveArgs) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
     let point = resolve_state_point(
         arguments.state,
@@ -512,7 +507,7 @@ fn is_direct_image_path(path: &Path) -> bool {
 pub(super) fn run_screenshot(
     response: &mut ResponseWriter,
     arguments: ScreenshotArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if let Some(out) = &arguments.out
         && let Some(parent) = out
             .parent()
@@ -989,7 +984,7 @@ pub(super) fn run_screenshot(
     );
 }
 
-pub(super) fn run_bundle(response: &mut ResponseWriter, arguments: BundleArgs) -> Result<ExitCode> {
+pub(super) fn run_bundle(response: &mut ResponseWriter, arguments: BundleArgs) -> Result<i32> {
     let profile = arguments.profile.into();
 
     if arguments.dry_run {
@@ -1069,7 +1064,7 @@ pub(super) fn run_bundle(response: &mut ResponseWriter, arguments: BundleArgs) -
 pub(super) fn run_bundle_verify(
     response: &mut ResponseWriter,
     arguments: BundleVerifyArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let source = resolve_session_path(arguments.source)?;
     let policy = BundleVerificationPolicy::new(source, arguments.profile.into());
     let manifest = if arguments.bundle.is_dir() {
@@ -1089,10 +1084,7 @@ pub(super) fn run_bundle_verify(
     );
 }
 
-pub(super) fn dispatch(
-    response: &mut ResponseWriter,
-    command: ArtifactSubcommand,
-) -> Result<ExitCode> {
+pub(super) fn dispatch(response: &mut ResponseWriter, command: ArtifactSubcommand) -> Result<i32> {
     return match command {
         ArtifactSubcommand::Import(arguments) => run_import(response, arguments),
         ArtifactSubcommand::Capture(arguments) => run_capture(response, arguments),

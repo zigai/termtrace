@@ -1,6 +1,7 @@
 //! Model Context Protocol server exposing the CLI's session workflow as typed tools and resources.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use encore_cli::cli::EXIT_OK;
 use execute::{execute, Failure};
 use miette::{IntoDiagnostic as _, Result, WrapErr as _};
 use rmcp::{
@@ -18,7 +19,7 @@ use rmcp::{
 use serde_json::{json, Value};
 use std::{
     error::Error as StdError, ffi::OsString, os::unix::ffi::OsStringExt as _, path::PathBuf,
-    process::ExitCode, result::Result as StdResult,
+    result::Result as StdResult,
 };
 use termtrace_model::error::format_error_chain;
 use termtrace_model::value::path_bytes::PathValue;
@@ -49,7 +50,7 @@ never resend input that already applied. To drive several sessions at once, send
 `until`, then call `wait` on each session in parallel. Mutating `send` calls may be serialized \
 by the MCP client.";
 
-pub(in crate::cli) fn run_mcp() -> Result<ExitCode> {
+pub(in crate::cli) fn run_mcp() -> Result<i32> {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -57,7 +58,7 @@ pub(in crate::cli) fn run_mcp() -> Result<ExitCode> {
     return runtime.block_on(serve());
 }
 
-async fn serve() -> Result<ExitCode> {
+async fn serve() -> Result<i32> {
     let service = Server::new()
         .serve(stdio())
         .await
@@ -66,7 +67,7 @@ async fn serve() -> Result<ExitCode> {
 
     service.waiting().await.into_diagnostic()?;
 
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 #[derive(Clone)]

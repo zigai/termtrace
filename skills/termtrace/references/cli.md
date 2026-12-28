@@ -9,7 +9,7 @@ flags below in place of MCP parameters.
 
 Every command prints clean text and tables by default. Pass `--json` for
 2-space formatted JSON on stdout. Pass `-q` / `--quiet` to suppress stdout and
-report only through the exit code. Exit code 0 means success. Diagnostic logs go
+runtime errors; `doctor -q` still lists problems. Exit code 0 means success. Diagnostic logs go
 to stderr through `TERMTRACE_LOG`.
 
 ## Commands

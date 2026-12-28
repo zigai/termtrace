@@ -61,15 +61,15 @@ pub(in crate::cli) enum TmuxSubcommand {
 
 #[derive(Clone, Debug, Args)]
 pub(in crate::cli) struct TmuxConnectionArgs {
-    /// tmux executable.
+    /// Tmux executable.
     #[arg(long, default_value = "tmux")]
     pub(in crate::cli) tmux: PathBuf,
 
-    /// tmux socket name, equivalent to tmux -L.
+    /// Tmux socket name, equivalent to tmux -L.
     #[arg(short = 'L', long, conflicts_with = "socket_path")]
     pub(in crate::cli) socket_name: Option<OsString>,
 
-    /// tmux socket path, equivalent to tmux -S.
+    /// Tmux socket path, equivalent to tmux -S.
     #[arg(short = 'S', long, conflicts_with = "socket_name")]
     pub(in crate::cli) socket_path: Option<PathBuf>,
 }
@@ -189,15 +189,15 @@ pub(in crate::cli) struct TmuxSetupArgs {
     pub(in crate::cli) explicit_only: bool,
 
     /// Select one tmux session; repeat to select more sessions.
-    #[arg(long = "session", value_name = "SESSION")]
+    #[arg(long = "session", value_name = "TARGET")]
     pub(in crate::cli) sessions: Vec<OsString>,
 
     /// Select one tmux window; repeat to select more windows.
-    #[arg(long = "window", value_name = "WINDOW")]
+    #[arg(long = "window", value_name = "TARGET")]
     pub(in crate::cli) windows: Vec<OsString>,
 
     /// Select one stable tmux pane ID; repeat to select more panes.
-    #[arg(long = "pane", value_name = "PANE")]
+    #[arg(long = "pane", value_name = "TARGET")]
     pub(in crate::cli) panes: Vec<OsString>,
 
     /// Fallback cell width when tmux does not report pixel dimensions.
@@ -223,7 +223,7 @@ pub(in crate::cli) struct TmuxSetupArgs {
 
 #[derive(Debug, Args)]
 pub(in crate::cli) struct TmuxConfigArgs {
-    /// tmux executable used by pane wrappers and enforcement hooks.
+    /// Tmux executable used by pane wrappers and enforcement hooks.
     #[arg(long, default_value = "tmux")]
     pub(in crate::cli) tmux: PathBuf,
 
@@ -332,6 +332,7 @@ pub(in crate::cli) struct TmuxVideoArgs {
     #[arg(long)]
     pub(in crate::cli) output_root: Option<PathBuf>,
 
+    /// Delivery preset.
     #[arg(long, value_enum, default_value_t = VideoPresetArg::Docs)]
     pub(in crate::cli) preset: VideoPresetArg,
 
@@ -339,6 +340,7 @@ pub(in crate::cli) struct TmuxVideoArgs {
     #[arg(long, value_parser = parse_video_fps)]
     pub(in crate::cli) fps: Option<u16>,
 
+    /// Source the video frames are rendered from.
     #[arg(long, value_enum, default_value_t = VideoSourceArg::Semantic)]
     pub(in crate::cli) renderer: VideoSourceArg,
 }

@@ -1,12 +1,13 @@
 use super::*;
 use crate::cli::output::path_value;
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 use termtrace_model::error::format_error_chain;
 use termtrace_model::value::path_bytes::PathValue;
 
 pub(super) fn run_detached_record(
     response: &mut ResponseWriter,
     arguments: RecordArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let RecordArgs {
         out,
         detach,
@@ -129,7 +130,7 @@ pub(super) fn report_start_outcome(
     completion: Option<&SessionCompletion>,
     synchronization: &StartSynchronization,
     json: bool,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let startup_state = match completion {
         None => "live",
         Some(completion)
@@ -233,18 +234,18 @@ pub(super) fn report_start_outcome(
     }
 
     if !synchronization_ok {
-        return Ok(ExitCode::FAILURE);
+        return Ok(EXIT_ERROR);
     }
 
     let Some(completion) = completion else {
-        return Ok(ExitCode::SUCCESS);
+        return Ok(EXIT_OK);
     };
     if completion.resource_limit.is_some() {
-        return Ok(ExitCode::FAILURE);
+        return Ok(EXIT_ERROR);
     }
     return Ok(match (completion.exit_code, &completion.signal_name) {
-        (Some(code), None) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
-        _ => ExitCode::FAILURE,
+        (Some(code), None) => u8::try_from(code).map_or(EXIT_ERROR, i32::from),
+        _ => EXIT_ERROR,
     });
 }
 

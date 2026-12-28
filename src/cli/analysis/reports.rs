@@ -17,8 +17,9 @@ use crate::cli::{
         resolve_session, resolve_session_path, resolve_state_point, write_session_lifecycle,
     },
 };
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 use miette::{IntoDiagnostic as _, Result, WrapErr as _};
-use std::{fmt::Write as _, mem::take, path::Path, process::ExitCode};
+use std::{fmt::Write as _, mem::take, path::Path};
 use termtrace_engine::{
     analysis::{
         diagnostics::{diagnose_session, explain_session},
@@ -46,7 +47,7 @@ use termtrace_render::{render_diff_png, render_diff_svg};
 pub(in crate::cli) fn run_timeline(
     response: &mut ResponseWriter,
     arguments: TimelineArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session.clone())?;
     let range = resolve_session_source_selection(
         &session,
@@ -116,7 +117,7 @@ pub(in crate::cli) fn run_timeline(
             )?;
         }
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(EXIT_OK);
     }
 
     let mut output = String::new();
@@ -141,7 +142,7 @@ fn run_all_timeline(
     session: &Path,
     arguments: &TimelineArgs,
     range: Option<SourceRange>,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let mut total = 0_usize;
     let mut output_error = None;
 
@@ -203,13 +204,10 @@ fn run_all_timeline(
         }
     }
 
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
-pub(in crate::cli) fn run_diff(
-    response: &mut ResponseWriter,
-    arguments: DiffArgs,
-) -> Result<ExitCode> {
+pub(in crate::cli) fn run_diff(response: &mut ResponseWriter, arguments: DiffArgs) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
     let from = diff_point(
         arguments.from_state,
@@ -252,15 +250,15 @@ pub(in crate::cli) fn run_diff(
     };
 
     if arguments.expect_no_change && changed {
-        return Ok(ExitCode::FAILURE);
+        return Ok(EXIT_ERROR);
     }
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 pub(in crate::cli) fn run_explain(
     response: &mut ResponseWriter,
     arguments: ExplainArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
     let target = diff_point(
         arguments.state,
@@ -320,7 +318,7 @@ pub(in crate::cli) fn run_explain(
 pub(in crate::cli) fn run_diagnose(
     response: &mut ResponseWriter,
     arguments: DiagnoseArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
     let visual_evidence = validated_visual_manifests(&session).into_diagnostic()?;
     let mut report = diagnose_session(
@@ -354,18 +352,18 @@ pub(in crate::cli) fn run_diagnose(
     }
 
     if arguments.fail_on_finding && has_findings {
-        return Ok(ExitCode::FAILURE);
+        return Ok(EXIT_ERROR);
     }
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 pub(in crate::cli) fn run_last_action_facade(
     response: &mut ResponseWriter,
     arguments: InspectFacadeArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let resolved = resolve_session(arguments.session)?;
     if resolved.phase != SessionPhase::Completed {
-        return write_session_lifecycle(response, &resolved, "last_action", ExitCode::FAILURE);
+        return write_session_lifecycle(response, &resolved, "last_action", EXIT_ERROR);
     }
 
     write_progress(
@@ -385,14 +383,14 @@ pub(in crate::cli) fn run_last_action_facade(
 pub(in crate::cli) fn run_diagnose_last_action_facade(
     response: &mut ResponseWriter,
     arguments: DiagnoseFacadeArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let resolved = resolve_session(arguments.session)?;
     if resolved.phase != SessionPhase::Completed {
         return write_session_lifecycle(
             response,
             &resolved,
             "diagnose_since_last_action",
-            ExitCode::FAILURE,
+            EXIT_ERROR,
         );
     }
 
@@ -416,14 +414,14 @@ pub(in crate::cli) fn run_diagnose_last_action_facade(
 pub(in crate::cli) fn run_verify(
     response: &mut ResponseWriter,
     arguments: VerifyArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return execute_verify(response, arguments);
 }
 
 pub(in crate::cli) fn run_recover(
     response: &mut ResponseWriter,
     arguments: RecoverArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return execute_recover(response, arguments);
 }
 

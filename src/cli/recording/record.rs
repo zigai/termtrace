@@ -14,7 +14,7 @@ use termtrace_model::execution::session::{recorder_exit_status, RecordingFailure
 pub(in crate::cli) fn run_record(
     response: &mut ResponseWriter,
     arguments: RecordArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if arguments.original_native {
         return super::original::run(response, arguments);
     }
@@ -336,7 +336,7 @@ pub(super) fn run_with_response(
     return record_with_resize_authority(options, &mut output, resize_authority).into_diagnostic();
 }
 
-pub(super) fn report_record_outcome(outcome: RecordOutcome) -> Result<ExitCode> {
+pub(super) fn report_record_outcome(outcome: RecordOutcome) -> Result<i32> {
     writeln!(io::stderr(), "recording: {}", outcome.event_log.display()).into_diagnostic()?;
 
     if let Some(limit) = &outcome.resource_limit {
@@ -359,7 +359,7 @@ pub(super) fn report_record_outcome(outcome: RecordOutcome) -> Result<ExitCode> 
         outcome.signal_name.as_deref(),
         outcome.resource_limit.is_some(),
     )
-    .map(ExitCode::from)
+    .map(i32::from)
     .ok_or_else(|| return miette::miette!("child exit code does not fit a process exit status"));
 }
 

@@ -1,48 +1,5 @@
 use super::*;
-
-pub(in crate::cli) fn finish_response(
-    response: ResponseWriter,
-    result: Result<ExitCode>,
-) -> ExitCode {
-    return match result {
-        Ok(code) => code,
-        Err(error) => {
-            if response.mode() != ResponseMode::Quiet {
-                direct_stderr(&report_message(&error));
-            }
-
-            ExitCode::FAILURE
-        }
-    };
-}
-
-pub(in crate::cli) fn write_clap_error(error: clap::Error, quiet: bool) -> ExitCode {
-    let success = matches!(
-        error.kind(),
-        ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
-    );
-
-    let code = if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-    };
-
-    if success && !quiet {
-        if let Err(print_error) = error.print()
-            && print_error.kind() != io::ErrorKind::BrokenPipe
-        {
-            direct_stderr(&format!("could not print help: {print_error}"));
-            return ExitCode::FAILURE;
-        }
-    } else if !quiet {
-        let err_str = error.to_string();
-        let trimmed = err_str.trim_end();
-        direct_stderr(&format!("{trimmed}\n"));
-    }
-
-    return code;
-}
+use encore_cli::cli::EXIT_OK;
 
 pub(in crate::cli) struct ResponseOutput<'response> {
     response: &'response mut ResponseWriter,
@@ -111,9 +68,9 @@ pub(in crate::cli) fn write_follow_json_line(
 pub(in crate::cli) fn write_json_line(
     response: &mut ResponseWriter,
     value: &impl serde::Serialize,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if response.mode() == ResponseMode::Quiet {
-        return Ok(ExitCode::SUCCESS);
+        return Ok(EXIT_OK);
     }
 
     let mut encoded = serde_json::to_vec(value).into_diagnostic()?;
@@ -125,9 +82,9 @@ pub(in crate::cli) fn write_json_line(
 pub(in crate::cli) fn write_json_pretty(
     response: &mut ResponseWriter,
     value: &impl serde::Serialize,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if response.mode() == ResponseMode::Quiet {
-        return Ok(ExitCode::SUCCESS);
+        return Ok(EXIT_OK);
     }
 
     let mut encoded = serde_json::to_vec_pretty(value).into_diagnostic()?;
@@ -139,13 +96,13 @@ pub(in crate::cli) fn write_json_pretty(
 pub(in crate::cli) fn write_stdout(
     response: &mut ResponseWriter,
     output: impl AsRef<[u8]>,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return emit(response, output.as_ref());
 }
 
-fn emit(response: &mut ResponseWriter, output: &[u8]) -> Result<ExitCode> {
+fn emit(response: &mut ResponseWriter, output: &[u8]) -> Result<i32> {
     return match response.mode() {
-        ResponseMode::Quiet => Ok(ExitCode::SUCCESS),
+        ResponseMode::Quiet => Ok(EXIT_OK),
         ResponseMode::Human => direct_stdout(output),
     };
 }

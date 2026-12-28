@@ -1,7 +1,8 @@
 use super::*;
+use encore_cli::cli::EXIT_OK;
 use std::env::current_exe;
 
-pub(in crate::cli) fn run_geometry_probe(arguments: GeometryProbeArgs) -> Result<ExitCode> {
+pub(in crate::cli) fn run_geometry_probe(arguments: GeometryProbeArgs) -> Result<i32> {
     let stdin = io::stdin();
     let original = tcgetattr(&stdin).into_diagnostic()?;
     let mut raw = original.clone();
@@ -30,7 +31,7 @@ pub(in crate::cli) fn run_geometry_probe(arguments: GeometryProbeArgs) -> Result
     serde_json::to_writer(&mut output, &report).into_diagnostic()?;
     output.write_all(b"\n").into_diagnostic()?;
 
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 pub(super) fn query_terminal() -> Result<TerminalGeometryReport> {

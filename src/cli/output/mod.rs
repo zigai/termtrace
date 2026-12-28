@@ -1,15 +1,12 @@
 use crate::cli::analysis::args::PageArgs;
-use clap::error::ErrorKind as ClapErrorKind;
 use miette::{IntoDiagnostic as _, Result};
 use std::{
     fmt::{self, Display, Write as _},
     io::{self, Write as _},
     os::unix::ffi::OsStrExt as _,
     path::Path,
-    process::ExitCode,
 };
 use termtrace_model::{
-    error::format_error_chain,
     protocol::output_projection::OutputProjectionQuality,
     terminal::{
         analysis::{LastActionDiagnosticsReport, LastActionReport},
@@ -61,9 +58,9 @@ pub(in crate::cli) use human::{
     human_screen_changes, human_screen_summary,
 };
 pub(in crate::cli) use io_core::write_progress;
-use io_core::{direct_stderr, direct_stdout, report_message};
+use io_core::{direct_stderr, direct_stdout};
 pub(super) use pagination::paginate;
 pub(super) use sink::{
-    finish_response, response_output, write_clap_error, write_follow_json_line,
-    write_follow_stdout, write_json_line, write_json_pretty, write_stderr, write_stdout,
+    response_output, write_follow_json_line, write_follow_stdout, write_json_line,
+    write_json_pretty, write_stderr, write_stdout,
 };

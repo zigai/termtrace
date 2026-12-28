@@ -33,7 +33,6 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::ExitCode,
     result::Result as StdResult,
     time::{Duration, Instant},
 };

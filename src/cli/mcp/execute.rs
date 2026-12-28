@@ -1,3 +1,4 @@
+use encore_cli::cli::JsonError;
 use nix::sys::signal::Signal;
 use rmcp::{
     model::{ProgressNotificationParam, ProgressToken},
@@ -120,10 +121,29 @@ fn completed(output: Output) -> Completed {
     return Completed {
         succeeded: output.status.success(),
         stdout: output.stdout,
-        stderr: String::from_utf8_lossy(&output.stderr)
-            .trim_end()
-            .to_owned(),
+        stderr: diagnostic_text(String::from_utf8_lossy(&output.stderr).trim_end()),
     };
+}
+
+// Every invocation passes `--json`, so its failure ends standard error as an error envelope.
+fn diagnostic_text(stderr: &str) -> String {
+    let start = stderr
+        .rfind("\n{\n")
+        .map_or(0, |newline| return newline + 1);
+
+    let Some((earlier, envelope)) = stderr.split_at_checked(start) else {
+        return stderr.to_owned();
+    };
+    let Ok(JsonError { error }) = serde_json::from_str::<JsonError>(envelope) else {
+        return stderr.to_owned();
+    };
+    let mut text = format!("{earlier}termtrace: {}", error.message);
+    if let Some(hint) = error.hint {
+        text.push_str("\nhelp: ");
+        text.push_str(&hint);
+    }
+
+    return text;
 }
 
 fn unavailable(error: &io::Error) -> Failure {

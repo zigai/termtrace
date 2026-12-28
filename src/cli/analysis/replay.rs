@@ -8,10 +8,10 @@ use crate::cli::{
     output::{path_value, row_text, write_json_line, write_json_pretty, write_stdout},
     session_helpers::{attach_session, resolve_cli_range, resolve_session, resolve_session_path},
 };
+use encore_cli::cli::EXIT_OK;
 use miette::{IntoDiagnostic as _, Result};
 use std::{
     io::{self, IsTerminal as _},
-    process::ExitCode,
     time::Duration,
 };
 use termtrace_engine::{
@@ -33,7 +33,7 @@ use termtrace_model::terminal::{replay::StateSelection, reviewer::ReviewerCapabi
 pub(in crate::cli) fn run_markers(
     response: &mut ResponseWriter,
     arguments: MarkersArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
 
     return write_json_line(
@@ -45,7 +45,7 @@ pub(in crate::cli) fn run_markers(
 pub(in crate::cli) fn run_review(
     response: &mut ResponseWriter,
     arguments: ReviewArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if arguments.commands {
         return write_json_line(response, &ReviewerCapabilities::default());
     }
@@ -101,7 +101,7 @@ pub(in crate::cli) fn run_review(
 pub(in crate::cli) fn run_index(
     response: &mut ResponseWriter,
     arguments: IndexArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session(arguments.session)?.path;
 
     if !arguments.live_snapshot
@@ -146,7 +146,7 @@ pub(in crate::cli) fn run_index(
     );
 }
 
-pub(in crate::cli) fn run_playback(arguments: PlaybackArgs) -> Result<ExitCode> {
+pub(in crate::cli) fn run_playback(arguments: PlaybackArgs) -> Result<i32> {
     playback(&PlaybackOptions {
         session_directory: arguments.session,
         timing_file: arguments.timing_file,
@@ -164,10 +164,10 @@ pub(in crate::cli) fn run_playback(arguments: PlaybackArgs) -> Result<ExitCode> 
     })
     .into_diagnostic()?;
 
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
-pub(in crate::cli) fn run_playback_worker(arguments: PlaybackWorkerArgs) -> Result<ExitCode> {
+pub(in crate::cli) fn run_playback_worker(arguments: PlaybackWorkerArgs) -> Result<i32> {
     playback_worker(
         &arguments.session,
         &arguments.socket,
@@ -176,13 +176,13 @@ pub(in crate::cli) fn run_playback_worker(arguments: PlaybackWorkerArgs) -> Resu
     )
     .into_diagnostic()?;
 
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 pub(in crate::cli) fn run_inspect(
     response: &mut ResponseWriter,
     arguments: InspectArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let selector = match (
         arguments.state,
         arguments.state_hash,
@@ -264,7 +264,7 @@ pub(in crate::cli) fn run_inspect(
 pub(in crate::cli) fn run_cache(
     response: &mut ResponseWriter,
     arguments: CacheArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return match arguments.command {
         CacheCommand::Status(arguments) => {
             let session = resolve_session_path(arguments.session)?;

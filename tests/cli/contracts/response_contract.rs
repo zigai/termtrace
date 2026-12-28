@@ -38,5 +38,5 @@ fn quiet_mode_suppresses_stdout() {
         .expect("run quiet failure");
     assert_eq!(failed.status.code(), Some(2));
     assert!(failed.stdout.is_empty());
-    assert!(failed.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("unrecognized subcommand"));
 }

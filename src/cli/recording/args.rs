@@ -56,7 +56,7 @@ pub(in crate::cli) struct RecordArgs {
     #[arg(long, value_enum)]
     pub(in crate::cli) on_recording_error: Option<RecordingFailurePolicyArg>,
     /// New owner-only session directory.
-    #[arg(long, required_unless_present = "detach")]
+    #[arg(short = 'o', long, required_unless_present = "detach")]
     pub(in crate::cli) out: Option<PathBuf>,
 
     /// Run session in background (optionally under this friendly alias name).
@@ -218,6 +218,7 @@ pub(in crate::cli) struct RestartArgs {
     /// Override cell height in pixels (1-65535).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub(in crate::cli) cell_height: Option<u16>,
+    /// Override the terminal identity given to the command.
     #[arg(long)]
     pub(in crate::cli) term: Option<String>,
     /// Override the canonical output persistence policy.
@@ -229,6 +230,7 @@ pub(in crate::cli) struct RestartArgs {
     /// Override the bounded maximum unsynchronized byte count (1+).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub(in crate::cli) durability_max_uncommitted_bytes: Option<u64>,
+    /// Override the execution provenance collection policy.
     #[arg(long, value_enum)]
     pub(in crate::cli) provenance: Option<ProvenancePolicyArg>,
     /// Override custom environment rules.
@@ -333,6 +335,7 @@ pub(in crate::cli) struct RecordingArgs {
     /// Manual cell height, or inherited-geometry fallback, in pixels (1-65535).
     #[arg(long, default_value_t = defaults::CELL_HEIGHT, value_parser = clap::value_parser!(u16).range(1..))]
     pub(in crate::cli) cell_height: u16,
+    /// Terminal identity given to the command.
     #[arg(long, default_value = "xterm-ghostty")]
     pub(in crate::cli) term: String,
 

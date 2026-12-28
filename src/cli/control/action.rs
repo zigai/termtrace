@@ -1,6 +1,7 @@
 use super::args::{SendArgs, SendScreen};
 use super::input::parse_atom;
 use super::*;
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 use std::{fmt::Write as _, mem::take};
 use termtrace_model::error::format_error_chain;
 use termtrace_model::{
@@ -336,13 +337,10 @@ fn pointer(column: u16, row: u16, operation: PointerOperation) -> ControlCommand
     };
 }
 
-pub(in crate::cli) fn run_send(
-    response: &mut ResponseWriter,
-    arguments: SendArgs,
-) -> Result<ExitCode> {
+pub(in crate::cli) fn run_send(response: &mut ResponseWriter, arguments: SendArgs) -> Result<i32> {
     let resolved = resolve_session(arguments.session.clone())?;
     if resolved.phase != SessionPhase::Live {
-        return write_session_lifecycle(response, &resolved, "send", ExitCode::FAILURE);
+        return write_session_lifecycle(response, &resolved, "send", EXIT_ERROR);
     }
 
     let session = attach_session(&resolved.path)?;
@@ -474,7 +472,7 @@ pub(in crate::cli) fn run_send(
         write_stdout(response, summary)?;
     }
 
-    return Ok(if matched { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    return Ok(if matched { EXIT_OK } else { EXIT_ERROR });
 }
 
 struct OutputWait {
@@ -627,7 +625,7 @@ fn write_trailing_postcondition(
     arguments: &SendArgs,
     session: &Session,
     report: TrailingReport<'_>,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let TrailingReport {
         label,
         request_id,
@@ -761,7 +759,7 @@ fn write_trailing_postcondition(
         write_stdout(response, summary)?;
     }
 
-    return Ok(if matched { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    return Ok(if matched { EXIT_OK } else { EXIT_ERROR });
 }
 
 fn frame_match(frame: &ScreenFrame, predicate: &ScreenPredicate) -> Result<Option<(u16, String)>> {
@@ -815,7 +813,7 @@ fn write_send_failure(
     session: &Session,
     planned: &[PlannedStep],
     failure: SendFailure,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let SendFailure {
         step,
         request_id,
@@ -855,7 +853,7 @@ fn write_send_failure(
         write_stdout(response, format!("Send {label} failed: {error}\n"))?;
     }
 
-    return Ok(ExitCode::FAILURE);
+    return Ok(EXIT_ERROR);
 }
 
 fn write_wait_atom_failure(
@@ -864,7 +862,7 @@ fn write_wait_atom_failure(
     request_id: uuid::Uuid,
     planned: Option<&PlannedWait>,
     failure: &WaitAtomFailure,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let atom_index = planned.map_or(0, |wait| return wait.atom_index);
     let atom = planned.map_or("wait:", |wait| return wait.atom.as_str());
     let frame = &failure.frame;
@@ -896,7 +894,7 @@ fn write_wait_atom_failure(
         )?;
     }
 
-    return Ok(ExitCode::FAILURE);
+    return Ok(EXIT_ERROR);
 }
 
 pub(super) fn condition(arguments: &SendArgs) -> ActionCondition {

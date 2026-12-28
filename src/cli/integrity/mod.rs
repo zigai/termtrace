@@ -1,4 +1,5 @@
 use crate::cli::output::ResponseWriter;
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 
 pub(super) mod args;
 
@@ -10,16 +11,14 @@ use crate::cli::{
 };
 use args::IntegritySubcommand;
 use miette::{IntoDiagnostic as _, Result};
-use std::{
-    fmt::Write as _, fs::DirBuilder, mem::take, os::unix::fs::DirBuilderExt as _, process::ExitCode,
-};
+use std::{fmt::Write as _, fs::DirBuilder, mem::take, os::unix::fs::DirBuilderExt as _};
 use termtrace_evidence::{
     event_log::EventLog,
     receipt::create_ssh_receipt,
     session::{recover_session, verify_session_with_trust},
 };
 
-pub(super) fn run_verify(response: &mut ResponseWriter, arguments: VerifyArgs) -> Result<ExitCode> {
+pub(super) fn run_verify(response: &mut ResponseWriter, arguments: VerifyArgs) -> Result<i32> {
     if arguments.allowed_signers.is_some() && !matches!(arguments.level, VerifyLevelArg::Signature)
     {
         return Err(miette::miette!(
@@ -62,12 +61,12 @@ pub(super) fn run_verify(response: &mut ResponseWriter, arguments: VerifyArgs) -
     }
 
     if valid {
-        return Ok(ExitCode::SUCCESS);
+        return Ok(EXIT_OK);
     }
-    return Ok(ExitCode::FAILURE);
+    return Ok(EXIT_ERROR);
 }
 
-pub(super) fn run_sign(response: &mut ResponseWriter, arguments: SignArgs) -> Result<ExitCode> {
+pub(super) fn run_sign(response: &mut ResponseWriter, arguments: SignArgs) -> Result<i32> {
     let receipt = create_ssh_receipt(&arguments.session, &arguments.key, &arguments.signer)
         .into_diagnostic()?;
 
@@ -81,10 +80,7 @@ pub(super) fn run_sign(response: &mut ResponseWriter, arguments: SignArgs) -> Re
     );
 }
 
-pub(super) fn run_recover(
-    response: &mut ResponseWriter,
-    arguments: RecoverArgs,
-) -> Result<ExitCode> {
+pub(super) fn run_recover(response: &mut ResponseWriter, arguments: RecoverArgs) -> Result<i32> {
     if let Some(parent) = arguments
         .out
         .parent()
@@ -110,10 +106,7 @@ pub(super) fn run_recover(
     return write_json_line(response, &report);
 }
 
-pub(super) fn dispatch(
-    response: &mut ResponseWriter,
-    command: IntegritySubcommand,
-) -> Result<ExitCode> {
+pub(super) fn dispatch(response: &mut ResponseWriter, command: IntegritySubcommand) -> Result<i32> {
     return match command {
         IntegritySubcommand::Verify(arguments) => run_verify(response, arguments),
         IntegritySubcommand::VerifyBundle(arguments) => run_bundle_verify(response, arguments),

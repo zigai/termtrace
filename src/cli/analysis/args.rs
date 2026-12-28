@@ -297,6 +297,7 @@ pub(in crate::cli) struct DiagnoseArgs {
     /// Run diagnostics bounded to the most recent canonical input action.
     #[arg(long)]
     pub(in crate::cli) last_action: bool,
+    /// Run only the listed checks; repeat or separate with commas.
     #[arg(long, value_delimiter = ',', value_parser = parse_diagnostic_check)]
     pub(in crate::cli) check: Vec<DiagnosticCheck>,
     /// Minimum changed-cell percentage for a broad repaint.

@@ -1334,6 +1334,8 @@ async fn analyze_failures_for_missing_session_preserve_tool_error() {
             .expect("error message string");
         assert!(!error.trim().is_empty(), "{kind}: empty error");
         assert!(error.contains("nonexistent"), "{kind}: {error}");
+        // The command ran with `--json`; its envelope is turned back into the message.
+        assert!(error.starts_with("termtrace: "), "{kind}: {error}");
     }
 
     client.cancel().await.expect("close client");

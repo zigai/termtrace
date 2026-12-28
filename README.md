@@ -67,33 +67,36 @@ To record your own program, replace `python3` and the text `--until-screen` wait
 $ termtrace --help
 Record native terminal pixels and every semantic terminal state
 
-Usage: termtrace [OPTIONS] <COMMAND>
+Usage: termtrace <command> [flags]
 
 Commands:
-  record      Record a terminal command (use -d/--detach for a background session)
-  screen      View the live or historical presented terminal viewport
-  send        Send terminal input (keys, text, clicks, resize) and await screen state
-  wait        Wait for screen text, output bytes, or idle stability
-  status      Show live session status or list registered sessions (--gc to prune)
-  stop        Request graceful termination of a running background session
-  restart     Atomically stop and restart a background session
-  analyze     Inspect session forensics (default: triage last action)
-  screenshot  Capture a rendered PNG/SVG screenshot of a session
-  video       Export a presentation MP4, GIF, or VP9 `WebM` from a completed session
-  bundle      Create an evidence bundle (supports --profile debug and --screenshot)
-  test        Execute strict evidence-native terminal scenario tests
-  tmux        Record managed tmux panes for their full lifetime
-  completion  Generate a shell autocompletion script from the current command graph
-  doctor      Diagnose the installation, dependencies, state, and capabilities
-  mcp         Serve the session workflow as Model Context Protocol tools and resources over stdio
-  help        Print this message or the help of the given subcommand(s)
+  record             Record a terminal command (use -d/--detach for a background session)
+  screen             View the live or historical presented terminal viewport
+  send               Send terminal input (keys, text, clicks, resize) and await screen state
+  wait               Wait for screen text, output bytes, or idle stability
+  status             Show live session status or list registered sessions (--gc to prune)
+  stop               Request graceful termination of a running background session
+  restart            Atomically stop and restart a background session
+  analyze            Inspect session forensics (default: triage last action)
+  screenshot         Capture a rendered PNG/SVG screenshot of a session
+  frame              Draw a window frame around a native terminal capture or session video
+  compare            Compare two native terminal captures or session videos side by side
+  video              Export a presentation MP4, GIF, or VP9 `WebM` from a completed session
+  bundle             Create an evidence bundle (supports --profile debug and --screenshot)
+  test               Execute strict evidence-native terminal scenario tests
+  tmux               Record managed tmux panes for their full lifetime
+  mcp                Serve the session workflow as Model Context Protocol tools and resources over
+                     stdio
+  completion         Generate shell completion scripts
+  doctor             Diagnose the installation, dependencies, state, and capabilities
+  help               Show help for a command
 
-Options:
-      --help       Print help
-  -q, --quiet      Suppress standard output and communicate only via exit codes
-      --log <LOG>  Diagnostic log level threshold (error, warn, info, debug, trace) [env:
-                   TERMTRACE_LOG=] [default: warn]
-  -V, --version    Print version
+Flags:
+  -q, --quiet        Suppress standard output and communicate only via exit codes
+      --log <value>  Diagnostic log level threshold (error, warn, info, debug, trace)
+                     [env: TERMTRACE_LOG] [default: warn]
+  -V, --version      Print version
+      --help         Print help
 ```
 
 ## MCP server

@@ -83,6 +83,6 @@ pub(in crate::cli) struct RecoverArgs {
     #[arg(long)]
     pub(in crate::cli) session: Option<PathBuf>,
     /// New recovered log path, or session directory with --session.
-    #[arg(long)]
+    #[arg(short = 'o', long)]
     pub(in crate::cli) out: PathBuf,
 }

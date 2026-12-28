@@ -1,29 +1,28 @@
-use crate::cli::{
-    command::should_disable_color,
-    output::{write_json_pretty, write_progress, write_stdout, ResponseWriter},
-    tooling::args::DoctorArgs,
+use crate::cli::tooling::args::DoctorArgs;
+use encore_cli::{
+    cli::EXIT_ERROR,
+    doctor::{check_path_copies, CheckSpec, DirPath, Doctor, Fix, Outcome, Paths, Repair},
+    run::Failure,
+    version::VersionInfo,
 };
-use crossterm::terminal;
 use miette::{IntoDiagnostic as _, Result};
 use nix::unistd::getuid;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     flag,
 };
+use std::result::Result as StdResult;
 use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    fmt::Write as _,
     fs::{self, Permissions},
-    io::{self, ErrorKind, IsTerminal as _},
-    mem,
+    io::{self, ErrorKind},
     os::unix::{
         ffi::OsStringExt as _,
         fs::{MetadataExt as _, PermissionsExt as _},
     },
     path::{Path, PathBuf},
-    process::ExitCode,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -43,18 +42,12 @@ use termtrace_model::execution::{
     provenance::ProvenancePolicy,
     session::{GeometryProvenance, RecordingFailurePolicy, ResourceLimits, VerificationLevel},
 };
-use termtrace_model::protocol::{
-    capability::{
-        capability_tools, Capability, CapabilityReport, CapabilityStatus, CAPABILITY_IDS,
-        CORE_CAPABILITY, NATIVE_SCREENSHOT_CAPABILITY, NATIVE_VIDEO_CAPABILITY,
-        PRESENTATION_CAPABILITY, SEMANTIC_CAPABILITY, SEMANTIC_VIDEO_CAPABILITY,
-    },
-    doctor::{
-        DoctorBuild, DoctorCheck, DoctorFix, DoctorFixOutcome, DoctorFixResult, DoctorInstall,
-        DoctorPath, DoctorPaths, DoctorReport, DoctorStatus, DoctorSummary,
-    },
+use termtrace_model::protocol::capability::{
+    capability_tools, Capability, CapabilityStatus, CAPABILITY_IDS, CORE_CAPABILITY,
+    NATIVE_SCREENSHOT_CAPABILITY, NATIVE_VIDEO_CAPABILITY, PRESENTATION_CAPABILITY,
+    SEMANTIC_CAPABILITY, SEMANTIC_VIDEO_CAPABILITY,
 };
-use termtrace_process::{executables_on_path, find_executable, is_executable};
+use termtrace_process::{find_executable, is_executable};
 use termtrace_service::system::SystemService;
 use termtrace_tmux::{
     artifact::TmuxSocket,
@@ -89,24 +82,15 @@ const ENVIRONMENT: &[&str] = &[
     WRAPPER_BINARY_ENV,
 ];
 
-pub(in crate::cli) fn run_doctor(
-    response: &mut ResponseWriter,
-    arguments: DoctorArgs,
-) -> Result<ExitCode> {
+pub(in crate::cli) fn run_doctor(arguments: &DoctorArgs) -> StdResult<(), Failure> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicUsize::new(0));
 
     for signal in [SIGINT, SIGTERM] {
-        flag::register(signal, Arc::clone(&cancelled)).into_diagnostic()?;
-        flag::register_usize(
-            signal,
-            Arc::clone(&received),
-            usize::try_from(signal).into_diagnostic()?,
-        )
-        .into_diagnostic()?;
+        flag::register(signal, Arc::clone(&cancelled))?;
+        flag::register_usize(signal, Arc::clone(&received), usize::try_from(signal)?)?;
     }
 
-    let home = env::var_os("HOME").map(PathBuf::from);
     let required: BTreeSet<&str> = arguments.require.iter().map(String::as_str).collect();
     let (capabilities, smoke) = thread::scope(|scope| {
         let smoke = scope.spawn(record_smoke);
@@ -120,217 +104,78 @@ pub(in crate::cli) fn run_doctor(
         );
     });
 
-    let state = diagnose_state(home.as_deref());
-    let tools = dependency_tools();
-    let aliases = aliases_check(&state.check);
-
-    let mut checks = vec![install_check(home.as_deref())];
-    checks.extend(dependency_checks(&tools, &required, home.as_deref()));
-    checks.push(state.check);
-    checks.push(aliases);
-    checks.extend(tmux_integration_check(&tools, home.as_deref()));
-    checks.extend(capability_checks(&capabilities, &tools, &required));
-    checks.push(smoke_check(smoke, &capabilities));
-
     let signal = received.load(Ordering::SeqCst);
     if signal != 0 {
-        return Ok(ExitCode::from(u8::try_from(128 + signal).unwrap_or(1)));
+        return Err(Failure::silent(
+            i32::try_from(128 + signal).unwrap_or(EXIT_ERROR),
+        ));
     }
 
-    let mut fixes = Vec::new();
+    let tools = dependency_tools();
+    let mut doctor = doctor().check(fixed_check(
+        "install.path",
+        INSTALL,
+        check_path_copies("termtrace").into(),
+    ));
 
-    if arguments.fix && !state.repairs.is_empty() {
-        for path in &state.repairs {
-            let action = format!("chmod -- 700 {}", shell_path(path, home.as_deref()));
-            write_progress(response, &action);
-            let error = fs::set_permissions(path, Permissions::from_mode(0o700)).err();
-            fixes.push(DoctorFixOutcome {
-                id: STATE_ROOT_ID.to_owned(),
-                action,
-                result: if error.is_some() {
-                    DoctorFixResult::Failed
-                } else {
-                    DoctorFixResult::Applied
-                },
-                error: error.map(|error| return error.to_string()),
-            });
-        }
-
-        replace_check(&mut checks, diagnose_state(home.as_deref()).check);
+    for tool in &tools {
+        let (id, outcome) = dependency_check(tool, &required);
+        doctor = doctor.check(fixed_check(id, DEPENDENCIES, outcome));
     }
 
-    if arguments.fix
-        && checks
-            .iter()
-            .any(|check| return check.id == ALIASES_ID && check.status == DoctorStatus::Warn)
-    {
-        let removed = SessionRegistry::default_state_root()
-            .and_then(SessionRegistry::open)
-            .and_then(|registry| return registry.reap_stale_aliases(true));
+    doctor = doctor.check(state_check()).check(aliases_check());
 
-        let action = "remove stale alias records".to_owned();
-        write_progress(response, &action);
-
-        fixes.push(DoctorFixOutcome {
-            id: ALIASES_ID.to_owned(),
-            action: match &removed {
-                Ok(aliases) => format!("{action}: {}", aliases.join(", ")),
-                Err(_) => action,
-            },
-            result: if removed.is_ok() {
-                DoctorFixResult::Applied
-            } else {
-                DoctorFixResult::Failed
-            },
-            error: removed.err().map(|error| return error.to_string()),
-        });
-
-        let state = checks
-            .iter()
-            .find(|check| return check.id == STATE_ROOT_ID)
-            .cloned();
-        if let Some(state) = state {
-            replace_check(&mut checks, aliases_check(&state));
-        }
+    if let Some(outcome) = tmux_integration_check(&tools) {
+        doctor = doctor.check(fixed_check("state.tmux-integration", STATE, outcome));
     }
 
-    let report = report(home.as_deref(), checks, fixes);
-
-    if arguments.json {
-        write_json_pretty(response, &report)?;
-    } else {
-        write_stdout(response, render(&report, &TextStyle::detect())?)?;
-    }
-
-    let automatic = report
-        .checks
-        .iter()
-        .filter(|check| {
-            return matches!(check.status, DoctorStatus::Warn | DoctorStatus::Fail)
-                && check.fix.as_ref().is_some_and(|fix| return fix.automatic);
-        })
-        .count();
-
-    if !arguments.fix && automatic > 0 {
-        write_progress(
-            response,
-            format!(
-                "Run 'termtrace doctor --fix' to apply {automatic} {}.",
-                plural(automatic, "fix", "fixes")
-            ),
+    for capability in &capabilities.capabilities {
+        let outcome = capability_check(
+            capability,
+            &tools,
+            &required,
+            capabilities.is_ready(SEMANTIC_CAPABILITY),
         );
+
+        let id = format!("capabilities.{}", capability.id);
+        doctor = doctor.check(fixed_check(id, CAPABILITIES, outcome));
     }
 
-    if report.summary.fail > 0 {
-        return Ok(ExitCode::FAILURE);
-    }
-    return Ok(ExitCode::SUCCESS);
+    let smoke = smoke_check(smoke);
+    let doctor = doctor.check(
+        fixed_check("smoke.record", SMOKE, smoke)
+            .needs(format!("capabilities.{CORE_CAPABILITY}"))
+            .needs(format!("capabilities.{SEMANTIC_CAPABILITY}")),
+    );
+
+    return doctor.run(&arguments.report);
 }
 
-fn report(
-    home: Option<&Path>,
-    checks: Vec<DoctorCheck>,
-    fixes: Vec<DoctorFixOutcome>,
-) -> DoctorReport {
-    let executable = env::current_exe().ok();
-    let state = SessionRegistry::default_state_root().ok().map(|path| {
-        return DoctorPath {
-            path: display_path(&path, home),
-            source: env::var_os(STATE_DIR_ENV).map(|_| return STATE_DIR_ENV.to_owned()),
+fn doctor() -> Doctor {
+    let version = VersionInfo::new(env!("CARGO_PKG_VERSION"))
+        .commit(env!("TERMTRACE_BUILD_REVISION"))
+        .dirty(!env!("TERMTRACE_BUILD_DIRTY_SUFFIX").is_empty());
+
+    let doctor = Doctor::new("termtrace", version).paths_with(|| {
+        return Paths {
+            state: SessionRegistry::default_state_root().ok().map(|path| {
+                let directory = DirPath::from(path.as_path());
+
+                return match env::var_os(STATE_DIR_ENV) {
+                    Some(_) => directory.source(STATE_DIR_ENV),
+                    None => directory,
+                };
+            }),
+            ..Paths::default()
         };
     });
-
-    let environment = ENVIRONMENT
+    return ENVIRONMENT
         .iter()
-        .filter_map(|name| {
-            return env::var_os(name).map(|value| {
-                return ((*name).to_owned(), display_path(Path::new(&value), home));
-            });
-        })
-        .collect();
-
-    let mut summary = DoctorSummary::default();
-
-    for check in &checks {
-        let count = match check.status {
-            DoctorStatus::Ok => &mut summary.ok,
-            DoctorStatus::Info => &mut summary.info,
-            DoctorStatus::Warn => &mut summary.warn,
-            DoctorStatus::Fail => &mut summary.fail,
-            DoctorStatus::Skip => &mut summary.skip,
-        };
-        *count += 1;
-    }
-
-    return DoctorReport {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        build: DoctorBuild {
-            revision: env!("TERMTRACE_BUILD_REVISION").to_owned(),
-            target: format!("{}/{}", env::consts::OS, env::consts::ARCH),
-        },
-        install: DoctorInstall {
-            method: executable.as_deref().and_then(install_method),
-            executable: executable
-                .as_deref()
-                .map(|path| return display_path(path, home)),
-        },
-        paths: DoctorPaths { state },
-        env: environment,
-        checks,
-        summary,
-        fixes,
-    };
+        .fold(doctor, |doctor, name| return doctor.env(*name));
 }
 
-fn install_method(executable: &Path) -> Option<String> {
-    let cargo_home = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
-        return env::var_os("HOME").map(|home| return Path::new(&home).join(".cargo"));
-    })?;
-
-    let cargo_bin = fs::canonicalize(cargo_home.join("bin")).ok()?;
-    let executable_dir = fs::canonicalize(executable.parent()?).ok()?;
-
-    return (executable_dir == cargo_bin).then(|| return "cargo".to_owned());
-}
-
-fn install_check(home: Option<&Path>) -> DoctorCheck {
-    let mut seen = BTreeSet::new();
-    let copies: Vec<PathBuf> = executables_on_path("termtrace")
-        .into_iter()
-        .filter(|path| {
-            return seen.insert(fs::canonicalize(path).unwrap_or_else(|_| return path.clone()));
-        })
-        .collect();
-
-    return match copies.as_slice() {
-        [] => check(
-            INSTALL,
-            "path",
-            DoctorStatus::Info,
-            "No copy of termtrace is on PATH",
-        ),
-        [copy] => check(
-            INSTALL,
-            "path",
-            DoctorStatus::Ok,
-            format!("{}, no other copies on PATH", display_path(copy, home)),
-        ),
-        _ => DoctorCheck {
-            details: copies
-                .iter()
-                .map(|copy| return display_path(copy, home))
-                .collect(),
-            fix: Some(manual(
-                "Remove the copies you do not use; the first one listed is the one that runs",
-            )),
-            ..check(
-                INSTALL,
-                "path",
-                DoctorStatus::Warn,
-                format!("{} copies on PATH", copies.len()),
-            )
-        },
-    };
+fn fixed_check(id: impl Into<String>, group: &str, outcome: Outcome) -> CheckSpec {
+    return CheckSpec::new(id, group, move || return Ok(outcome.clone()));
 }
 
 struct Tool {
@@ -361,56 +206,33 @@ fn dependency_tools() -> Vec<Tool> {
         .collect();
 }
 
-fn dependency_checks(
-    tools: &[Tool],
-    required: &BTreeSet<&str>,
-    home: Option<&Path>,
-) -> Vec<DoctorCheck> {
-    return tools
+fn dependency_check(tool: &Tool, required: &BTreeSet<&str>) -> (String, Outcome) {
+    let id = dependency_id(tool.program);
+
+    if let Some(path) = &tool.found {
+        return (id, Outcome::ok(path.display().to_string()));
+    }
+
+    let users: Vec<&str> = CAPABILITY_IDS
         .iter()
-        .map(|tool| {
-            let name = tool.program.to_lowercase();
-
-            if let Some(path) = &tool.found {
-                return check(
-                    DEPENDENCIES,
-                    &name,
-                    DoctorStatus::Ok,
-                    display_path(path, home),
-                );
-            }
-
-            let users: Vec<&str> = CAPABILITY_IDS
-                .iter()
-                .copied()
-                .filter(|id| return capability_tools(id).contains(&tool.program))
-                .collect();
-
-            let status = if users.iter().any(|id| return required.contains(id)) {
-                DoctorStatus::Fail
-            } else if users
-                .iter()
-                .any(|id| return DEFAULT_PATH_CAPABILITIES.contains(id))
-            {
-                DoctorStatus::Warn
-            } else {
-                DoctorStatus::Info
-            };
-
-            let needed_for =
-                if users.is_empty() { "termtrace tmux".to_owned() } else { users.join(", ") };
-
-            return DoctorCheck {
-                fix: Some(manual(install_hint(tool.program))),
-                ..check(
-                    DEPENDENCIES,
-                    &name,
-                    status,
-                    format!("Not found; needed for {needed_for}"),
-                )
-            };
-        })
+        .copied()
+        .filter(|id| return capability_tools(id).contains(&tool.program))
         .collect();
+    let needed_for = if users.is_empty() { "termtrace tmux".to_owned() } else { users.join(", ") };
+    let message = format!("Not found; needed for {needed_for}");
+
+    let outcome = if users.iter().any(|id| return required.contains(id)) {
+        Outcome::fail(message)
+    } else if users
+        .iter()
+        .any(|id| return DEFAULT_PATH_CAPABILITIES.contains(id))
+    {
+        Outcome::warn(message)
+    } else {
+        Outcome::info(message)
+    };
+
+    return (id, outcome.fix(Fix::manual(install_hint(tool.program))));
 }
 
 fn install_hint(program: &str) -> String {
@@ -428,26 +250,36 @@ fn install_hint(program: &str) -> String {
 }
 
 struct StateDiagnosis {
-    check: DoctorCheck,
+    outcome: Outcome,
     repairs: Vec<PathBuf>,
 }
 
-fn diagnose_state(home: Option<&Path>) -> StateDiagnosis {
+fn state_check() -> CheckSpec {
+    let spec = CheckSpec::new(STATE_ROOT_ID, STATE, || return Ok(diagnose_state().outcome));
+
+    let repairs = diagnose_state().repairs;
+    if repairs.is_empty() {
+        return spec;
+    }
+    return spec.repair(Repair::new(chmod_command(&repairs), || {
+        for path in diagnose_state().repairs {
+            fs::set_permissions(path, Permissions::from_mode(0o700))?;
+        }
+
+        return Ok(());
+    }));
+}
+
+fn diagnose_state() -> StateDiagnosis {
     let root = match SessionRegistry::default_state_root() {
         Ok(root) => root,
         Err(error) => {
             return StateDiagnosis {
-                check: DoctorCheck {
-                    fix: Some(manual(format!(
+                outcome: Outcome::fail(format!("No state directory can be selected: {error}"))
+                    .fix(Fix::manual(format!(
                         "Set {STATE_DIR_ENV} to a directory you own"
-                    ))),
-                    ..check(
-                        STATE,
-                        "root",
-                        DoctorStatus::Fail,
-                        format!("No state directory can be selected: {error}"),
-                    )
-                },
+                    )))
+                    .no_repair(),
                 repairs: Vec::new(),
             };
         }
@@ -462,7 +294,7 @@ fn diagnose_state(home: Option<&Path>) -> StateDiagnosis {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
-                problems.push(format!("{}: {error}", display_path(&directory, home)));
+                problems.push(format!("{}: {error}", directory.display()));
                 repairable = false;
                 continue;
             }
@@ -472,7 +304,7 @@ fn diagnose_state(home: Option<&Path>) -> StateDiagnosis {
             continue;
         }
 
-        let shown = display_path(&directory, home);
+        let shown = directory.display();
         let mode = metadata.mode() & 0o777;
 
         if metadata.file_type().is_symlink() {
@@ -490,141 +322,130 @@ fn diagnose_state(home: Option<&Path>) -> StateDiagnosis {
         }
     }
 
-    let shown_root = display_path(&root, home);
-    let check = match problems.as_slice() {
-        [] if !root.exists() => check(
-            STATE,
-            "root",
-            DoctorStatus::Info,
-            format!("{shown_root} does not exist yet; it is created on first use"),
-        ),
-        [] => check(
-            STATE,
-            "root",
-            DoctorStatus::Ok,
-            format!("{shown_root} is owner-only"),
-        ),
-        [problem] => DoctorCheck {
-            fix: Some(state_fix(repairable, &repairs, home)),
-            ..check(STATE, "root", DoctorStatus::Fail, problem.clone())
-        },
-        _ => DoctorCheck {
-            details: problems.clone(),
-            fix: Some(state_fix(repairable, &repairs, home)),
-            ..check(
-                STATE,
-                "root",
-                DoctorStatus::Fail,
-                format!("{} state directories are not owner-only", problems.len()),
-            )
-        },
-    };
-
     if !repairable {
         repairs.clear();
     }
 
-    return StateDiagnosis { check, repairs };
-}
-
-fn state_fix(repairable: bool, repairs: &[PathBuf], home: Option<&Path>) -> DoctorFix {
-    if !repairable {
-        return manual("Move the listed paths aside; Termtrace recreates them owner-only");
-    }
-
-    let paths: Vec<String> = repairs
-        .iter()
-        .map(|path| return shell_path(path, home))
-        .collect();
-
-    return DoctorFix {
-        command: Some(format!("chmod -- 700 {}", paths.join(" "))),
-        manual: None,
-        automatic: true,
+    let shown_root = root.display();
+    let outcome = match problems.as_slice() {
+        [] if !root.exists() => Outcome::info(format!(
+            "{shown_root} does not exist yet; it is created on first use"
+        )),
+        [] => Outcome::ok(format!("{shown_root} is owner-only")),
+        [problem] => Outcome::fail(problem.clone()),
+        _ => problems.iter().fold(
+            Outcome::fail(format!(
+                "{} state directories are not owner-only",
+                problems.len()
+            )),
+            |outcome, problem| return outcome.detail(problem),
+        ),
     };
+
+    let outcome = if problems.is_empty() {
+        outcome
+    } else if repairable {
+        outcome.fix(Fix::command(chmod_command(&repairs)))
+    } else {
+        outcome
+            .fix(Fix::manual(
+                "Move the listed paths aside; Termtrace recreates them owner-only",
+            ))
+            .no_repair()
+    };
+
+    return StateDiagnosis { outcome, repairs };
 }
 
-fn aliases_check(state_root: &DoctorCheck) -> DoctorCheck {
-    const NAME: &str = "aliases";
+fn chmod_command(paths: &[PathBuf]) -> String {
+    let paths: Vec<String> = paths.iter().map(|path| return shell_path(path)).collect();
 
-    if state_root.status == DoctorStatus::Fail {
-        return skipped(STATE, NAME, vec![STATE_ROOT_ID.to_owned()]);
+    return format!("chmod -- 700 {}", paths.join(" "));
+}
+
+// Removing stale aliases is repaired only when the registry could be read.
+fn aliases_check() -> CheckSpec {
+    let spec =
+        CheckSpec::new(ALIASES_ID, STATE, || return Ok(diagnose_aliases().0)).needs(STATE_ROOT_ID);
+
+    let stale = diagnose_aliases().1;
+    if stale.is_empty() {
+        return spec;
     }
 
-    let Ok(root) = SessionRegistry::default_state_root() else {
-        return skipped(STATE, NAME, vec![STATE_ROOT_ID.to_owned()]);
+    let action = format!("remove stale alias records: {}", stale.join(", "));
+
+    return spec.repair(Repair::new(action, || {
+        SessionRegistry::default_state_root()
+            .and_then(SessionRegistry::open)
+            .and_then(|registry| return registry.reap_stale_aliases(true))?;
+
+        return Ok(());
+    }));
+}
+
+fn diagnose_aliases() -> (Outcome, Vec<String>) {
+    let none = |outcome| return (outcome, Vec::new());
+
+    let root = match SessionRegistry::default_state_root() {
+        Ok(root) => root,
+        Err(error) => return none(Outcome::skip(error.to_string())),
     };
     let [_, registry, ..] = SessionRegistry::owner_directories(&root);
     if !registry.exists() {
-        return check(STATE, NAME, DoctorStatus::Ok, "No aliases are registered");
+        return none(Outcome::ok("No aliases are registered"));
     }
     return match SessionRegistry::open(&root)
         .and_then(|registry| return registry.reap_stale_aliases(false))
     {
-        Ok(stale) if stale.is_empty() => check(STATE, NAME, DoctorStatus::Ok, "No stale aliases"),
-        Ok(stale) => DoctorCheck {
-            details: stale.clone(),
-            fix: Some(DoctorFix {
-                command: Some(DOCTOR_FIX.to_owned()),
-                manual: None,
-                automatic: true,
-            }),
-            ..check(
-                STATE,
-                NAME,
-                DoctorStatus::Warn,
-                format!(
-                    "{} stale {} still {} {}",
-                    stale.len(),
-                    plural(stale.len(), "alias", "aliases"),
-                    plural(stale.len(), "holds its", "hold their"),
-                    plural(stale.len(), "name", "names"),
-                ),
-            )
-        },
-        Err(error) => DoctorCheck {
-            fix: Some(manual("Run `termtrace status` to see the registry error")),
-            ..check(
-                STATE,
-                NAME,
-                DoctorStatus::Warn,
-                format!("Could not read the session registry: {error}"),
-            )
-        },
+        Ok(stale) if stale.is_empty() => none(Outcome::ok("No stale aliases")),
+        Ok(stale) => {
+            let message = format!(
+                "{} stale {} still {} {}",
+                stale.len(),
+                plural(stale.len(), "alias", "aliases"),
+                plural(stale.len(), "holds its", "hold their"),
+                plural(stale.len(), "name", "names"),
+            );
+
+            let outcome = stale
+                .iter()
+                .fold(Outcome::warn(message), |outcome, alias| {
+                    return outcome.detail(alias);
+                })
+                .fix(Fix::command(DOCTOR_FIX));
+
+            (outcome, stale)
+        }
+        Err(error) => none(
+            Outcome::warn(format!("Could not read the session registry: {error}"))
+                .fix(Fix::manual(
+                    "Run `termtrace status` to see the registry error",
+                ))
+                .no_repair(),
+        ),
     };
 }
 
-fn tmux_integration_check(tools: &[Tool], home: Option<&Path>) -> Option<DoctorCheck> {
-    const NAME: &str = "tmux-integration";
-
+fn tmux_integration_check(tools: &[Tool]) -> Option<Outcome> {
     let Some(tmux) = tools
         .iter()
         .find(|tool| return tool.program == "tmux")
         .and_then(|tool| return tool.found.clone())
     else {
-        return Some(skipped(STATE, NAME, vec![dependency_id("tmux")]));
+        return Some(needs(&[dependency_id("tmux")]));
     };
     let client = TmuxClient::new(tmux, TmuxSocket::Default);
     let version = match client.option_text(tmux_options::VERSION) {
         Ok(version) => version,
         Err(error) if error.is_server_unavailable() => {
-            return Some(check(
-                STATE,
-                NAME,
-                DoctorStatus::Skip,
-                "No tmux server is running",
-            ));
+            return Some(Outcome::skip("No tmux server is running"));
         }
         Err(error) => {
-            return Some(DoctorCheck {
-                fix: Some(manual("Check that `tmux show-options -g` succeeds")),
-                ..check(
-                    STATE,
-                    NAME,
-                    DoctorStatus::Warn,
-                    format!("Could not read the tmux server options: {error}"),
-                )
-            });
+            return Some(
+                Outcome::warn(format!("Could not read the tmux server options: {error}"))
+                    .fix(Fix::manual("Check that `tmux show-options -g` succeeds")),
+            );
         }
     };
 
@@ -633,25 +454,20 @@ fn tmux_integration_check(tools: &[Tool], home: Option<&Path>) -> Option<DoctorC
     }
 
     if let Err(error) = client.require_supported_version() {
-        return Some(DoctorCheck {
-            fix: Some(manual("Install tmux 3.7 or newer")),
-            ..check(STATE, NAME, DoctorStatus::Fail, error.to_string())
-        });
+        return Some(
+            Outcome::fail(error.to_string()).fix(Fix::manual("Install tmux 3.7 or newer")),
+        );
     }
 
-    let reenable = || return manual("Run `termtrace tmux disable`, then `termtrace tmux enable`");
+    let reenable =
+        || return Fix::manual("Run `termtrace tmux disable`, then `termtrace tmux enable`");
     if version != INTEGRATION_VERSION {
-        return Some(DoctorCheck {
-            fix: Some(reenable()),
-            ..check(
-                STATE,
-                NAME,
-                DoctorStatus::Warn,
-                format!(
-                    "Integration version {version} is enabled; this termtrace uses version {INTEGRATION_VERSION}"
-                ),
-            )
-        });
+        return Some(
+            Outcome::warn(format!(
+                "Integration version {version} is enabled; this termtrace uses version {INTEGRATION_VERSION}"
+            ))
+            .fix(reenable()),
+        );
     }
 
     let mut hooks = Vec::new();
@@ -659,15 +475,10 @@ fn tmux_integration_check(tools: &[Tool], home: Option<&Path>) -> Option<DoctorC
         match client.option(option) {
             Ok(value) => hooks.push(PathBuf::from(OsString::from_vec(value))),
             Err(error) => {
-                return Some(DoctorCheck {
-                    fix: Some(reenable()),
-                    ..check(
-                        STATE,
-                        NAME,
-                        DoctorStatus::Warn,
-                        format!("Could not read the integration options: {error}"),
-                    )
-                });
+                return Some(
+                    Outcome::warn(format!("Could not read the integration options: {error}"))
+                        .fix(reenable()),
+                );
             }
         }
     }
@@ -675,40 +486,26 @@ fn tmux_integration_check(tools: &[Tool], home: Option<&Path>) -> Option<DoctorC
     let broken: Vec<String> = hooks
         .iter()
         .filter(|path| return !is_executable(path))
-        .map(|path| return display_path(path, home))
+        .map(|path| return path.display().to_string())
         .collect();
 
     return Some(match broken.as_slice() {
-        [] => check(
-            STATE,
-            NAME,
-            DoctorStatus::Ok,
-            format!(
-                "Enabled; hooks run {}",
-                hooks
-                    .first()
-                    .map_or_else(String::new, |path| return display_path(path, home))
-            ),
-        ),
-        [path] => DoctorCheck {
-            fix: Some(reenable()),
-            ..check(
-                STATE,
-                NAME,
-                DoctorStatus::Fail,
-                format!("Hooks run {path}, which is not an executable"),
+        [] => Outcome::ok(format!(
+            "Enabled; hooks run {}",
+            hooks
+                .first()
+                .map_or_else(String::new, |path| return path.display().to_string())
+        )),
+        [path] => {
+            Outcome::fail(format!("Hooks run {path}, which is not an executable")).fix(reenable())
+        }
+        _ => broken
+            .iter()
+            .fold(
+                Outcome::fail("Hooks run executables that no longer exist"),
+                |outcome, path| return outcome.detail(path),
             )
-        },
-        _ => DoctorCheck {
-            details: broken.clone(),
-            fix: Some(reenable()),
-            ..check(
-                STATE,
-                NAME,
-                DoctorStatus::Fail,
-                "Hooks run executables that no longer exist",
-            )
-        },
+            .fix(reenable()),
     });
 }
 
@@ -773,64 +570,13 @@ fn record_smoke() -> Result<()> {
     return Ok(());
 }
 
-fn smoke_check(result: Result<()>, capabilities: &CapabilityReport) -> DoctorCheck {
-    const NAME: &str = "record";
-
-    let needs: Vec<String> = [CORE_CAPABILITY, SEMANTIC_CAPABILITY]
-        .into_iter()
-        .filter(|id| return !capabilities.is_ready(id))
-        .map(|id| return format!("capabilities.{id}"))
-        .collect();
-
-    if !needs.is_empty() {
-        return skipped(SMOKE, NAME, needs);
-    }
+fn smoke_check(result: Result<()>) -> Outcome {
     return match result {
-        Ok(()) => check(
-            SMOKE,
-            NAME,
-            DoctorStatus::Ok,
-            "Recorded a shell in a pseudo-terminal and verified the session",
+        Ok(()) => Outcome::ok("Recorded a shell in a pseudo-terminal and verified the session"),
+        Err(error) => Outcome::fail(sentence(&format_error_chain(error.as_ref()))).fix(
+            Fix::manual("Run `termtrace record -- /bin/sh -c 'printf termtrace'` to reproduce"),
         ),
-        Err(error) => {
-            let detail = format_error_chain(error.as_ref());
-
-            DoctorCheck {
-                fix: Some(manual(
-                    "Run `termtrace record -- /bin/sh -c 'printf termtrace'` to reproduce",
-                )),
-                ..check(SMOKE, NAME, DoctorStatus::Fail, sentence(&detail))
-            }
-        }
     };
-}
-
-fn replace_check(checks: &mut [DoctorCheck], replacement: DoctorCheck) {
-    if let Some(check) = checks
-        .iter_mut()
-        .find(|check| return check.id == replacement.id)
-    {
-        *check = replacement;
-    }
-}
-
-fn capability_checks(
-    report: &CapabilityReport,
-    tools: &[Tool],
-    required: &BTreeSet<&str>,
-) -> Vec<DoctorCheck> {
-    let semantic_ready = report.is_ready(SEMANTIC_CAPABILITY);
-
-    return report
-        .capabilities
-        .iter()
-        .map(|capability| {
-            return DoctorCheck {
-                code: Some(capability.code.clone()),
-                ..capability_check(capability, tools, required, semantic_ready)
-            };
-        })
-        .collect();
 }
 
 fn capability_check(
@@ -838,18 +584,14 @@ fn capability_check(
     tools: &[Tool],
     required: &BTreeSet<&str>,
     semantic_ready: bool,
-) -> DoctorCheck {
+) -> Outcome {
     let id = capability.id.as_str();
 
     if capability.status == CapabilityStatus::Ready {
-        return check(
-            CAPABILITIES,
-            id,
-            DoctorStatus::Ok,
-            sentence(&capability.detail),
-        );
+        return Outcome::ok(sentence(&capability.detail));
     }
 
+    let code = format!("code: {}", capability.code);
     let missing: Vec<String> = tools
         .iter()
         .filter(|tool| {
@@ -859,64 +601,34 @@ fn capability_check(
         .collect();
 
     if !missing.is_empty() {
-        return skipped(CAPABILITIES, id, missing);
+        return needs(&missing).detail(code);
     }
 
     if id == SEMANTIC_VIDEO_CAPABILITY && !semantic_ready {
-        return skipped(
-            CAPABILITIES,
-            id,
-            vec![format!("capabilities.{SEMANTIC_CAPABILITY}")],
-        );
+        return needs(&[format!("capabilities.{SEMANTIC_CAPABILITY}")]).detail(code);
     }
 
-    let status = if [CORE_CAPABILITY, SEMANTIC_CAPABILITY].contains(&id) || required.contains(id) {
-        DoctorStatus::Fail
-    } else {
-        DoctorStatus::Warn
-    };
+    let detail = sentence(&capability.detail);
+    let outcome =
+        if [CORE_CAPABILITY, SEMANTIC_CAPABILITY].contains(&id) || required.contains(id) {
+            Outcome::fail(detail)
+        } else {
+            Outcome::warn(detail)
+        }
+        .detail(code);
 
-    return DoctorCheck {
-        fix: capability
-            .remediation
-            .as_deref()
-            .map(|remediation| return manual(sentence(remediation))),
-        ..check(CAPABILITIES, id, status, sentence(&capability.detail))
-    };
-}
-
-fn check(group: &str, name: &str, status: DoctorStatus, message: impl Into<String>) -> DoctorCheck {
-    return DoctorCheck {
-        id: format!("{}.{name}", group.to_lowercase()),
-        group: group.to_owned(),
-        status,
-        code: None,
-        message: message.into(),
-        details: Vec::new(),
-        needs: Vec::new(),
-        fix: None,
+    return match &capability.remediation {
+        Some(remediation) => outcome.fix(Fix::manual(sentence(remediation))),
+        None => outcome,
     };
 }
 
-fn skipped(group: &str, name: &str, needs: Vec<String>) -> DoctorCheck {
-    let message = format!("needs {}", needs.join(", "));
-
-    return DoctorCheck {
-        needs,
-        ..check(group, name, DoctorStatus::Skip, message)
-    };
+fn needs(ids: &[String]) -> Outcome {
+    return Outcome::skip(format!("needs {}", ids.join(", ")));
 }
 
 fn dependency_id(program: &str) -> String {
     return format!("{}.{}", DEPENDENCIES.to_lowercase(), program.to_lowercase());
-}
-
-fn manual(step: impl Into<String>) -> DoctorFix {
-    return DoctorFix {
-        command: None,
-        manual: Some(step.into()),
-        automatic: false,
-    };
 }
 
 fn sentence(text: &str) -> String {
@@ -931,221 +643,15 @@ fn plural<'word>(count: usize, one: &'word str, many: &'word str) -> &'word str 
     return if count == 1 { one } else { many };
 }
 
-fn display_path(path: &Path, home: Option<&Path>) -> String {
-    return match home.and_then(|home| return path.strip_prefix(home).ok()) {
-        Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
-        Some(relative) => format!("~/{}", relative.display()),
-        None => path.display().to_string(),
-    };
-}
+// Quoted only when a shell would read the path as something else.
+fn shell_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    let safe = shown.chars().all(|character| {
+        return character.is_ascii_alphanumeric() || "/._-+:@%,".contains(character);
+    });
 
-fn shell_path(path: &Path, home: Option<&Path>) -> String {
-    let shown = display_path(path, home);
-    let safe = |text: &str| {
-        return text.chars().all(|character| {
-            return character.is_ascii_alphanumeric() || "~/._-+:@%,".contains(character);
-        });
-    };
-    if safe(&shown) {
+    if safe {
         return shown;
     }
-    return format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
-}
-
-struct TextStyle {
-    color: bool,
-    width: Option<usize>,
-}
-
-impl TextStyle {
-    fn detect() -> Self {
-        let interactive = io::stdout().is_terminal();
-
-        return Self {
-            color: interactive && !should_disable_color(),
-            width: interactive
-                .then(terminal::size)
-                .and_then(|size| return size.ok())
-                .map(|(columns, _)| return usize::from(columns)),
-        };
-    }
-
-    fn status(&self, status: DoctorStatus) -> String {
-        let (word, code) = match status {
-            DoctorStatus::Ok => ("ok", "32"),
-            DoctorStatus::Info => ("info", "94"),
-            DoctorStatus::Warn => ("warn", "33"),
-            DoctorStatus::Fail => ("fail", "31"),
-            DoctorStatus::Skip => ("skip", "90"),
-        };
-        let padding = " ".repeat(4 - word.len());
-        if self.color {
-            return format!("\x1b[{code}m{word}\x1b[0m{padding}");
-        }
-        return format!("{word}{padding}");
-    }
-
-    fn wrap(&self, text: &str, indent: usize) -> String {
-        let Some(width) = self.width.filter(|width| return *width > indent + 20) else {
-            return text.to_owned();
-        };
-        let available = width - indent;
-
-        let mut lines: Vec<String> = Vec::new();
-        let mut line = String::new();
-
-        for word in text.split(' ') {
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > available {
-                lines.push(mem::take(&mut line));
-            }
-
-            if !line.is_empty() {
-                line.push(' ');
-            }
-
-            line.push_str(word);
-        }
-
-        lines.push(line);
-
-        return lines.join(&format!("\n{}", " ".repeat(indent)));
-    }
-}
-
-fn render(report: &DoctorReport, style: &TextStyle) -> Result<String> {
-    let mut output = String::new();
-    writeln!(
-        output,
-        "termtrace {} ({}) {}",
-        report.version, report.build.revision, report.build.target
-    )
-    .into_diagnostic()?;
-
-    let executable = report.install.executable.as_deref().unwrap_or("unknown");
-    let method = report
-        .install
-        .method
-        .as_deref()
-        .map(|method| return format!(" ({method})"))
-        .unwrap_or_default();
-    writeln!(output, "  executable  {executable}{method}").into_diagnostic()?;
-
-    let state = report.paths.state.as_ref().map_or_else(
-        || return "unavailable".to_owned(),
-        |state| {
-            return state.source.as_deref().map_or_else(
-                || return state.path.clone(),
-                |source| return format!("{} (via {source})", state.path),
-            );
-        },
-    );
-    writeln!(output, "  state       {state}").into_diagnostic()?;
-
-    for (index, (name, value)) in report.env.iter().enumerate() {
-        let label = if index == 0 { "env" } else { "" };
-        writeln!(output, "  {label:<10}  {name}={value}").into_diagnostic()?;
-    }
-
-    let name_width = report
-        .checks
-        .iter()
-        .map(|check| return check_name(check).len())
-        .max()
-        .unwrap_or(0);
-
-    let message_column = 2 + 4 + 2 + name_width + 2;
-    let fix_column = 2 + 4 + 2;
-
-    let mut group: Option<&str> = None;
-
-    for check in &report.checks {
-        if group != Some(check.group.as_str()) {
-            group = Some(check.group.as_str());
-            write!(output, "\n{}\n", check.group).into_diagnostic()?;
-        }
-
-        writeln!(
-            output,
-            "  {}  {:<name_width$}  {}",
-            style.status(check.status),
-            check_name(check),
-            style.wrap(&check.message, message_column)
-        )
-        .into_diagnostic()?;
-
-        for detail in &check.details {
-            writeln!(
-                output,
-                "{}{}",
-                " ".repeat(message_column),
-                style.wrap(detail, message_column)
-            )
-            .into_diagnostic()?;
-        }
-
-        if matches!(check.status, DoctorStatus::Warn | DoctorStatus::Fail)
-            && let Some(fix) = &check.fix
-        {
-            let text = fix_text(fix);
-            writeln!(
-                output,
-                "{}fix: {}",
-                " ".repeat(fix_column),
-                style.wrap(&text, fix_column + 5)
-            )
-            .into_diagnostic()?;
-        }
-    }
-
-    write!(output, "\n{}\n", verdict(&report.summary)).into_diagnostic()?;
-    let summary = report.summary;
-    writeln!(
-        output,
-        "{} ok, {} info, {} warn, {} fail, {} skip",
-        summary.ok, summary.info, summary.warn, summary.fail, summary.skip
-    )
-    .into_diagnostic()?;
-    return Ok(output);
-}
-
-fn check_name(check: &DoctorCheck) -> &str {
-    return check
-        .id
-        .split_once('.')
-        .map_or(check.id.as_str(), |(_, name)| return name);
-}
-
-fn fix_text(fix: &DoctorFix) -> String {
-    let text = fix
-        .command
-        .as_deref()
-        .or(fix.manual.as_deref())
-        .unwrap_or_default();
-
-    if fix.automatic && text != DOCTOR_FIX {
-        return format!("{text} (or: {DOCTOR_FIX})");
-    }
-    return text.to_owned();
-}
-
-fn verdict(summary: &DoctorSummary) -> String {
-    let failures = usize::try_from(summary.fail).unwrap_or(usize::MAX);
-    let warnings = usize::try_from(summary.warn).unwrap_or(usize::MAX);
-
-    return match (failures, warnings) {
-        (0, 0) => "No problems found.".to_owned(),
-        (0, _) => format!(
-            "No failures; {warnings} {}.",
-            plural(warnings, "warning", "warnings")
-        ),
-        (_, 0) => format!(
-            "{failures} {} attention.",
-            plural(failures, "failure needs", "failures need")
-        ),
-        _ => format!(
-            "{failures} {} and {warnings} {} need attention.",
-            plural(failures, "failure", "failures"),
-            plural(warnings, "warning", "warnings")
-        ),
-    };
+    return format!("'{}'", shown.replace('\'', r"'\''"));
 }

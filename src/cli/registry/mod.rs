@@ -9,16 +9,10 @@ use crate::cli::{
 };
 use args::RegistrySubcommand;
 use miette::{IntoDiagnostic as _, Result};
-use std::{
-    ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _, path::PathBuf,
-    process::ExitCode,
-};
+use std::{ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _, path::PathBuf};
 use termtrace_engine::registry::SessionRegistry;
 
-pub(super) fn run_register(
-    response: &mut ResponseWriter,
-    arguments: RegisterArgs,
-) -> Result<ExitCode> {
+pub(super) fn run_register(response: &mut ResponseWriter, arguments: RegisterArgs) -> Result<i32> {
     let registry = SessionRegistry::open_default().into_diagnostic()?;
     let entry = registry
         .register(&arguments.name, &arguments.session)
@@ -27,10 +21,7 @@ pub(super) fn run_register(
     return write_json_line(response, &entry);
 }
 
-pub(super) fn run_resolve(
-    response: &mut ResponseWriter,
-    arguments: ResolveArgs,
-) -> Result<ExitCode> {
+pub(super) fn run_resolve(response: &mut ResponseWriter, arguments: ResolveArgs) -> Result<i32> {
     let registry = SessionRegistry::open_default().into_diagnostic()?;
     let entry = registry.resolve(&arguments.name).into_diagnostic()?;
 
@@ -44,7 +35,7 @@ pub(super) fn run_resolve(
     return write_stdout(response, path);
 }
 
-pub(super) fn run_list(response: &mut ResponseWriter, arguments: ListArgs) -> Result<ExitCode> {
+pub(super) fn run_list(response: &mut ResponseWriter, arguments: ListArgs) -> Result<i32> {
     let registry = SessionRegistry::open_default().into_diagnostic()?;
     let entries = registry.list(arguments.all).into_diagnostic()?;
 
@@ -107,7 +98,7 @@ pub(super) fn run_list(response: &mut ResponseWriter, arguments: ListArgs) -> Re
     return write_stdout(response, output);
 }
 
-pub(super) fn run_remove(response: &mut ResponseWriter, arguments: RemoveArgs) -> Result<ExitCode> {
+pub(super) fn run_remove(response: &mut ResponseWriter, arguments: RemoveArgs) -> Result<i32> {
     let registry = SessionRegistry::open_default().into_diagnostic()?;
     let entry = registry.remove(&arguments.name).into_diagnostic()?;
 
@@ -123,7 +114,7 @@ pub(super) fn run_remove(response: &mut ResponseWriter, arguments: RemoveArgs) -
     );
 }
 
-pub(super) fn run_gc(response: &mut ResponseWriter, arguments: GcArgs) -> Result<ExitCode> {
+pub(super) fn run_gc(response: &mut ResponseWriter, arguments: GcArgs) -> Result<i32> {
     let registry = SessionRegistry::open_default().into_diagnostic()?;
     let report = registry
         .garbage_collect_with_quota(
@@ -137,10 +128,7 @@ pub(super) fn run_gc(response: &mut ResponseWriter, arguments: GcArgs) -> Result
     return write_json_line(response, &report);
 }
 
-pub(super) fn dispatch(
-    response: &mut ResponseWriter,
-    command: RegistrySubcommand,
-) -> Result<ExitCode> {
+pub(super) fn dispatch(response: &mut ResponseWriter, command: RegistrySubcommand) -> Result<i32> {
     return match command {
         RegistrySubcommand::Register(arguments) => run_register(response, arguments),
         RegistrySubcommand::Resolve(arguments) => run_resolve(response, arguments),

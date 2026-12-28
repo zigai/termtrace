@@ -1,6 +1,5 @@
 //! Read-only semantic forensic reviewer with safe terminal rendering.
 
-use crate::cli::command::should_disable_color;
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event as TerminalEvent, KeyCode,
@@ -11,6 +10,10 @@ use crossterm::{
         disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
         LeaveAlternateScreen,
     },
+};
+use encore_cli::{
+    cli::{EXIT_OK, EXIT_SIGINT},
+    term::color_enabled,
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -27,7 +30,6 @@ use signal_hook::{
 use std::{
     io::{self, Stdout},
     path::{Path, PathBuf},
-    process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, PoisonError,
@@ -463,7 +465,7 @@ pub(in crate::cli) fn run(
     session: impl AsRef<Path>,
     around_marker: Option<&str>,
     search_query: Option<&str>,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let sigint = Arc::new(AtomicBool::new(false));
     let sigterm = Arc::new(AtomicBool::new(false));
 
@@ -537,13 +539,13 @@ pub(in crate::cli) fn run(
     terminal.show_cursor().map_err(terminal_error)?;
 
     if sigint.load(Ordering::Relaxed) {
-        return Ok(ExitCode::from(130));
+        return Ok(EXIT_SIGINT);
     }
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, model: &ReviewModel) -> Result<()> {
-    let styles = Styles::new(!should_disable_color());
+    let styles = Styles::new(color_enabled(true));
 
     terminal
         .draw(|frame| {

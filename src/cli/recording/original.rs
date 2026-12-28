@@ -1,4 +1,5 @@
 use super::*;
+use encore_cli::cli::EXIT_ERROR;
 use nix::{
     fcntl::{fcntl, FcntlArg, SealFlag},
     sys::{
@@ -289,7 +290,7 @@ fn layout(
     });
 }
 
-pub(super) fn run(response: &mut ResponseWriter, mut arguments: RecordArgs) -> Result<ExitCode> {
+pub(super) fn run(response: &mut ResponseWriter, mut arguments: RecordArgs) -> Result<i32> {
     let backend = match arguments.original_backend {
         Some(super::args::OriginalBackendArg::WaylandPortal) => {
             if arguments.original_fps.is_some() {
@@ -633,11 +634,11 @@ pub(super) fn run(response: &mut ResponseWriter, mut arguments: RecordArgs) -> R
 
     let completion = read_completion(&session).into_diagnostic()?;
     if completion.resource_limit.is_some() || completion.failure.is_some() {
-        return Ok(ExitCode::FAILURE);
+        return Ok(EXIT_ERROR);
     }
     return Ok(match (completion.exit_code, completion.signal_name) {
-        (Some(code), None) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
-        _ => ExitCode::FAILURE,
+        (Some(code), None) => u8::try_from(code).map_or(EXIT_ERROR, i32::from),
+        _ => EXIT_ERROR,
     });
 }
 
@@ -785,7 +786,7 @@ fn failure_record(
     };
 }
 
-fn run_detached(response: &mut ResponseWriter, mut arguments: RecordArgs) -> Result<ExitCode> {
+fn run_detached(response: &mut ResponseWriter, mut arguments: RecordArgs) -> Result<i32> {
     let detach = arguments.detach.take().unwrap_or_default();
     let name = if let Some(alias) = arguments.session_alias.take() {
         alias

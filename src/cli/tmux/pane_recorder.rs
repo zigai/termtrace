@@ -1,10 +1,8 @@
 //! Record one tmux pane process with the engine recorder (`termtrace tmux run`).
 
+use encore_cli::cli::EXIT_ERROR;
 use miette::{IntoDiagnostic as _, Result};
-use std::{
-    io::{self, IsTerminal as _},
-    process::ExitCode,
-};
+use std::io::{self, IsTerminal as _};
 use termtrace_engine::{
     analysis::profile::{builtin_terminal_colors, terminal_colors},
     recording::{inherited_geometry, record, resolve_ghostty_profile, RecordOptions},
@@ -24,7 +22,7 @@ use termtrace_tmux::{
     setup::GhosttyProfileMode,
 };
 
-pub(super) fn run(request: PaneRunRequest) -> Result<ExitCode> {
+pub(super) fn run(request: PaneRunRequest) -> Result<i32> {
     let recording = match prepare(request).into_diagnostic()? {
         PaneLaunch::Unrecorded(command) => return Err(exec_unrecorded(command)).into_diagnostic(),
         PaneLaunch::Record(recording) => *recording,
@@ -32,7 +30,7 @@ pub(super) fn run(request: PaneRunRequest) -> Result<ExitCode> {
     return record_pane(recording);
 }
 
-fn record_pane(mut recording: PaneRecording) -> Result<ExitCode> {
+fn record_pane(mut recording: PaneRecording) -> Result<i32> {
     let geometry =
         inherited_geometry(recording.cell_width, recording.cell_height).into_diagnostic()?;
     recording.provenance.pane_width = geometry.cols;
@@ -118,7 +116,7 @@ fn record_pane(mut recording: PaneRecording) -> Result<ExitCode> {
         .into_diagnostic()?
         .exit_code
         .and_then(|code| return u8::try_from(code).ok())
-        .map_or(Ok(ExitCode::FAILURE), |code| {
-            return Ok(ExitCode::from(code));
+        .map_or(Ok(EXIT_ERROR), |code| {
+            return Ok(i32::from(code));
         });
 }

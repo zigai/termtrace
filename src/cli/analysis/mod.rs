@@ -1,6 +1,5 @@
 use crate::cli::output::ResponseWriter;
 use miette::Result;
-use std::process::ExitCode;
 
 pub(super) mod args;
 
@@ -20,7 +19,7 @@ pub(in crate::cli) use reports::{
 };
 pub(in crate::cli) use streams::{run_events, run_output};
 
-pub(super) fn dispatch(response: &mut ResponseWriter, arguments: AnalyzeArgs) -> Result<ExitCode> {
+pub(super) fn dispatch(response: &mut ResponseWriter, arguments: AnalyzeArgs) -> Result<i32> {
     if let Some(command) = arguments.command {
         return match command {
             AnalyzeSubcommand::LastAction(arguments) => run_last_action_facade(response, arguments),

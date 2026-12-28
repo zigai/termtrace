@@ -12,7 +12,6 @@ use miette::{IntoDiagnostic as _, Result};
 use std::{
     env,
     path::{Path, PathBuf},
-    process::ExitCode,
 };
 use termtrace_model::value::ExactPath;
 use termtrace_service::artifacts::{write_image_output, ArtifactService};
@@ -49,7 +48,7 @@ pub(super) fn clipboard_scratch_png(out: Option<&Path>) -> Result<PathBuf> {
     return Ok(dir.join(format!(".termtrace-clipboard-{}.png", Uuid::now_v7())));
 }
 
-pub(super) fn run(response: &mut ResponseWriter, arguments: FrameArgs) -> Result<ExitCode> {
+pub(super) fn run(response: &mut ResponseWriter, arguments: FrameArgs) -> Result<i32> {
     let video = arguments
         .video_options()
         .map_err(|message| return miette::miette!(message))?;

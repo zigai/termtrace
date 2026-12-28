@@ -4,7 +4,7 @@ use crate::support::*;
 
 #[test]
 fn detach_alias_does_not_suppress_clap_errors() {
-    for arguments in [&["-dq"][..], &["-d", "q"]] {
+    for arguments in [&["-dq"][..], &["-d", "q"], &["-d", "-q"]] {
         Command::cargo_bin("termtrace")
             .expect("binary should build")
             .arg("record")
@@ -15,14 +15,6 @@ fn detach_alias_does_not_suppress_clap_errors() {
             .stdout("")
             .stderr(predicate::str::contains("invalid value '0' for '--cols"));
     }
-
-    Command::cargo_bin("termtrace")
-        .expect("binary should build")
-        .args(["record", "-d", "-q", "--cols", "0", "--", "/bin/true"])
-        .assert()
-        .code(2)
-        .stdout("")
-        .stderr("");
 }
 
 #[test]
@@ -37,7 +29,7 @@ fn fitted_geometry_requires_a_viewport() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "required arguments were not provided:\n  --viewport <VIEWPORT>",
+            "required arguments were not provided:\n  --viewport <value>",
         ));
 }
 

@@ -7,11 +7,11 @@ use crate::cli::{
     },
     session_helpers::{attach_session, resolve_session_path},
 };
+use encore_cli::cli::EXIT_OK;
 use miette::{IntoDiagnostic as _, Result};
 use std::{
     io::{self, BufRead as _, BufReader, BufWriter, Seek as _, SeekFrom, Write as _},
     path::Path,
-    process::ExitCode,
     thread,
     time::Duration,
 };
@@ -32,7 +32,7 @@ use termtrace_terminal::ControlStripper;
 pub(in crate::cli) fn run_output(
     response: &mut ResponseWriter,
     arguments: OutputArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
 
     if arguments.follow {
@@ -173,8 +173,8 @@ pub(in crate::cli) fn run_output(
     let mut output = response_output(response);
 
     match io::copy(&mut staged, &mut output).and_then(|_| return output.flush()) {
-        Ok(()) => return Ok(ExitCode::SUCCESS),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(ExitCode::SUCCESS),
+        Ok(()) => return Ok(EXIT_OK),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(EXIT_OK),
         Err(error) => return Err(error).into_diagnostic(),
     }
 }
@@ -185,7 +185,7 @@ fn follow_output(
     next_event_seq: u64,
     end_event_seq: Option<u64>,
     strip_controls: bool,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let mut stripper = ControlStripper::new().into_diagnostic()?;
     let result = follow_records(
         response,
@@ -230,7 +230,7 @@ fn follow_output(
 pub(in crate::cli) fn run_events(
     response: &mut ResponseWriter,
     arguments: EventsArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let session = resolve_session_path(arguments.session)?;
 
     if arguments.follow {
@@ -346,7 +346,7 @@ pub(in crate::cli) fn run_events(
         )?;
     }
 
-    return Ok(ExitCode::SUCCESS);
+    return Ok(EXIT_OK);
 }
 
 fn follow_events(
@@ -356,7 +356,7 @@ fn follow_events(
     end_event_seq: Option<u64>,
     event_types: &[String],
     metadata_only: bool,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return follow_records(
         response,
         session,
@@ -379,7 +379,7 @@ fn follow_records(
     end_event_seq: Option<u64>,
     event_types: &[String],
     mut emit: impl FnMut(&mut ResponseWriter, EventRecord) -> Result<bool>,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let attached = attach_session(session)?;
     let mut cursor =
         EventLogCursor::open(SessionLayout::new(session).event_log()).into_diagnostic()?;
@@ -489,7 +489,7 @@ fn follow_records(
             let record: EventRecord = serde_json::from_slice(&line).into_diagnostic()?;
 
             if !emit(response, record)? {
-                return Ok(ExitCode::SUCCESS);
+                return Ok(EXIT_OK);
             }
         }
 
@@ -504,7 +504,7 @@ fn follow_records(
         if end_event_seq.is_some_and(|end| return next_event_seq >= end)
             || (completed && next_event_seq >= available)
         {
-            return Ok(ExitCode::SUCCESS);
+            return Ok(EXIT_OK);
         }
 
         thread::sleep(Duration::from_millis(20));

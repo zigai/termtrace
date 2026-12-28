@@ -332,13 +332,13 @@ fn doctor_require_passes_ready_capabilities_and_fails_blocked_ones() {
 
         assert_eq!(capability["status"], "skip");
 
-        let needs = capability["needs"]
-            .as_array()
+        let needs = capability["message"]
+            .as_str()
+            .and_then(|message| return message.strip_prefix("needs "))
             .expect("skipped check names its causes");
-        assert!(!needs.is_empty(), "{capability:?}");
 
-        for cause in needs {
-            let cause = check(&report, cause.as_str().expect("check id"));
+        for cause in needs.split(", ") {
+            let cause = check(&report, cause);
 
             assert_eq!(cause["status"], "fail", "{cause:?}");
             assert!(
@@ -347,35 +347,6 @@ fn doctor_require_passes_ready_capabilities_and_fails_blocked_ones() {
             );
         }
     }
-}
-
-#[test]
-fn doctor_detects_a_cargo_install_with_symlinked_cargo_home() {
-    let binary = Path::new(env!("CARGO_BIN_EXE_termtrace"));
-    let temporary = tempfile::tempdir_in(binary.parent().expect("binary directory"))
-        .expect("temporary directory");
-    let cargo_home = temporary.path().join("cargo-home");
-    let bin = cargo_home.join("bin");
-    let installed = bin.join("termtrace");
-    let link = temporary.path().join("linked-home");
-
-    fs::create_dir_all(&bin).expect("cargo bin directory");
-
-    fs::hard_link(binary, &installed).expect("installed binary");
-
-    symlink(&cargo_home, &link).expect("cargo home symlink");
-
-    let report = Command::new(installed)
-        .env("CARGO_HOME", link)
-        .env("TERMTRACE_STATE_DIR", temporary.path().join("state"))
-        .env("PATH", "")
-        .args(["doctor", "--json"])
-        .assert()
-        .success();
-    let report: serde_json::Value =
-        serde_json::from_slice(&report.get_output().stdout).expect("doctor JSON");
-
-    assert_eq!(report["install"]["method"], "cargo");
 }
 
 #[test]
@@ -536,8 +507,8 @@ exec "$REAL_TMUX" "$@"
 
             if case == "missing" {
                 assert_eq!(
-                    integration.expect("missing dependency check")["needs"],
-                    serde_json::json!(["dependencies.tmux"])
+                    integration.expect("missing dependency check")["message"],
+                    "needs dependencies.tmux"
                 );
             }
 
@@ -1643,22 +1614,5 @@ fn rust_log_env_does_not_enable_unrequested_diagnostics() {
             !stderr.contains(level),
             "RUST_LOG leaked {level} diagnostics into stderr: {stderr}"
         );
-    }
-}
-
-#[test]
-fn quiet_mode_suppresses_help_and_version_output() {
-    for arguments in [
-        &["-q", "--version"][..],
-        &["-q", "--help"][..],
-        &["-q", "record", "--help"][..],
-    ] {
-        Command::cargo_bin("termtrace")
-            .expect("binary")
-            .args(arguments)
-            .assert()
-            .success()
-            .stdout(predicate::str::is_empty())
-            .stderr(predicate::str::is_empty());
     }
 }

@@ -8,11 +8,11 @@ use crate::cli::{
     tooling::capability_report,
 };
 use miette::{IntoDiagnostic as _, Result};
-use std::{env, process::ExitCode};
+use std::env;
 use termtrace_model::value::ExactPath;
 use termtrace_service::artifacts::{write_image_output, ArtifactService};
 
-pub(super) fn run(response: &mut ResponseWriter, arguments: CompareArgs) -> Result<ExitCode> {
+pub(super) fn run(response: &mut ResponseWriter, arguments: CompareArgs) -> Result<i32> {
     let markers = arguments
         .video_markers()
         .map_err(|message| return miette::miette!(message))?;

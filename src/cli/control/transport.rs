@@ -1,5 +1,6 @@
 use super::*;
 use crate::cli::output::path_value;
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 use std::{ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _};
 use termtrace_engine::registry::SessionRegistry;
 use termtrace_model::artifact::original::{original_capture_status_path, OriginalCaptureStatus};
@@ -12,7 +13,7 @@ use uuid::Uuid;
 pub(in crate::cli) fn run_status(
     response: &mut ResponseWriter,
     arguments: StatusArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if arguments.gc {
         let registry = SessionRegistry::open_default().into_diagnostic()?;
         let report = registry
@@ -167,7 +168,7 @@ pub(in crate::cli) fn run_status(
 
     if resolved.phase != SessionPhase::Live {
         if arguments.json {
-            return write_session_lifecycle(response, &resolved, "status", ExitCode::SUCCESS);
+            return write_session_lifecycle(response, &resolved, "status", EXIT_OK);
         }
         return write_stdout(
             response,
@@ -226,14 +227,11 @@ struct LiveStatusResponse<'session> {
     clock_sample: ClockSample,
 }
 
-pub(in crate::cli) fn run_stop(
-    response: &mut ResponseWriter,
-    arguments: StopArgs,
-) -> Result<ExitCode> {
+pub(in crate::cli) fn run_stop(response: &mut ResponseWriter, arguments: StopArgs) -> Result<i32> {
     let target = SessionTarget::parse(arguments.session.as_os_str()).into_diagnostic()?;
     let resolved = target.locate().into_diagnostic()?;
     if !matches!(resolved.phase, SessionPhase::Live | SessionPhase::Completed) {
-        return write_session_lifecycle(response, &resolved, "stop", ExitCode::FAILURE);
+        return write_session_lifecycle(response, &resolved, "stop", EXIT_ERROR);
     }
 
     let already_completed = resolved.phase == SessionPhase::Completed;
@@ -264,7 +262,7 @@ pub(in crate::cli) fn run_stop(
                 }),
             )?;
 
-            return Ok(ExitCode::FAILURE);
+            return Ok(EXIT_ERROR);
         }
     };
 

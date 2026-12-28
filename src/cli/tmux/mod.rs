@@ -7,10 +7,10 @@ use crate::cli::{
         ResponseWriter,
     },
 };
+use encore_cli::cli::EXIT_OK;
 use miette::{IntoDiagnostic as _, Result};
 use std::{
-    ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _, path::PathBuf,
-    process::ExitCode, time::Duration,
+    ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _, path::PathBuf, time::Duration,
 };
 use termtrace_engine::registry::SessionRegistry;
 use termtrace_model::value::ByteString;
@@ -32,7 +32,7 @@ mod pane_recorder;
 
 pub(super) use args::{TmuxArgs, TmuxSubcommand};
 
-pub(super) fn dispatch(response: &mut ResponseWriter, command: TmuxSubcommand) -> Result<ExitCode> {
+pub(super) fn dispatch(response: &mut ResponseWriter, command: TmuxSubcommand) -> Result<i32> {
     return match command {
         TmuxSubcommand::Record(arguments) => {
             let tracks = adapter::open(arguments.setup.output_root.as_deref())?;
@@ -229,7 +229,7 @@ pub(super) fn dispatch(response: &mut ResponseWriter, command: TmuxSubcommand) -
         TmuxSubcommand::Guard(arguments) => {
             observer::guard(&TmuxClient::inherited(), &arguments.pane).into_diagnostic()?;
 
-            Ok(ExitCode::SUCCESS)
+            Ok(EXIT_OK)
         }
         TmuxSubcommand::Supervise => {
             observer::supervise(
@@ -252,12 +252,12 @@ pub(super) fn dispatch(response: &mut ResponseWriter, command: TmuxSubcommand) -
             )
             .into_diagnostic()?;
 
-            Ok(ExitCode::SUCCESS)
+            Ok(EXIT_OK)
         }
         TmuxSubcommand::Watchdog => {
             observer::watchdog(&TmuxClient::inherited()).into_diagnostic()?;
 
-            Ok(ExitCode::SUCCESS)
+            Ok(EXIT_OK)
         }
     };
 }
@@ -266,7 +266,7 @@ fn run_catalog(
     response: &mut ResponseWriter,
     arguments: args::TmuxCatalogArgs,
     gaps: bool,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let tracks = adapter::open(arguments.page.output_root.as_deref())?;
     let limit = arguments.page.limit;
     let (manifest, summary, page) = recording::catalog_page(
@@ -316,7 +316,7 @@ fn write_recording(
     kind: &str,
     store: &RecordingStore,
     manifest: &TmuxRecordingManifest,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return write_json_line(
         response,
         &serde_json::json!({

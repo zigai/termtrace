@@ -9,7 +9,7 @@ use termtrace_model::{
 pub(in crate::cli) fn run_restart(
     response: &mut ResponseWriter,
     arguments: RestartArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let registry = RegistryService::open_default().into_diagnostic()?;
     let overrides = overrides_from_args(&arguments)?;
     let encoded_overrides = serde_json::to_string(&overrides).into_diagnostic()?;

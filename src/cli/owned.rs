@@ -1,4 +1,5 @@
 use clap::Args;
+use encore_cli::cli::EXIT_ERROR;
 use miette::{IntoDiagnostic as _, Result};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
@@ -6,7 +7,7 @@ use signal_hook::{
 };
 use std::{
     ffi::OsString,
-    process::{Command, ExitCode},
+    process::Command,
     sync::{atomic::AtomicBool, Arc},
 };
 use termtrace_process::{owned, ProcessIdentity};
@@ -31,7 +32,7 @@ impl Drop for Signals {
     }
 }
 
-pub(super) fn run(arguments: OwnedProcessArgs) -> Result<ExitCode> {
+pub(super) fn run(arguments: OwnedProcessArgs) -> Result<i32> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut signals = Signals(Vec::new());
     for signal in [SIGHUP, SIGINT, SIGTERM] {
@@ -56,8 +57,8 @@ pub(super) fn run(arguments: OwnedProcessArgs) -> Result<ExitCode> {
     )
     .into_diagnostic()?;
 
-    return Ok(status.map_or(ExitCode::FAILURE, |status| {
-        return ExitCode::from(
+    return Ok(status.map_or(EXIT_ERROR, |status| {
+        return i32::from(
             status
                 .code()
                 .and_then(|code| return u8::try_from(code).ok())

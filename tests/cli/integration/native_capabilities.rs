@@ -190,7 +190,8 @@ fn display_lock_owner(number: &str) -> Option<String> {
     clippy::panic,
     reason = "capability probe assertions should stop at the first broken invariant"
 )]
-fn assert_doctor_case(broken: &str, requirement: &str, expected_exit: i32, code: &str) {
+// A ready capability has no probe code in the report.
+fn assert_doctor_case(broken: &str, requirement: &str, expected_exit: i32, code: Option<&str>) {
     let temporary = TempDir::new().expect("temporary directory");
     let case = ProbeCase::new(temporary.path().join("case"), broken);
 
@@ -210,10 +211,15 @@ fn assert_doctor_case(broken: &str, requirement: &str, expected_exit: i32, code:
         Some(expected_exit),
         "doctor exit status: {report}"
     );
-    assert_eq!(
-        check(&report, &format!("capabilities.{requirement}"))["code"],
-        code
-    );
+    let required = check(&report, &format!("capabilities.{requirement}"));
+    match code {
+        Some(code) => assert_eq!(
+            required["details"],
+            serde_json::json!([format!("code: {code}")])
+        ),
+        None => assert_eq!(required["status"], "ok"),
+    }
+
     assert_eq!(check(&report, "capabilities.semantic")["status"], "ok");
 
     if broken == "import" {
@@ -279,13 +285,13 @@ fn assert_doctor_case(broken: &str, requirement: &str, expected_exit: i32, code:
 #[test]
 #[ignore = "requires Ghostty, Xvfb, dbus-run-session, ImageMagick, FFmpeg and FFprobe"]
 fn healthy_tools_report_native_screenshot_ready() {
-    assert_doctor_case("", "native-screenshot", 0, "native_screenshot_ready");
+    assert_doctor_case("", "native-screenshot", 0, None);
 }
 
 #[test]
 #[ignore = "requires Ghostty, Xvfb, dbus-run-session, ImageMagick, FFmpeg and FFprobe"]
 fn healthy_tools_report_native_video_ready() {
-    assert_doctor_case("", "native-video", 0, "native_video_ready");
+    assert_doctor_case("", "native-video", 0, None);
 }
 
 #[test]
@@ -295,7 +301,7 @@ fn failing_ghostty_blocks_native_screenshot() {
         "ghostty",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
@@ -306,7 +312,7 @@ fn failing_display_server_blocks_native_screenshot() {
         "Xvfb",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
@@ -317,14 +323,19 @@ fn failing_screenshot_tool_blocks_only_native_screenshot() {
         "import",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
 #[test]
 #[ignore = "requires Ghostty, Xvfb, dbus-run-session, ImageMagick, FFmpeg and FFprobe"]
 fn failing_codec_blocks_only_native_video() {
-    assert_doctor_case("ffmpeg", "native-video", 1, "native_video_probe_failed");
+    assert_doctor_case(
+        "ffmpeg",
+        "native-video",
+        1,
+        Some("native_video_probe_failed"),
+    );
 }
 
 #[test]
@@ -334,7 +345,7 @@ fn failing_media_probe_blocks_native_screenshot() {
         "ffprobe",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
@@ -345,7 +356,7 @@ fn hanging_ghostty_blocks_native_screenshot() {
         "hanging-ghostty",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
@@ -356,7 +367,7 @@ fn hanging_codec_blocks_only_native_video() {
         "hanging-ffmpeg",
         "native-video",
         1,
-        "native_video_probe_failed",
+        Some("native_video_probe_failed"),
     );
 }
 
@@ -367,7 +378,7 @@ fn hanging_media_probe_blocks_native_screenshot() {
         "hanging-ffprobe",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
@@ -378,7 +389,7 @@ fn unpainted_ghostty_root_blocks_native_screenshot() {
         "unpainted-ghostty",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 
@@ -389,7 +400,7 @@ fn noisy_codec_blocks_native_video() {
         "noisy-ffmpeg",
         "native-video",
         1,
-        "native_video_probe_failed",
+        Some("native_video_probe_failed"),
     );
 }
 
@@ -400,7 +411,7 @@ fn noisy_media_probe_blocks_native_screenshot() {
         "noisy-ffprobe",
         "native-screenshot",
         1,
-        "native_screenshot_probe_failed",
+        Some("native_screenshot_probe_failed"),
     );
 }
 

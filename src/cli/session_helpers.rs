@@ -5,7 +5,6 @@ use miette::{IntoDiagnostic as _, Result};
 use std::{
     env,
     path::{Path, PathBuf},
-    process::ExitCode,
 };
 use termtrace_engine::{
     timeline::{resolve_session_prefix_source_selection, resolve_session_source_selection},
@@ -54,8 +53,8 @@ pub(super) fn write_session_lifecycle(
     response: &mut ResponseWriter,
     resolved: &ResolvedSessionRef,
     operation: &'static str,
-    exit_code: ExitCode,
-) -> Result<ExitCode> {
+    exit_code: i32,
+) -> Result<i32> {
     let mut payload = serde_json::json!({
         "kind": "session_lifecycle",
         "operation": operation,

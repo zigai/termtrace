@@ -2,16 +2,13 @@ use crate::cli::output::ResponseWriter;
 
 pub(super) mod args;
 
-use crate::cli::command::completion;
 use crate::cli::{
     output::{path_value, write_json_line, write_stdout},
-    tooling::args::{CompletionsArgs, SchemaArgs, VersionArgs},
+    tooling::args::{SchemaArgs, VersionArgs},
 };
-use clap_complete::generate;
 use miette::{IntoDiagnostic as _, Report, Result};
 use std::{
     env,
-    process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
 };
 use termtrace_engine::Error as EngineError;
@@ -50,10 +47,7 @@ pub(super) fn capability_report(error: ServiceError) -> Report {
     return Report::from_err(error);
 }
 
-pub(super) fn run_version(
-    response: &mut ResponseWriter,
-    arguments: VersionArgs,
-) -> Result<ExitCode> {
+pub(super) fn run_version(response: &mut ResponseWriter, arguments: VersionArgs) -> Result<i32> {
     if arguments.json {
         let value = serde_json::json!({
             "termtrace_version": env!("CARGO_PKG_VERSION"),
@@ -82,21 +76,7 @@ pub(super) fn run_version(
     );
 }
 
-pub(super) fn run_completions(
-    response: &mut ResponseWriter,
-    arguments: CompletionsArgs,
-) -> Result<ExitCode> {
-    let mut command = completion();
-    let mut output = Vec::new();
-    generate(arguments.shell, &mut command, "termtrace", &mut output);
-
-    return write_stdout(response, output);
-}
-
-pub(super) fn run_schemas(
-    response: &mut ResponseWriter,
-    arguments: SchemaArgs,
-) -> Result<ExitCode> {
+pub(super) fn run_schemas(response: &mut ResponseWriter, arguments: SchemaArgs) -> Result<i32> {
     let directory = arguments.out;
     let replaced_existing_files = termtrace_schema::generate()
         .into_diagnostic()?

@@ -13,7 +13,6 @@ use std::{
     env,
     ffi::OsString,
     path::{Path, PathBuf},
-    process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -79,7 +78,7 @@ pub(super) fn run(
     session: &Path,
     points: &[StatePoint],
     options: NativeScreenshotOptions,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let dpi_override = options
         .scale
         .map(|scale| return DEFAULT_PROFILE_DPI.saturating_mul(u32::from(scale)));
@@ -212,7 +211,7 @@ fn run_direct(
     cancelled: Arc<AtomicBool>,
     timeout: Duration,
     options: NativeScreenshotOptions,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     if points.len() > 1 {
         return Err(miette::miette!(
             "multi-state screenshot batches require a directory path for --out, not a single image file"
@@ -411,7 +410,7 @@ fn write_single(
     response: &mut ResponseWriter,
     capture: &CaptureOutcome,
     destination: &Path,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     return write_json_line(
         response,
         &serde_json::json!({

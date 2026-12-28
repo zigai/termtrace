@@ -1,4 +1,5 @@
 use crate::cli::output::ResponseWriter;
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 
 pub(super) mod args;
 
@@ -8,12 +9,11 @@ use miette::{IntoDiagnostic as _, Result};
 use std::{
     env,
     io::{stderr, Write as _},
-    process::ExitCode,
 };
 use termtrace_model::scenario::ScenarioInfrastructureError;
 use termtrace_scenario::{run_suite, write_scenario_junit, ScenarioSuiteOptions};
 
-pub(super) fn run_test(response: &mut ResponseWriter, arguments: TestArgs) -> Result<ExitCode> {
+pub(super) fn run_test(response: &mut ResponseWriter, arguments: TestArgs) -> Result<i32> {
     let binary = env::current_exe().into_diagnostic()?;
     let options = ScenarioSuiteOptions {
         binary,
@@ -55,5 +55,5 @@ pub(super) fn run_test(response: &mut ResponseWriter, arguments: TestArgs) -> Re
         .write_all(&encoded)
         .into_diagnostic()?;
 
-    return Ok(if !failed { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    return Ok(if !failed { EXIT_OK } else { EXIT_ERROR });
 }

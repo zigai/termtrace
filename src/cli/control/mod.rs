@@ -20,7 +20,6 @@ use miette::{IntoDiagnostic as _, Result};
 use std::{
     io::{self, Read as _},
     path::{Path, PathBuf},
-    process::ExitCode,
     time::Duration,
 };
 use termtrace_engine::{

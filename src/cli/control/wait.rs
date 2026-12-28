@@ -1,16 +1,14 @@
 use super::{action::frame_text, *};
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 use std::fmt::Write as _;
 use termtrace_engine::Error as EngineError;
 
-pub(in crate::cli) fn run_wait(
-    response: &mut ResponseWriter,
-    arguments: WaitArgs,
-) -> Result<ExitCode> {
+pub(in crate::cli) fn run_wait(response: &mut ResponseWriter, arguments: WaitArgs) -> Result<i32> {
     let resolved = resolve_session(arguments.session.clone())?;
     if !matches!(resolved.phase, SessionPhase::Live | SessionPhase::Completed)
         || (arguments.require_live_stability && resolved.phase == SessionPhase::Completed)
     {
-        return write_session_lifecycle(response, &resolved, "wait", ExitCode::FAILURE);
+        return write_session_lifecycle(response, &resolved, "wait", EXIT_ERROR);
     }
 
     if let Some(stable_for) = arguments.idle {
@@ -53,7 +51,7 @@ pub(in crate::cli) fn run_wait(
 
                 write_json_pretty(response, &report)?;
 
-                return Ok(ExitCode::FAILURE);
+                return Ok(EXIT_ERROR);
             }
             Err(error) => return Err(error).into_diagnostic(),
         };
@@ -90,7 +88,7 @@ pub(in crate::cli) fn run_wait(
             )?;
         }
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(EXIT_OK);
     }
 
     let predicate = parse_screen_predicate(&arguments)?;
@@ -167,7 +165,7 @@ pub(in crate::cli) fn run_wait(
         )?;
     }
 
-    return Ok(if satisfied { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    return Ok(if satisfied { EXIT_OK } else { EXIT_ERROR });
 }
 
 fn text_projection() -> ScreenProjectionRequest {
@@ -218,7 +216,7 @@ fn run_idle_wait(
     resolved: &ResolvedSessionRef,
     arguments: &WaitArgs,
     stable_for: Duration,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let capture = attach_session(&resolved.path)?
         .capture_stable(StableCaptureOptions {
             stable_for,
@@ -232,7 +230,7 @@ fn run_idle_wait(
     if arguments.require_live_stability && capture.quality == StableCaptureQuality::Completed {
         let completed = resolve_session(arguments.session.clone())?;
 
-        return write_session_lifecycle(response, &completed, "wait", ExitCode::FAILURE);
+        return write_session_lifecycle(response, &completed, "wait", EXIT_ERROR);
     }
 
     if !arguments.allow_incomplete && !capture.quality.is_settled() {

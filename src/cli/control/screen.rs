@@ -1,5 +1,6 @@
 use super::*;
 use crate::cli::{analysis::args::ShowFormat, output::stable_enum_label};
+use encore_cli::cli::EXIT_ERROR;
 use std::io::{self, Write as _};
 use termtrace_engine::observation::{observation_from_live_frame, observe_completed_with_formats};
 use termtrace_model::terminal::{
@@ -13,7 +14,7 @@ use termtrace_terminal::Format as GhosttyFormat;
 pub(in crate::cli) fn run_screen(
     response: &mut ResponseWriter,
     arguments: ScreenArgs,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let is_historical = arguments.state.is_some()
         || arguments.state_hash.is_some()
         || arguments.event_seq.is_some()
@@ -105,7 +106,7 @@ pub(in crate::cli) fn run_screen(
                 | SessionPhase::Incomplete
                 | SessionPhase::Stale
         ) {
-            return write_session_lifecycle(response, &resolved, "screen", ExitCode::FAILURE);
+            return write_session_lifecycle(response, &resolved, "screen", EXIT_ERROR);
         }
 
         // A failed formatted replay falls through so the ordinary path reports its own error;
@@ -195,12 +196,7 @@ pub(in crate::cli) fn run_screen(
                     ));
                 }
                 Err(_) if resolved.phase != SessionPhase::Live => {
-                    return write_session_lifecycle(
-                        response,
-                        &resolved,
-                        "screen",
-                        ExitCode::FAILURE,
-                    );
+                    return write_session_lifecycle(response, &resolved, "screen", EXIT_ERROR);
                 }
                 Err(error) => return Err(error).into_diagnostic(),
             }
